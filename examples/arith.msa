@@ -1,0 +1,9 @@
+; EXPECT 42
+; Minimal arithmetic: 10 + 32
+.func main
+entry
+  MOV_IMM r0, 10
+  MOV_IMM r1, 32
+  ADD r2, r0, r1
+  RET r2
+.end

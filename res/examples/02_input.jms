@@ -1,0 +1,30 @@
+// 02 基础输入：两种读入写法
+//
+// 运行（每行一个值）：
+//   (echo JMS & echo 7 & echo 3 & echo 5) | res\jms.exe run examples\02_input.msrt
+// 交互式：
+//   res\jms.exe run examples\02_input.msrt
+
+@entry
+class InputMain {
+    @main
+    int main() {
+        // 写法一：声明的同时读入。<< 的方向是"流 -> 变量"。
+        str name << cin;
+        int a << cin;
+        int b << cin;
+
+        cout << `name=` << name << `\n`;
+        cout << `a=` << a << `\n`;
+        cout << `b=` << b << `\n`;
+        cout << `a+b=` << a + b << `\n`;
+
+        // 写法二：读入已有的变量。
+        int extra = 0;
+        cin >> extra;
+        cout << `extra=` << extra << `\n`;
+        cout << `total=` << a + b + extra << `\n`;
+
+        return 0;
+    }
+}

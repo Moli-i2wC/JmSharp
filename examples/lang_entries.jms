@@ -1,0 +1,14 @@
+// EXPECT 7
+// 符号系统 3.2：@entry 标记入口方法，@main(priority = N) 给多个入口排序。
+// 映像头记录的默认入口是优先级最高者；其余入口用 `--entry=<name>` 选中。
+// 这条规则与文档一致，同时保持 `int main()` 的旧写法可用（没有 @entry 时回退）。
+@entry
+int low() { return 1; }
+
+@main(priority = 10)
+int high() { return 7; }
+
+int helper(int x) { return x + 35; }
+
+@entry
+int third() { return helper(7); }

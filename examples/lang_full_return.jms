@@ -1,0 +1,38 @@
+// EXPECT 1
+// Q64.64 (`full`) as a return type: the IR result register is 64 bits, so a
+// `full` callee boxes the pair in a 16-byte pool block and returns the handle;
+// the caller unpacks it and frees the box. Nothing about CALL/return changes.
+full half(full v) { return v / 2.0full; }
+full avg(full a, full b) { return (a + b) / 2.0full; }
+full twice(full v) { return v * 2.0full; }
+
+int main() {
+    // 1) a boxed result lands in a full local as a real pair
+    full q = half(9.0full);
+    if (!(q == 4.5full)) { return 2; }
+
+    // 2) two pair arguments plus a boxed result in one expression
+    full m = avg(1.0full, 2.0full);
+    if (!(m == 1.5full)) { return 3; }
+
+    // 3) assignment writes BOTH halves of the pair. Before the fix only the
+    //    integer half was spilled, so 1.25 followed by 2.5 left 2.25 behind.
+    full r = 1.25full;
+    r = 2.5full;
+    if (!(r == 2.5full)) { return 4; }
+
+    // 4) the box is freed by the caller, so a hot loop cannot exhaust the pool
+    full acc = 0.0full;
+    int i = 0;
+    while (i < 2000) {
+        acc = acc + twice(0.5full);
+        i = i + 1;
+    }
+    if (!(acc == 2000.0full)) { return 5; }
+
+    // 5) nested boxed results, and a boxed result feeding a conversion
+    if (!(twice(twice(1.5full)) == 6.0full)) { return 6; }
+    if (to_int(twice(2.25full)) != 4) { return 7; }
+
+    return 1;
+}

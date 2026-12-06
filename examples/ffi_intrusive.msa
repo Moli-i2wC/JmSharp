@@ -1,0 +1,103 @@
+; EXPECT 1
+; Intrusive-pointer-driven C FFI (whitepaper v1.1 chapters 7-10).
+; A C Rect object is never copied into JMS: JMS holds a handle id and an
+; intrusive pointer to one of its members. Field access must go through the
+; C bridge and the ABI-neutral kernel; JMS metadata lives in a side table.
+.abi c ffi_sample
+.ffi c make_rect ptr(i32,i32)
+.ffi c rect_h_ptr ptr(ptr)
+.ffi c rect_area i64(ptr)
+.ffi c rect_area_field i64(ptr)
+.ffi c rect_check_layout i64(ptr)
+.ffi c jms_release void(ptr)
+.ffi c jms_live_count i64()
+.field c w 0 4 i32
+.field c h 4 4 i32
+.field c area 8 8 i64
+
+.func main
+entry
+  ; ---- obtain a genuine C object ----
+  MOV_IMM r0, 3
+  MOV_IMM r1, 4
+  FFI_CALL r2, 2, make_rect          ; r2 = Rect* (raw address from C)
+
+  ; ---- build an intrusive pointer from a MEMBER address at offset 4 ----
+  MOV_REG r0, r2
+  FFI_CALL r3, 1, rect_h_ptr         ; r3 = &rect->h
+  PTR_BIND r4, r3, h                 ; r4 = handle; object base = r3 - offsetof(h)
+  PTR_QUERY r5, r4, 0                ; recovered object base
+  CMP r6, r5, r2                     ; must equal the pointer C returned
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  ; ---- read fields through the bridge + kernel ----
+  PTR_FIELD r7, r4, w                ; 3
+  MOV_IMM r0, 3
+  CMP r6, r7, r0
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  PTR_FIELD r8, r4, h                ; 4
+  MOV_IMM r0, 4
+  CMP r6, r8, r0
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  PTR_FIELD r13, r4, area            ; 12 (8-byte field)
+  MOV_IMM r0, 12
+  CMP r6, r13, r0
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  ; ---- write the ORIGINAL C memory, not a JMS copy: 4-byte field ----
+  MOV_IMM r9, 7
+  PTR_STORE r4, r9, w
+  MOV_REG r0, r4                     ; handle as a ptr argument: bridge resolves it
+  FFI_CALL r10, 1, rect_area         ; C sees w=7,h=4 -> 28
+  MOV_IMM r0, 28
+  CMP r6, r10, r0
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  ; ---- write an 8-byte field, read it back from the C side ----
+  MOV_IMM r9, 99
+  PTR_STORE r4, r9, area
+  MOV_REG r0, r4
+  FFI_CALL r11, 1, rect_area_field   ; 99
+  MOV_IMM r0, 99
+  CMP r6, r11, r0
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  ; ---- side table holds JMS metadata, not the C object ----
+  PTR_QUERY r12, r4, 2               ; access_count > 0
+  TEST r6, r12
+  BRANCH_FALSE r6, fail
+  PTR_QUERY r12, r4, 1               ; type_id > 0
+  TEST r6, r12
+  BRANCH_FALSE r6, fail
+  PTR_QUERY r12, r4, 3               ; handle ref_count == 1
+  MOV_IMM r0, 1
+  CMP r6, r12, r0
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  ; ---- C-side layout is byte-for-byte unchanged (2-ABI) ----
+  MOV_REG r0, r4
+  FFI_CALL r13, 1, rect_check_layout
+  TEST r6, r13
+  BRANCH_FALSE r6, fail
+
+  ; ---- lifetime: PTR_RELEASE -> ABI-side jms_release ----
+  PTR_RELEASE r4
+  FFI_CALL r14, 0, jms_live_count    ; 0
+  TEST r6, r14
+  BRANCH_TRUE r6, fail
+
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

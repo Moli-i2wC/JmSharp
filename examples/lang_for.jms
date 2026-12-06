@@ -1,0 +1,13 @@
+// EXPECT 25
+// 13.4: for / break / continue desugar to the existing IR_JUMP and
+// IR_BRANCH_FALSE instructions. Sum 0..9, skipping 3 and stopping at 8:
+// 0+1+2+4+5+6+7 = 25.
+int main() {
+    int sum = 0;
+    for (int i = 0; i < 10; i = i + 1) {
+        if (i == 3) { continue; }
+        if (i == 8) { break; }
+        sum = sum + i;
+    }
+    return sum;
+}

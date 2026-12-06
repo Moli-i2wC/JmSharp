@@ -1,0 +1,50 @@
+// EXPECT 10
+class Arr {
+// 完整的迭代器协议：容器给 begin/end，迭代器给 !=/++/*，全部走 @logic。
+// for (auto x : a) 展开成一串直接 CALL，编译器不认识具体容器。
+    mpit data;
+    int n;
+}
+
+class ArrIt {
+    Arr a;
+    int pos;
+}
+
+@logic
+ArrIt begin(Arr a) {
+    return new ArrIt(a, 0);
+} ~> ["begin", {}, <Arr>];
+
+@logic
+ArrIt end(Arr a) {
+    return new ArrIt(a, a.n);
+} ~> ["end", {}, <Arr>];
+
+@logic
+bool diff(ArrIt x, ArrIt y) {
+    return x.pos != y.pos;
+} ~> ["!=", {}, <ArrIt>];
+
+@logic
+ArrIt step(ArrIt it) {
+    it.pos = it.pos + 1;
+    return it;
+} ~> ["++", {}, <ArrIt>];
+
+@logic
+int deref(ArrIt it) {
+    Arr a = it.a;
+    mpit d = a.data;
+    return d[it.pos];
+} ~> ["*", {}, <ArrIt>];
+
+int main() {
+    mpit d = alloc(4);
+    d[0] = 1; d[1] = 2; d[2] = 3; d[3] = 4;
+    Arr a = new Arr(d, 4);
+
+    int sum = 0;
+    for (auto x : a) { sum = sum + x; }   // 10
+    return sum;
+}

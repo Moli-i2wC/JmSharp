@@ -1,0 +1,38 @@
+// EXPECT 7
+// EXPECT_STDOUT label class: User
+// EXPECT_STDOUT fields: id:int,name:str
+// 库声明一个逻辑标号，编译器把被标记的类交给它的处理函数。
+//
+//   $label serialize ~> [on_serialize];
+//
+// 使用方写 @serialize 标记类；加载期（第一次执行前）处理函数会被调用一次，
+// 拿到类名和字段描述。处理函数是普通 JMS 函数，语义完全由库决定。
+
+$label serialize ~> [on_serialize];
+
+void on_serialize(str class_name, str fields) {
+    cout << `label class: ` << class_name << `\n`;
+    cout << `  fields: ` << fields << `\n`;
+}
+
+@serialize
+class User {
+    int id;
+    str name;
+}
+
+@serialize
+class Order {
+    int order_id;
+    int user_id;
+}
+
+@entry
+class MetaMain {
+    @main
+    int main() {
+        // 处理函数在 main 之前已经跑过，这里只是证明程序照常执行。
+        User u = new User(7, `alice`);
+        return u.id;
+    }
+}

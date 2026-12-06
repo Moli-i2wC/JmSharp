@@ -1,0 +1,19 @@
+// EXPECT 12
+// 相同实例的折叠（identical code folding）：
+//   A::id 与 B::same 对 int 的实例，体都是「把参数返回」，IR 逐字节相同。
+// 编译器只保留一份体（funcs=2：main + 1 个实例），但两个名字都留在导出表里、
+// 指向同一个函数序号——这正是链接器要做的重定位，先在一个映像内部演练。
+// 证据：jms dump 里 `same$int@1 id$int@1` 指向同一序号。
+@templete
+class A { T id(T a) { return a; } } ~> [typename T];
+
+@templete
+class B { T same(T a) { return a; } } ~> [typename T];
+
+int main() {
+    if (id(5) != 5) { return 1; }
+    if (same(7) != 7) { return 2; }
+    // 折叠后仍然各自可达，且互不影响
+    if (id(9) + same(1) != 10) { return 3; }
+    return 12;
+}

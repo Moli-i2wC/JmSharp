@@ -1,0 +1,42 @@
+// 04 switch 分支：数值分支、默认分支、在函数里选择返回值
+//
+// 运行：res\jms.exe run examples\04_switch.msrt
+
+@entry
+class SwitchMain {
+    // 一个 case 一个值；要合并多个值就把相同的赋值写多次，
+    // 或者改用 03 里的 if 链。
+    str day_type(int d) {
+        str kind = `?`;
+        switch (d) {
+            case 1: { kind = `工作日`; },
+            case 2: { kind = `工作日`; },
+            case 3: { kind = `工作日`; },
+            case 4: { kind = `工作日`; },
+            case 5: { kind = `工作日`; },
+            case 6: { kind = `周末`; },
+            case 7: { kind = `周末`; },
+            else:   { kind = `非法`; }
+        }
+        return kind;
+    }
+
+    @main
+    int main() {
+        int d = 1;
+        while (d <= 8) {
+            cout << `day ` << d << ` -> ` << day_type(d) << `\n`;
+            d = d + 1;
+        }
+
+        // switch 也可以只执行语句，不参与返回值
+        int code = 404;
+        switch (code) {
+            case 200: { cout << `ok\n`; },
+            case 404: { cout << `not found\n`; },
+            else:     { cout << `other\n`; }
+        }
+
+        return 0;
+    }
+}

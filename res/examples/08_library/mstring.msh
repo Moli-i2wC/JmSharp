@@ -1,0 +1,27 @@
+// mstring.msh -- 字符串的运算符绑定（@logic）
+//
+// 语法见 Logic示例.jms：`@logic` + 普通函数 + `~> ["<op>", {params}, <type>]`。
+// 编译器按"操作数类型 == <type>"匹配，把 `a > b` 直接编成对这个函数的 CALL
+// （函数序号在编译期固定，运行期没有分派）。
+//
+// 实现用运行时原语 str_cmp（-1/0/+1），所以本库不含任何平台符号名：
+// 同一份 .msh 在 Windows 与 Linux 上都能直接 $include。
+@logic
+bool str_gt(str a, str b) {
+    return str_cmp(a, b) > 0;
+} ~> [">", {a, b}, <str>];
+
+@logic
+bool str_lt(str a, str b) {
+    return str_cmp(a, b) < 0;
+} ~> ["<", {a, b}, <str>];
+
+@logic
+bool str_eq(str a, str b) {
+    return str_cmp(a, b) == 0;
+} ~> ["==", {a, b}, <str>];
+
+@logic
+str str_add(str a, str b) {
+    return str_concat(a, b);
+} ~> ["+", {a, b}, <str>];

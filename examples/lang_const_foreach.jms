@@ -1,0 +1,15 @@
+// EXPECT 53
+// const 在解析期折叠（不占槽、不进运行期）；range-for 在定长数组上编译期展开。
+const limit = 4;
+const bonus = 1;
+
+int main() {
+    const scale = 2;
+    int a[4] = {5, 10, 15, 20};
+
+    int sum = 0;
+    for (auto x : a) {
+        sum = sum + x;          // 50
+    }
+    return sum + limit + bonus - scale;   // 50 + 4 + 1 - 2 = 53
+}

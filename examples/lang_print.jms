@@ -1,0 +1,31 @@
+// EXPECT 0
+// EXPECT_STDOUT 42
+// EXPECT_STDOUT hi there
+// EXPECT_STDOUT len=5
+// EXPECT_STDOUT big
+// EXPECT_STDOUT d=7.75 f=1.5 f32=1.5 full=2.5
+// print / println: one service instruction per value, identical text on both
+// tracks, and the same formatter the ${} interpolation uses. Note that `+` is
+// still arithmetic-only: strings are concatenated by interpolation, not by `+`.
+int main() {
+    int x = 42;
+    println(x);                        // 42
+
+    print(`hi `);
+    println(`there`);                  // hi there
+
+    mpit s = `hello`;
+    mpit joined = `len=${len(s)}`;     // interpolation accepts the call
+    println(joined);                   // len=5
+
+    if (x > 7) { println(`big`); } else { println(`small`); }
+
+    double d = 7.75;
+    float f = 1.5f;
+    full g = 2.5full;
+    print(`d=`); print(d);
+    print(` f=`); print(f);            // same binary32 value, %.9g
+    print(` f32=`); print(f);
+    print(` full=`); println(g);
+    return 0;
+}

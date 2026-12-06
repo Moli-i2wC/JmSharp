@@ -1,0 +1,23 @@
+// EXPECT 6
+// 一元运算符：`*`（解引用）和 `++`（自增）也能通过 @logic 绑定到类。
+// 它们和 `begin`/`end`（函数运算符）、`!=`（符号运算符）一起构成迭代器协议。
+class It {
+    int pos;
+}
+
+@logic
+It step(It it) {
+    it.pos = it.pos + 1;
+    return it;
+} ~> ["++", {}, <It>];
+
+@logic
+int deref(It it) {
+    return it.pos * 2;
+} ~> ["*", {}, <It>];
+
+int main() {
+    It it = new It(1);
+    It n = ++it;          // pos 2
+    return *n + it.pos;   // 4 + 2
+}

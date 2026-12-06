@@ -1,0 +1,26 @@
+// EXPECT 18
+// 函数运算符：`@logic` 绑定的名字不必是符号，可以是 `begin` / `end` 这类函数名。
+// 调用走 `logic::begin(c)`；`using namespace logic` 之后可以直接写 `begin(c)`。
+// 绑定在编译期解析，所以是直接 CALL——不像 change 需要分派槽。
+class Box {
+    int n;
+}
+
+@logic
+int start(Box b) {
+    return b.n * 10;
+} ~> ["begin", {}, <Box>];
+
+int plain(int x) { return x + 1; }
+
+int main() {
+    Box b = new Box(5);
+
+    int a = logic::begin(b);     // 50
+
+    using namespace logic;
+    int c = begin(b);            // 50
+    int d = plain(7);            // 8：无绑定时回退到普通函数
+
+    return a / 10 + c / 10 + d;  // 5 + 5 + 8
+}

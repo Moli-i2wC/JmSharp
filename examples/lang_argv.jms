@@ -1,0 +1,20 @@
+// EXPECT 0
+// EXPECT_STDOUT argv0=none
+// 运行期参数：argc() / argv(i) 来自 runner，不是映像里的常量。
+// 没传参数时 argc()==0、argv(0) 是空串，所以这条示例在任何地方都能通过；
+// tests/run_tests.py 的 `args()` 检查会用 `-- alpha beta` 再跑一次。
+$include <mstring.msh>
+
+int main() {
+    if (argc() == 0) {
+        cout << `argv0=none\n`;
+        return 0;
+    }
+    cout << `argc=` << argc() << `\n`;
+    int i = 0;
+    while (i < argc()) {
+        cout << argv(i) << `\n`;
+        i = i + 1;
+    }
+    return argc();
+}

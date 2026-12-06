@@ -1,0 +1,19 @@
+// EXPECT 2116
+// `$namespace`：之后的顶层函数名字带上前缀。同命名空间内可以裸调用（先定义后调用），
+// 外部用 `game::damage(...)` 显式限定。`main` 始终留在全局，入口才找得到。
+$namespace game;
+
+const base = 10;
+
+int damage(int x) { return x * 2 + base; }
+int hit(int x) { return damage(x) + 1; }
+
+@entry
+class NsMain {
+    @main
+    int main() {
+        int a = hit(5);            // damage(5)=20, +1 = 21
+        int b = game::damage(3);   // 6 + 10 = 16
+        return a * 100 + b;        // 2116
+    }
+}

@@ -1,0 +1,20 @@
+// EXPECT 7
+// `@logic` 按**类的名字**绑定运算符：一个类可以实现自己的 `==`。
+// 契约里类用 `<Pair>` 标注，且 `~>` 必须写在函数体之后。
+class Pair {
+    int a;
+    int b;
+}
+
+@logic
+bool same(Pair x, Pair y) {
+    return x.a == y.a && x.b == y.b;
+} ~> ["==", {}, <Pair>];
+
+int main() {
+    Pair p = new Pair(1, 2);
+    Pair q = new Pair(1, 2);
+    Pair r = new Pair(3, 4);
+    if (p == q && !(p == r)) { return 7; }
+    return 1;
+}

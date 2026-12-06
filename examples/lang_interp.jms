@@ -1,0 +1,15 @@
+// EXPECT 1
+// 符号篇 5: ${} interpolation is folded into STR_FMT / STR_APPEND service
+// calls that concatenate decimal text into a pool-backed byte block. The
+// result is an `mpit` (a pool entry address), so the text is inspected by
+// reading entries -- an address is not a number.
+int main() {
+    int x = 42;
+    mpit s = `value=${x}`;                   // "value=42"
+    mpit t = `x=${x}!`;                      // "x=42!"
+
+    if ((s[0] % 256) != 118) { return 2; }   // 'v'
+    if ((t[0] % 256) != 120) { return 3; }   // 'x'
+    if (s == t) { return 4; }                // distinct blocks -> distinct mpit
+    return 1;
+}

@@ -1,0 +1,69 @@
+; EXPECT 1
+; By-value structs through libffi ffi_type(FFI_TYPE_STRUCT), in BOTH
+; directions. JMS never sees a C address for a struct: it holds a box id,
+; and the bridge resolves it at the ABI boundary.
+.abi c ffi_sample
+.struct c Vec2 natural f64:x f64:y
+.ffi c vec_add $Vec2($Vec2,$Vec2)
+.ffi c vec_dot f64($Vec2,$Vec2)
+.ffi c vec_is_eq i64($Vec2,f64,f64)
+
+.func main
+entry
+  ; ---- r10 = box A = (1.0, 2.0) ----
+  FFI_BOX r10, Vec2
+  MOV_IMM64 r0, 4607182418800017408
+  FFI_BOX_SET r10, r0, 0
+  MOV_IMM64 r0, 4611686018427387904
+  FFI_BOX_SET r10, r0, 1
+
+  ; ---- r11 = box B = (3.0, 4.0) ----
+  FFI_BOX r11, Vec2
+  MOV_IMM64 r0, 4613937818241073152
+  FFI_BOX_SET r11, r0, 0
+  MOV_IMM64 r0, 4616189618054758400
+  FFI_BOX_SET r11, r0, 1
+
+  ; ---- struct arguments: vec_dot = 1*3 + 2*4 = 11.0 ----
+  MOV_REG r0, r10
+  MOV_REG r1, r11
+  FFI_CALL r3, 2, vec_dot
+  MOV_IMM64 r4, 4622382067542392832
+  CMP r15, r3, r4
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; ---- mixed struct + scalar arguments ----
+  MOV_REG r0, r10
+  MOV_IMM64 r1, 4607182418800017408
+  MOV_IMM64 r2, 4611686018427387904
+  FFI_CALL r3, 3, vec_is_eq
+  MOV_IMM r4, 1
+  CMP r15, r3, r4
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; ---- struct RETURN: vec_add(A,B) = (4.0, 6.0) ----
+  MOV_REG r0, r10
+  MOV_REG r1, r11
+  FFI_CALL r12, 2, vec_add
+  FFI_BOX_GET r3, r12, 0
+  MOV_IMM64 r4, 4616189618054758400
+  CMP r15, r3, r4
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  FFI_BOX_GET r3, r12, 1
+  MOV_IMM64 r4, 4618441417868443648
+  CMP r15, r3, r4
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  FFI_BOX_FREE r10
+  FFI_BOX_FREE r11
+  FFI_BOX_FREE r12
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

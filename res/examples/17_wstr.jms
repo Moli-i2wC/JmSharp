@@ -1,0 +1,13 @@
+// EXPECT 4
+// `L"..."` / L`...`: 宽字符前缀被接受（编码仍是 UTF-8，`len` 按字节）。
+// 同时覆盖一个曾经的真 bug：`${str}` 曾走整数格式化，打印出句柄值。
+int main() {
+    str a = L"wide";
+    str b = L`interp=${a}`;      // 曾是 "interp=1"，现在是 "interp=wide"
+    println(a);
+    println(b);
+
+    str c = `n=${7 * 6}`;        // 标量仍走格式化
+    println(c);
+    return len(a);                // 4
+}

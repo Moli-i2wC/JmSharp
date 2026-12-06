@@ -1,0 +1,21 @@
+# build outputs
+build/
+*.o
+*.obj
+*.exe
+*.dll
+*.lib
+*.msrt
+*.pdb
+*.ilk
+
+# project data / local state
+.workbuddy/
+.claude/
+.vscode/
+*.log
+*.tmp
+
+# the release tree keeps its own binaries on purpose (see res/)
+!res/*.exe
+!res/examples/*.msrt

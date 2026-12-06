@@ -1,0 +1,1445 @@
+#include "jer/native.h"
+#include "jer/runtime.h"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace jms {
+namespace fs = std::filesystem;
+
+// ---------------------------------------------------------------------------
+// Deterministic x86-64 (Win64) instruction selection (whitepaper 3.3).
+//
+// Register roles:
+//   r13 = JmsContext*   slots are [r13 + kRegOff + i*8] (inline reg file);
+//                       r14/r15 are therefore FREE and hold slots 8/9
+//   r12 = frame_base    r15d = ctx->max_steps
+//   rax/rcx = operation temporaries
+// The frame area is a SEPARATE allocation passed in rdx (3.5 EntryFn).
+// All callee-saved GPRs used are saved in the prologue. The emitted code is a
+// pure function of the IR + PlatformDesc: no profiling, no reordering, no
+// specialisation (INV-1).
+// ---------------------------------------------------------------------------
+namespace {
+
+struct Emitter {
+    std::vector<uint8_t> c;
+    void b(uint8_t x) { c.push_back(x); }
+    void seq(std::initializer_list<uint8_t> xs) { for (uint8_t x : xs) c.push_back(x); }
+    void i32(int32_t v) {
+        uint32_t u = static_cast<uint32_t>(v);
+        for (int i = 0; i < 4; ++i) b(static_cast<uint8_t>((u >> (8 * i)) & 0xFF));
+    }
+    void i64(int64_t v) {
+        uint64_t u = static_cast<uint64_t>(v);
+        for (int i = 0; i < 8; ++i) b(static_cast<uint8_t>((u >> (8 * i)) & 0xFF));
+    }
+    size_t here() const { return c.size(); }
+    void patch_rel32(size_t at, int32_t v) {
+        uint32_t u = static_cast<uint32_t>(v);
+        for (int i = 0; i < 4; ++i) c[at + i] = static_cast<uint8_t>((u >> (8 * i)) & 0xFF);
+    }
+    void patch_rel8(size_t disp_at, size_t target) {
+        c[disp_at] = static_cast<uint8_t>(
+            static_cast<int64_t>(target) - static_cast<int64_t>(disp_at + 1));
+    }
+};
+
+constexpr int32_t SLOT_BYTES = 8;
+int32_t slot_disp(int32_t index) { return index * SLOT_BYTES; }
+
+// The register file is inline in NativeContext, so every slot is addressed as
+// [r13 + kRegOff + i*8] -- one base register (the context) for everything.
+constexpr int32_t kRegOff = static_cast<int32_t>(offsetof(NativeContext, regs));
+void emit_load_slot(Emitter& e, int32_t index, uint8_t reg) {
+    // mov r64, [r13 + kRegOff + i*8]; REX.R for r8..r15 destinations.
+    e.b(static_cast<uint8_t>(0x49 | ((reg & 8) ? 0x04 : 0)));
+    e.b(0x8B);
+    e.b(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 0x05));
+    e.i32(kRegOff + slot_disp(index));
+}
+void emit_store_slot(Emitter& e, int32_t index, uint8_t reg = 0) {
+    e.b(static_cast<uint8_t>(0x49 | ((reg & 8) ? 0x04 : 0)));
+    e.b(0x89);
+    e.b(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 0x05));
+    e.i32(kRegOff + slot_disp(index));
+}
+void emit_mov_imm64(Emitter& e, int64_t v, uint8_t reg = 0) {
+    e.b(0x48); e.b(static_cast<uint8_t>(0xB8 | (reg & 7)));
+    e.i64(v);
+}
+void emit_frame_load(Emitter& e, int32_t slot, uint8_t reg = 0) {
+    // mov r64, [r12 + disp32]; r12 requires a SIB byte.
+    e.b(static_cast<uint8_t>(0x49 | ((reg & 8) ? 0x04 : 0)));
+    e.b(0x8B);
+    e.b(static_cast<uint8_t>(0x84 | ((reg & 7) << 3)));
+    e.b(0x24);
+    e.i32(slot_disp(slot));
+}
+void emit_frame_store(Emitter& e, int32_t slot, uint8_t reg = 0) {
+    e.b(static_cast<uint8_t>(0x49 | ((reg & 8) ? 0x04 : 0)));
+    e.b(0x89);
+    e.b(static_cast<uint8_t>(0x84 | ((reg & 7) << 3)));
+    e.b(0x24);
+    e.i32(slot_disp(slot));
+}
+void emit_prologue(Emitter& e, const PlatformDesc& p, bool is_entry) {
+    e.seq({0x53, 0x55, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57});
+    // Only the C++ entry receives (ctx, frame_base) in ABI registers.
+    // An inline CALL target inherits r13/r12 from its caller; reloading them
+    // from rcx/rdx would destroy the context with live GPR values there.
+    if (!is_entry) {
+        e.seq({0x4D, 0x8B, 0x75, 0x00});    // mov r14, [r13+0]
+        e.seq({0x45, 0x8B, 0x7D, 0x18});    // mov r15d, [r13+24]
+        return;
+    }
+    // 0x8B (mov r64, r/m64), NOT 0x89 (store direction): r13 <- JmsContext*.
+    if (p.calling_convention == CC_SYSV) {
+        e.seq({0x4C, 0x8B, 0xEF});       // mov r13, rdi
+        e.seq({0x49, 0x89, 0xF4});       // mov r12, rsi (frame_base, 3.5)
+    } else {
+        e.seq({0x4C, 0x8B, 0xE9});       // mov r13, rcx
+        e.seq({0x49, 0x89, 0xD4});       // mov r12, rdx
+    }
+    e.seq({0x4D, 0x8B, 0x75, 0x00});    // mov r14, [r13+0]
+    e.seq({0x45, 0x8B, 0x7D, 0x18});    // mov r15d, [r13+24] (max_steps)
+}
+// 3.5 EntryFn returns an int status code; the 64-bit result is an out param.
+void emit_epilogue(Emitter& e) {
+    e.seq({0x49, 0x89, 0x45, 0x08});    // mov [r13+8], rax (ctx->result)
+    // rax still holds the 64-bit result for an inline CALL caller; failures
+    // are signalled through ctx->error, never as a return-code convention.
+    e.seq({0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C, 0x5D, 0x5B, 0xC3});
+}
+void emit_error_return(Emitter& e, int32_t code) {
+    e.seq({0x41, 0xC7, 0x45, 0x10}); e.i32(code);   // ctx->error = code
+    e.seq({0xB8});                    e.i32(code);   // mov eax, code
+    e.seq({0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C, 0x5D, 0x5B, 0xC3});
+}
+void emit_step_guard(Emitter& e, std::vector<size_t>& limit_fixups) {
+    // ++ctx->steps; if (steps > max_steps) goto limit
+    e.seq({0x41, 0xFF, 0x45, 0x14});    // inc dword [r13+20]
+    e.seq({0x45, 0x8B, 0x55, 0x18});    // mov r10d, [r13+24] (max_steps)
+    e.seq({0x45, 0x39, 0x55, 0x14});    // cmp [r13+20], r10d
+    e.seq({0x0F, 0x8F});
+    limit_fixups.push_back(e.here());
+    e.i32(0);
+}
+// 3.3 fixed service call site. Win64: rcx=self, edx=func_index, r8d=pc,
+// r9=ctx->slots. The prologue pushes 6 registers (48 B), so rsp is 8 mod 16;
+// reserving 40 B (32 B shadow space + 8 B alignment) makes rsp 16-aligned at
+// the call, as the Win64 ABI (and libffi's XMM paths) require. A non-zero
+// status jumps to the error return instead of throwing.
+void emit_service_call(Emitter& e, uint32_t func_index, uint32_t pc,
+                       std::vector<size_t>& error_fixups,
+                       const PlatformDesc& p) {
+    if (p.calling_convention == CC_SYSV) {
+        e.seq({0x49, 0x8B, 0x7D, 0x20});     // mov rdi, [r13+32] (self)
+        e.seq({0xBE});            e.i32(static_cast<int32_t>(func_index)); // esi
+        e.seq({0xBA});            e.i32(static_cast<int32_t>(pc));         // edx
+        e.seq({0x49, 0x8D, 0x8D}); e.i32(kRegOff);   // lea rcx, [r13+kRegOff]
+    } else {
+        e.seq({0x49, 0x8B, 0x4D, 0x20});     // mov rcx, [r13+32] (self)
+        e.seq({0xBA});            e.i32(static_cast<int32_t>(func_index)); // edx
+        e.seq({0x41, 0xB8});      e.i32(static_cast<int32_t>(pc));         // r8d
+        e.seq({0x4D, 0x8D, 0x8D}); e.i32(kRegOff);    // lea r9, [r13+kRegOff]
+    }
+    e.seq({0x48, 0x83, 0xEC, 0x28});         // sub rsp, 40
+    e.seq({0x41, 0xFF, 0x55, 0x28});         // call [r13+40]
+    e.seq({0x48, 0x83, 0xC4, 0x28});         // add rsp, 40
+    e.seq({0x85, 0xC0, 0x0F, 0x85});         // test eax,eax; jne error
+    error_fixups.push_back(e.here());
+    e.i32(0);
+}
+
+struct Fixup { size_t at; uint32_t target_ir; };
+
+// ---- 3.4 physical-register (GPR resident) emission helpers -----------------
+constexpr uint8_t GPR_TMP1 = 10;   // r10: scratch for frame-slot operands
+constexpr uint8_t GPR_TMP2 = 11;   // r11: second scratch / saved rcx
+
+uint8_t rex_rr(uint8_t reg, uint8_t rm) {
+    return static_cast<uint8_t>(0x48 | ((reg & 8) ? 0x04 : 0) |
+                                ((rm & 8) ? 0x01 : 0));
+}
+uint8_t rex_r(uint8_t rm) {
+    return static_cast<uint8_t>(0x48 | ((rm & 8) ? 0x01 : 0));
+}
+void gpr_mov(Emitter& e, uint8_t dst, uint8_t src) {
+    if (dst == src) return;
+    e.b(rex_rr(src, dst)); e.b(0x89);
+    e.b(static_cast<uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
+}
+void gpr_imm(Emitter& e, uint8_t dst, int64_t v) {
+    e.b(rex_r(dst)); e.b(static_cast<uint8_t>(0xB8 | (dst & 7))); e.i64(v);
+}
+void gpr_bin(Emitter& e, uint8_t op, uint8_t dst, uint8_t src) {
+    e.b(rex_rr(src, dst)); e.b(op);
+    e.b(static_cast<uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
+}
+void gpr_cmp_reg(Emitter& e, uint8_t dst, uint8_t src) { // cmp dst, src (39 /r)
+    e.b(rex_rr(src, dst)); e.b(0x39);
+    e.b(static_cast<uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
+}
+void gpr_zero32(Emitter& e, uint8_t r) {                 // mov r32, 0 (no flags)
+    e.b(static_cast<uint8_t>(0x40 | ((r & 8) ? 0x01 : 0)));
+    e.b(static_cast<uint8_t>(0xB8 | (r & 7)));
+    e.i32(0);
+}
+// SETcc r/m8. Intentionally only the two the three-way compare needs.
+void gpr_setcc(Emitter& e, uint8_t cond, uint8_t r) {    // 0x9F = SETG, 0x9C = SETL
+    e.b(static_cast<uint8_t>(0x40 | ((r & 8) ? 0x01 : 0)));
+    e.seq({0x0F, cond});
+    e.b(static_cast<uint8_t>(0xC0 | (r & 7)));
+}
+void gpr_test(Emitter& e, uint8_t r) {                   // test r64, r64
+    e.b(rex_rr(r, r)); e.b(0x85);
+    e.b(static_cast<uint8_t>(0xC0 | ((r & 7) << 3) | (r & 7)));
+}
+void gpr_cmp_imm8(Emitter& e, uint8_t r, int8_t imm) {   // cmp r64, imm8 (/7)
+    e.b(rex_r(r)); e.b(0x83);
+    e.b(static_cast<uint8_t>(0xF8 | (r & 7)));
+    e.b(static_cast<uint8_t>(imm));
+}
+void gpr_unary(Emitter& e, uint8_t sub, uint8_t dst) {   // sub: 3 = neg, 2 = not
+    e.b(rex_r(dst)); e.b(0xF7);
+    e.b(static_cast<uint8_t>(0xC0 | (sub << 3) | (dst & 7)));
+}
+// 3.4 / 2.7: the C public slots stay resident in phys_of_slot[] across the
+// whole function; a service call can clobber volatile GPRs, so the boundary
+// is bracketed by an explicit store/reload of the resident set.
+// Sync every slot that is resident in a GPR (0..9 on x86-64), not merely the
+// C = 8 public window: slots 8/9 are the variable holder and must survive a
+// service call too.
+void emit_gpr_sync_out(Emitter& e, const PlatformDesc& p) {
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i)
+        if (p.phys_of_slot[i] != REG_SPILL) emit_store_slot(e, i, p.phys_of_slot[i]);
+}
+void emit_gpr_sync_in(Emitter& e, const PlatformDesc& p) {
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i)
+        if (p.phys_of_slot[i] != REG_SPILL) emit_load_slot(e, i, p.phys_of_slot[i]);
+}
+// After an inline CALL only the CALL WINDOW (slots below the variable holder)
+// is dead: the callee overwrote ctx->regs[0..7] with its own leftovers. The
+// holder slots (>= kHolderBase) are callee-saved GPRs, pushed and popped by the
+// callee's prologue/epilogue, so reloading them here would clobber the
+// caller's variables with the callee's values.
+void emit_gpr_sync_in_window(Emitter& e, const PlatformDesc& p) {
+    for (uint8_t i = 0; i < PUBLIC_REG_BUDGET; ++i)
+        if (p.phys_of_slot[i] != REG_SPILL) emit_load_slot(e, i, p.phys_of_slot[i]);
+}
+void emit_gpr_prologue(Emitter& e, const PlatformDesc& p, bool is_entry) {
+    // rbx, rbp, rsi, rdi, r12..r15 are non-volatile under Win64.
+    e.seq({0x53, 0x55, 0x56, 0x57, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57});
+    if (!is_entry) {
+        emit_gpr_sync_in(e, p);
+        return;
+    }
+    if (p.calling_convention == CC_SYSV) {
+        e.seq({0x4C, 0x8B, 0xEF});       // mov r13, rdi
+        e.seq({0x49, 0x89, 0xF4});       // mov r12, rsi
+    } else {
+        e.seq({0x4C, 0x8B, 0xE9});       // mov r13, rcx
+        e.seq({0x49, 0x89, 0xD4});       // mov r12, rdx
+    }
+    emit_gpr_sync_in(e, p);
+}
+void emit_gpr_pops(Emitter& e) {
+    e.seq({0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C,
+           0x5F, 0x5E, 0x5D, 0x5B, 0xC3});
+}
+void emit_gpr_epilogue(Emitter& e, const PlatformDesc& p) {
+    emit_gpr_sync_out(e, p);
+    e.seq({0x49, 0x89, 0x45, 0x08});    // mov [r13+8], rax (ctx->result)
+    emit_gpr_pops(e);
+}
+void emit_gpr_error_return(Emitter& e, int32_t code) {
+    e.seq({0x41, 0xC7, 0x45, 0x10}); e.i32(code);
+    e.seq({0xB8});                    e.i32(code);
+    emit_gpr_pops(e);
+}
+
+// A JMS operand that maps inside C is already in its physical GPR; anything
+// else is reloaded from ctx->slots[idx] into a scratch GPR (3.3 emit_reload).
+uint8_t gpr_operand(Emitter& e, const PlatformDesc& p, uint8_t reg,
+                    uint8_t scratch) {
+    MapResult m = map_register(reg, p);
+    if (m.kind == MapKind::GPR) return m.phys;
+    emit_load_slot(e, static_cast<int32_t>(m.slot), scratch);
+    return scratch;
+}
+void gpr_store(Emitter& e, const PlatformDesc& p, uint8_t reg, uint8_t src) {
+    MapResult m = map_register(reg, p);
+    if (m.kind == MapKind::GPR) gpr_mov(e, m.phys, src);
+    else emit_store_slot(e, static_cast<int32_t>(m.slot), src);
+}
+uint8_t gpr_dest(const PlatformDesc& p, uint8_t reg) {
+    MapResult m = map_register(reg, p);
+    return m.kind == MapKind::GPR ? m.phys : GPR_TMP1;
+}
+
+// 3.3 inline CALL: all frames live in one area and are addressed in layers
+// via r12, so recursion never overwrites a caller's explicit spill slots.
+constexpr uint32_t MAX_FRAME_DEPTH = 64;
+uint32_t frame_stride(const LoadedMsrt& m) {
+    uint32_t mx = 8;
+    for (const auto& f : m.functions)
+        mx = std::max(mx, std::max<uint32_t>(f.spill_count, 1) * 8u);
+    return (mx + 7u) & ~7u;
+}
+// Emits the depth check, frame switch and rel32 call. The target is patched
+// by Executor once every function has been placed in the shared code page.
+void emit_inline_call(Emitter& e, uint32_t stride, uint32_t callee,
+                      std::vector<size_t>& error_fixups,
+                      std::vector<std::pair<size_t, uint32_t>>& call_patches) {
+    e.seq({0x41, 0xFF, 0x45, 0x1C});                  // inc dword [r13+28]
+    e.seq({0x41, 0x83, 0x7D, 0x1C,
+           static_cast<uint8_t>(MAX_FRAME_DEPTH)});   // cmp depth,64
+    e.seq({0x0F, 0x8F});                               // jg error
+    error_fixups.push_back(e.here()); e.i32(0);
+    // The prologue pushed 6 registers (48 B), leaving rsp 8 mod 16. A call
+    // site must be 16-aligned; service stubs reserve 40 B for the same reason.
+    e.seq({0x48, 0x83, 0xEC, 0x08});               // sub rsp,8
+    e.seq({0x49, 0x81, 0xC4}); e.i32(static_cast<int32_t>(stride));  // add r12,stride
+    e.b(0xE8);                                         // call rel32
+    call_patches.push_back({e.here(), callee});
+    e.i32(0);
+    e.seq({0x49, 0x81, 0xEC}); e.i32(static_cast<int32_t>(stride));  // sub r12,stride
+    e.seq({0x48, 0x83, 0xC4, 0x08});               // add rsp,8
+    e.seq({0x41, 0xFF, 0x4D, 0x1C});                  // dec dword [r13+28]
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Slot liveness: backward dataflow over the basic-block graph.
+//
+// One decision depends on it: whether IDIV must preserve RAX/RDX (slots 0/2).
+// Without liveness both are saved unconditionally -- four stack operations and
+// two register moves per division, which is what kept the assembly ratio at
+// 0.66. With it, a division whose neighbours never look at slots 0/2 costs
+// nothing extra.
+//
+// Conservative by construction: an opcode that is not modelled below reports
+// "reads every slot", which makes the whole function ineligible rather than
+// risking a wrong answer.
+// ---------------------------------------------------------------------------
+struct SlotUse {
+    uint16_t use = 0;
+    uint16_t def = 0;
+};
+constexpr uint16_t kAllSlots = 0xFFFF;
+
+inline uint16_t slot_bit(uint8_t reg) {
+    const uint32_t i = reg_index(reg);
+    return i < SLOT_COUNT ? static_cast<uint16_t>(1u << i) : 0;
+}
+// `flags != 0` on an ALU op means the right operand is an immediate (constant
+// folding); ICMP additionally uses bit 3 for the same reason.
+inline bool rhs_is_imm(const IRInst& in) {
+    if (in.opcode == IR_ICMP) return (in.flags & 0x08) != 0;
+    switch (in.opcode) {
+        case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
+        case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR:
+            return in.flags != 0;
+        default:
+            return false;
+    }
+}
+SlotUse slot_effects(const IRInst& in) {
+    SlotUse r;
+    switch (in.opcode) {
+        case IR_MOV_IMM: case IR_MOV_IMM64: case IR_RELOAD:
+            r.def = slot_bit(in.dst); break;
+        case IR_MOV_REG:
+            r.use = slot_bit(in.src1); r.def = slot_bit(in.dst); break;
+        case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
+        case IR_AND: case IR_OR: case IR_XOR:
+            r.use = static_cast<uint16_t>(slot_bit(in.src1) |
+                                          (rhs_is_imm(in) ? 0 : slot_bit(in.src2)));
+            r.def = slot_bit(in.dst); break;
+        case IR_SHL: case IR_SHR:
+            r.use = static_cast<uint16_t>(slot_bit(in.src1) |
+                                          (rhs_is_imm(in) ? 0 : slot_bit(in.src2)));
+            r.def = slot_bit(in.dst); break;
+        case IR_CMP: case IR_ICMP: case IR_TEST:
+            r.use = static_cast<uint16_t>(slot_bit(in.src1) |
+                                          (rhs_is_imm(in) ? 0 : slot_bit(in.src2)));
+            r.def = slot_bit(in.dst); break;
+        case IR_NEG: case IR_NOT:
+        case IR_FNEG: case IR_FULL_NEG:
+        case IR_F32_TO_F64: case IR_F32_FROM_F64: case IR_I2F64:
+        case IR_FULL_TO_I: case IR_I2FULL:
+        case IR_FULL_TO_F64: case IR_FULL_FROM_F64:
+            r.use = slot_bit(in.src1); r.def = slot_bit(in.dst); break;
+        case IR_LOAD:
+            r.use = static_cast<uint16_t>(slot_bit(in.src1) |
+                                          (in.imm < 0 ? slot_bit(in.src2) : 0));
+            r.def = slot_bit(in.dst); break;
+        case IR_STORE:
+            r.use = static_cast<uint16_t>(slot_bit(in.src1) | slot_bit(in.src2));
+            break;
+        case IR_SPILL:
+            r.use = slot_bit(in.src1); break;
+        case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
+            r.use = slot_bit(in.src1); break;
+        case IR_RET:
+            r.use = slot_bit(in.src1); break;
+        case IR_JUMP: case IR_RET_VOID:
+            break;
+        default:
+            // Unmodelled (CALL, DISPATCH, pool, FFI, logic stack...): be safe.
+            return {kAllSlots, kAllSlots};
+    }
+    return r;
+}
+
+// live_out[pc] = slots that may be read after this instruction.
+std::vector<uint16_t> compute_live_out(const LoadedFunction& fn) {
+    const size_t n = fn.insts.size();
+    std::vector<uint16_t> live_in(n, kAllSlots), live_out(n, kAllSlots);
+    std::vector<SlotUse> eff(n);
+    std::vector<uint8_t> all_live(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        eff[i] = slot_effects(fn.insts[i]);
+        if (eff[i].use == kAllSlots) all_live[i] = 1;
+    }
+    // Initialise live_in to the per-instruction use set; iterate to fixpoint.
+    for (size_t i = 0; i < n; ++i) live_in[i] = eff[i].use;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t k = n; k-- > 0;) {
+            const IRInst& in = fn.insts[k];
+            uint16_t out = 0;
+            const auto at = [&](int64_t target) -> uint16_t {
+                return (target >= 0 && static_cast<size_t>(target) < n)
+                           ? live_in[static_cast<size_t>(target)] : 0;
+            };
+            switch (in.opcode) {
+                case IR_RET: case IR_RET_VOID:
+                    out = 0; break;
+                case IR_JUMP:
+                    out = at(in.imm); break;
+                case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
+                    out = static_cast<uint16_t>(at(in.imm) |
+                                                (k + 1 < n ? live_in[k + 1] : 0));
+                    break;
+                default:
+                    out = (k + 1 < n) ? live_in[k + 1] : 0;
+                    if (all_live[k]) out = kAllSlots;
+                    break;
+            }
+            if (out != live_out[k]) { live_out[k] = out; changed = true; }
+            const uint16_t new_in = static_cast<uint16_t>(
+                eff[k].use | (out & ~eff[k].def));
+            if (new_in != live_in[k]) { live_in[k] = new_in; changed = true; }
+        }
+    }
+    return live_out;
+}
+
+bool Translator::supports_opcode(uint8_t op) {
+    // 3.3: every opcode in the IR set has a deterministic emission rule.
+    // Direct-emission opcodes produce inline machine code; the rest produce a
+    // fixed call site into the 3.3 runtime service stub (see needs_service).
+    switch (op) {
+        case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
+        case IR_LOAD: case IR_STORE: case IR_SPILL: case IR_RELOAD:
+        case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
+        case IR_NEG:
+        case IR_AND: case IR_OR: case IR_XOR: case IR_NOT:
+        case IR_SHL: case IR_SHR: case IR_CMP: case IR_TEST:
+        case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
+        case IR_CALL: case IR_DISPATCH: case IR_RET: case IR_RET_VOID:
+        case IR_SHORT_CIRCUIT_TRUE: case IR_SHORT_CIRCUIT_FALSE:
+        case IR_SHORT_CIRCUIT_VAR:
+        case IR_POOL_ALLOC: case IR_POOL_FREE: case IR_POOL_EVAL:
+        case IR_LOGIC_PUSH: case IR_LOGIC_POP: case IR_LOGIC_AND:
+        case IR_LOGIC_OR: case IR_LOGIC_NOT:
+        case IR_LOGIC_SCOPE_PUSH: case IR_LOGIC_SCOPE_POP:
+        case IR_FFI_CALL: case IR_PTR_BIND: case IR_PTR_FIELD:
+        case IR_PTR_STORE: case IR_PTR_QUERY: case IR_PTR_RELEASE:
+        case IR_FFI_CLOSURE: case IR_FFI_CB_FREE:
+        case IR_FFI_BOX: case IR_FFI_BOX_SET: case IR_FFI_BOX_GET:
+        case IR_FFI_BOX_FREE:
+        case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV:
+        case IR_FCMP:
+        case IR_STR_FMT: case IR_STR_APPEND: case IR_PRINT: case IR_STRLEN:
+        case IR_STR_CMP: case IR_READ: case IR_STR_CONCAT:
+        case IR_ARGC: case IR_ARGV: case IR_STR_LIT: case IR_CHANGE_SET:
+        case IR_FULL_ADD: case IR_FULL_SUB: case IR_FULL_MUL:
+        case IR_FULL_DIV: case IR_FULL_CMP:
+        case IR_FULL_FROM_F64: case IR_FULL_TO_F64:
+        case IR_F32_ADD: case IR_F32_SUB: case IR_F32_MUL: case IR_F32_DIV:
+        case IR_F32_CMP: case IR_F32_FROM_F64: case IR_F32_TO_F64:
+        case IR_FNEG: case IR_FULL_NEG:
+        case IR_I2F64: case IR_F64_TO_I:
+        case IR_I2FULL: case IR_FULL_TO_I:
+        case IR_ICMP:
+        case IR_NOP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// `x / c` (c > 1, not a power of two): multiply-high plus shift, valid for
+// |x| < 2^31. The emitted guard falls back to IDIV outside that range, so the
+// full 64-bit domain stays correct.
+static bool div_magic(int64_t c, uint64_t* out_m, int* out_sh) {
+    if (c <= 1) return false;
+    for (int sh = 32; sh <= 40; ++sh) {
+        const uint64_t m = (1ULL << sh) / static_cast<uint64_t>(c) + 1;
+        if (m > 0xFFFFFFFFull) continue;
+        bool ok = true;
+        const uint64_t probe[] = {0, 1, static_cast<uint64_t>(c) - 1,
+                                  static_cast<uint64_t>(c),
+                                  static_cast<uint64_t>(c) + 1,
+                                  2 * static_cast<uint64_t>(c),
+                                  (1ULL << 31) - 1};
+        for (uint64_t u : probe) {
+            if (((u * m) >> sh) != u / static_cast<uint64_t>(c)) { ok = false; break; }
+        }
+        if (ok) { *out_m = m; *out_sh = sh; return true; }
+    }
+    return false;
+}
+
+bool Translator::needs_service(uint8_t op) {
+    // Effects outside the register file: pool, logic stack, ABI boundary,
+    // call frames, checked division and memory LOAD/STORE. These use the
+    // error-code service protocol (never a C++ exception across the call).
+    switch (op) {
+        case IR_LOAD: case IR_STORE: case IR_DIV: case IR_MOD: case IR_ALEN:
+        case IR_CALL: case IR_DISPATCH:
+        case IR_POOL_ALLOC: case IR_POOL_FREE: case IR_POOL_EVAL:
+        case IR_LOGIC_PUSH: case IR_LOGIC_POP: case IR_LOGIC_AND:
+        case IR_LOGIC_OR: case IR_LOGIC_NOT:
+        case IR_LOGIC_SCOPE_PUSH: case IR_LOGIC_SCOPE_POP:
+        case IR_FFI_CALL: case IR_PTR_BIND: case IR_PTR_FIELD:
+        case IR_PTR_STORE: case IR_PTR_QUERY: case IR_PTR_RELEASE:
+        case IR_FFI_CLOSURE: case IR_FFI_CB_FREE:
+        case IR_FFI_BOX: case IR_FFI_BOX_SET: case IR_FFI_BOX_GET:
+        case IR_FFI_BOX_FREE:
+        case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV:
+        case IR_FCMP:
+        case IR_STR_FMT: case IR_STR_APPEND: case IR_PRINT: case IR_STRLEN:
+        case IR_STR_CMP: case IR_READ: case IR_STR_CONCAT:
+        case IR_ARGC: case IR_ARGV: case IR_STR_LIT: case IR_CHANGE_SET:
+        case IR_FULL_ADD: case IR_FULL_SUB: case IR_FULL_MUL:
+        case IR_FULL_DIV: case IR_FULL_CMP:
+        case IR_FULL_FROM_F64: case IR_FULL_TO_F64:
+        case IR_F32_ADD: case IR_F32_SUB: case IR_F32_MUL: case IR_F32_DIV:
+        case IR_F32_CMP: case IR_F32_FROM_F64: case IR_F32_TO_F64:
+        case IR_FNEG: case IR_FULL_NEG:
+        case IR_I2F64: case IR_F64_TO_I:
+        case IR_I2FULL: case IR_FULL_TO_I:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::unique_ptr<NativeFunction> Translator::translate(const LoadedMsrt& m,
+                                                     uint32_t func_index,
+                                                     bool is_entry) const {
+    if (func_index >= m.functions.size() || !p_.has_emitter) return nullptr;
+    for (const auto& in : m.functions[func_index].insts)
+        if (!supports_opcode(in.opcode)) return nullptr;
+    // 3.4 / 2.7 rule 4: the choice is a STATIC rule of the platform
+    // descriptor, never a runtime counter or a profile.
+    return p_.gpr_resident ? translate_gpr(m, func_index, is_entry)
+                           : translate_frame(m, func_index, is_entry);
+}
+
+// Conservative emission strategy: every JMS slot is lowered to the frame-slot
+// layout. Still deterministic, and the natural behaviour of a descriptor with
+// can_promote_slot = false.
+std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
+                                                          uint32_t func_index,
+                                                          bool is_entry) const {
+    const LoadedFunction& fn = m.functions[func_index];
+    Emitter e;
+    emit_prologue(e, p_, is_entry);
+    std::vector<uint32_t> ir_offsets(fn.insts.size(), 0);
+    std::vector<Fixup> fixups;
+    std::vector<size_t> limit_fixups;
+    std::vector<size_t> error_fixups;
+    std::vector<std::pair<size_t, uint32_t>> call_patches;
+
+    for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
+        const IRInst& in = fn.insts[pc];
+        ir_offsets[pc] = static_cast<uint32_t>(e.here());
+        const int32_t d = reg_index(in.dst);
+        const int32_t a = reg_index(in.src1);
+        const int32_t b = reg_index(in.src2);
+
+        switch (in.opcode) {
+            case IR_MOV_IMM:
+            case IR_MOV_IMM64:
+                emit_mov_imm64(e, in.imm);
+                emit_store_slot(e, d);
+                break;
+            case IR_MOV_REG:
+                emit_load_slot(e, a, 0);
+                emit_store_slot(e, d);
+                break;
+            case IR_ADD: case IR_SUB: case IR_MUL:
+            case IR_AND: case IR_OR:  case IR_XOR: {
+                emit_load_slot(e, a, 0);
+                if (in.flags) emit_mov_imm64(e, in.imm, 1);   // folded constant
+                else          emit_load_slot(e, b, 1);
+                switch (in.opcode) {
+                    case IR_ADD: e.seq({0x48, 0x01, 0xC8}); break;
+                    case IR_SUB: e.seq({0x48, 0x29, 0xC8}); break;
+                    case IR_MUL: e.seq({0x48, 0x0F, 0xAF, 0xC1}); break;
+                    case IR_AND: e.seq({0x48, 0x21, 0xC8}); break;
+                    case IR_OR:  e.seq({0x48, 0x09, 0xC8}); break;
+                    default:     e.seq({0x48, 0x31, 0xC8}); break;
+                }
+                emit_store_slot(e, d);
+                break;
+            }
+            case IR_NEG: case IR_NOT:
+                emit_load_slot(e, a, 0);
+                e.seq(in.opcode == IR_NEG ? std::initializer_list<uint8_t>{0x48,0xF7,0xD8}
+                                          : std::initializer_list<uint8_t>{0x48,0xF7,0xD0});
+                emit_store_slot(e, d);
+                break;
+            case IR_TEST:
+                emit_load_slot(e, a, 0);
+                e.seq({0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x48, 0x0F, 0xB6, 0xC0});
+                emit_store_slot(e, d);
+                break;
+            case IR_CMP: {
+                // Three-way comparison: -1 / 0 / 1, fixed offsets verified.
+                emit_load_slot(e, a, 0);
+                emit_load_slot(e, b, 1);
+                e.seq({0x48, 0x39, 0xC8,              // cmp rax,rcx
+                       0x7C, 0x0B,                    // jl -> less
+                       0x7F, 0x12,                    // jg -> greater
+                       0x48, 0xC7, 0xC0}); e.i32(0);  // mov rax,0
+                e.seq({0xEB, 0x10,                    // jmp -> store
+                       0x48, 0xC7, 0xC0}); e.i32(-1); // mov rax,-1
+                e.seq({0xEB, 0x07,
+                       0x48, 0xC7, 0xC0}); e.i32(1);  // mov rax,1
+                emit_store_slot(e, d);
+                break;
+            }
+            case IR_SHL: case IR_SHR: {
+                emit_load_slot(e, a, 0);
+                emit_load_slot(e, b, 1);
+                e.seq({0x48, 0x83, 0xF9, 0x40,        // cmp rcx,64
+                       0x7D, 0x0A,                    // jge -> zero
+                       0x48, 0x85, 0xC9,              // test rcx,rcx
+                       0x7C, 0x05});                  // jl -> zero
+                e.seq(in.opcode == IR_SHL
+                          ? std::initializer_list<uint8_t>{0x48,0xD3,0xE0}
+                          : std::initializer_list<uint8_t>{0x48,0xD3,0xF8});
+                e.seq({0xEB, 0x03,                    // jmp -> store
+                       0x48, 0x31, 0xC0});            // xor rax,rax
+                emit_store_slot(e, d);
+                break;
+            }
+            case IR_SPILL:
+            case IR_RELOAD:
+                if (in.imm < 0 || in.imm > 4096) return nullptr;
+                // 3.5: frame slots live at frame_base + slot*8, NOT inside
+                // ctx->slots. r12 holds the separately allocated frame area.
+                if (in.opcode == IR_SPILL) {
+                    emit_load_slot(e, a, 0);
+                    emit_frame_store(e, static_cast<int32_t>(in.imm));
+                } else {
+                    emit_frame_load(e, static_cast<int32_t>(in.imm));
+                    emit_store_slot(e, d);
+                }
+                break;
+            case IR_JUMP:
+                if (in.imm <= static_cast<int64_t>(pc)) emit_step_guard(e, limit_fixups);
+                e.b(0xE9);
+                fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
+                e.i32(0);
+                break;
+            case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
+                if (in.imm <= static_cast<int64_t>(pc)) emit_step_guard(e, limit_fixups);
+                emit_load_slot(e, a, 0);
+                e.seq({0x48, 0x85, 0xC0, 0x0F});
+                e.b(in.opcode == IR_BRANCH_TRUE ? 0x85 : 0x84);
+                fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
+                e.i32(0);
+                break;
+            case IR_SHORT_CIRCUIT_TRUE: case IR_SHORT_CIRCUIT_FALSE:
+                emit_mov_imm64(e, in.opcode == IR_SHORT_CIRCUIT_TRUE ? 1 : 0);
+                emit_store_slot(e, d);
+                e.b(0xE9);
+                fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
+                e.i32(0);
+                break;
+            case IR_SHORT_CIRCUIT_VAR:
+                emit_load_slot(e, a, 0);
+                e.seq({0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x48, 0x0F, 0xB6, 0xC0});
+                emit_store_slot(e, d);
+                break;
+            case IR_CALL: {
+                // 3.3 inline cross-function CALL: one shared code page,
+                // arguments in ctx->slots, result via rax / ctx->result.
+                emit_inline_call(e, frame_stride(m),
+                                 static_cast<uint32_t>(in.imm),
+                                 error_fixups, call_patches);
+                e.seq({0x49, 0x8B, 0x45, 0x08});   // mov rax,[r13+8]
+                emit_store_slot(e, d, 0);
+                break;
+            }
+            case IR_RET:
+                emit_load_slot(e, a, 0);
+                emit_epilogue(e);
+                break;
+            case IR_RET_VOID:
+                e.seq({0x48, 0x31, 0xC0});
+                emit_epilogue(e);
+                break;
+            case IR_NOP:
+                e.b(0x90);
+                break;
+            default:
+                // 3.3: a fixed service call site for every opcode whose
+                // effect lives outside the register file. Same step_once()
+                // semantics as the template stub, error-code protocol.
+                if (!needs_service(in.opcode)) return nullptr;
+                emit_service_call(e, func_index, pc, error_fixups, p_);
+                break;
+        }
+    }
+
+    // Implicit fall-through return (matches the template stub: result 0).
+    // A branch whose target equals inst_count jumps here, which is exactly
+    // what the deterministic .jms code generator emits for a merge label at
+    // the end of a function.
+    const size_t fallthrough_off = e.here();
+    e.seq({0x48, 0x31, 0xC0});
+    emit_epilogue(e);
+    const size_t limit_off = e.here();
+    emit_error_return(e, 1);                    // step limit exceeded
+    const size_t error_off = e.here();
+    emit_error_return(e, 2);                    // 3.3 service reported an error
+
+    for (const auto& f : fixups) {
+        if (f.target_ir > ir_offsets.size()) return nullptr;
+        const size_t target = (f.target_ir == ir_offsets.size())
+                            ? fallthrough_off : ir_offsets[f.target_ir];
+        int64_t rel = static_cast<int64_t>(target) -
+                      static_cast<int64_t>(f.at + 4);
+        e.patch_rel32(f.at, static_cast<int32_t>(rel));
+    }
+    for (size_t at : limit_fixups) {
+        int64_t rel = static_cast<int64_t>(limit_off) - static_cast<int64_t>(at + 4);
+        e.patch_rel32(at, static_cast<int32_t>(rel));
+    }
+    for (size_t at : error_fixups) {
+        int64_t rel = static_cast<int64_t>(error_off) - static_cast<int64_t>(at + 4);
+        e.patch_rel32(at, static_cast<int32_t>(rel));
+    }
+
+    auto nf = std::make_unique<NativeFunction>();
+    nf->func_index = func_index;
+    nf->code = std::move(e.c);
+    nf->frame_slots = std::max<uint32_t>(fn.spill_count, 1);
+    nf->frame_size = nf->frame_slots * SLOT_BYTES;   // 3.5: spill slots only
+    nf->hash = native_code_hash(nf->code);
+    nf->call_patches = std::move(call_patches);
+    return nf;
+}
+
+// ---------------------------------------------------------------------------
+// 3.4 GPR-resident emission: the C public slots live in phys_of_slot[] for the
+// whole function. Every emitted instruction uses REX.R / REX.B derived from
+// the platform descriptor, so the IR still contains no ISA register number.
+// Frame-slot operands are normalised through r10/r11 scratch GPRs (3.3).
+// ---------------------------------------------------------------------------
+std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
+                                                         uint32_t func_index,
+                                                         bool is_entry) const {
+    const LoadedFunction& fn = m.functions[func_index];
+    Emitter e;
+    emit_gpr_prologue(e, p_, is_entry);
+    const std::vector<uint16_t> live_out = compute_live_out(fn);
+    // Instructions a jump/branch can land on. A fused compare must not swallow
+    // such an instruction: the landing site would execute past the branch.
+    std::vector<uint8_t> jump_target(fn.insts.size(), 0);
+    for (const auto& x : fn.insts)
+        if ((x.opcode == IR_JUMP || x.opcode == IR_BRANCH_TRUE ||
+             x.opcode == IR_BRANCH_FALSE) &&
+            x.imm >= 0 && static_cast<size_t>(x.imm) < fn.insts.size())
+            jump_target[static_cast<size_t>(x.imm)] = 1;
+    uint32_t skip_pc = UINT32_MAX;      // consumed by the fused compare
+    std::vector<uint32_t> ir_offsets(fn.insts.size(), 0);
+    std::vector<Fixup> fixups;
+    std::vector<size_t> limit_fixups;
+    std::vector<size_t> error_fixups;
+    std::vector<std::pair<size_t, uint32_t>> call_patches;
+
+    for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
+        const IRInst& in = fn.insts[pc];
+        ir_offsets[pc] = static_cast<uint32_t>(e.here());
+        if (pc == skip_pc) continue;    // emitted by the fused compare
+
+        // Operations needing CL, multi-way branches or an 8-bit setcc are
+        // emitted as fixed service call sites. They are not control-flow
+        // changing, so the translated pc still advances to the next IR inst.
+        const bool force_service =
+            in.opcode == IR_TEST ||
+            in.opcode == IR_SHL || in.opcode == IR_SHR ||
+            in.opcode == IR_SHORT_CIRCUIT_VAR;
+        auto emit_svc = [&]() {
+            emit_gpr_sync_out(e, p_);
+            emit_service_call(e, func_index, pc, error_fixups, p_);
+            emit_gpr_sync_in(e, p_);
+        };
+        if (force_service) { emit_svc(); continue; }
+
+        switch (in.opcode) {
+            case IR_MOV_IMM: case IR_MOV_IMM64: {
+                uint8_t d = gpr_dest(p_, in.dst);
+                gpr_imm(e, d, in.imm);
+                gpr_store(e, p_, in.dst, d);
+                break;
+            }
+            case IR_MOV_REG: {
+                uint8_t s = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                gpr_store(e, p_, in.dst, s);
+                break;
+            }
+            case IR_ADD: case IR_SUB: case IR_MUL:
+            case IR_AND: case IR_OR:  case IR_XOR: {
+                uint8_t s1 = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                const uint8_t d = gpr_dest(p_, in.dst);
+                if (in.flags) {
+                    // Folded constant. ADD/SUB are one LEA (no dependence on
+                    // the destination), MUL one IMUL; bitwise ops have no
+                    // three-operand form and keep copy-then-op.
+                    if (in.opcode == IR_ADD || in.opcode == IR_SUB) {
+                        const int32_t disp = static_cast<int32_t>(
+                            in.opcode == IR_ADD ? in.imm : -in.imm);
+                        e.b(static_cast<uint8_t>(0x48 | ((d & 8) ? 0x04 : 0) |
+                                                 ((s1 & 8) ? 0x01 : 0)));
+                        e.b(0x8D);
+                        e.b(static_cast<uint8_t>(0x80 | ((d & 7) << 3) | (s1 & 7)));
+                        e.i32(disp);
+                    } else if (in.opcode == IR_MUL) {
+                        // REX.B addresses r/m (s1); without it, s1=8..15 would
+                        // silently read rax..rdi instead.
+                        e.b(static_cast<uint8_t>(0x48 | ((d & 8) ? 0x04 : 0) |
+                                                 ((s1 & 8) ? 0x01 : 0)));
+                        e.b(0x69);
+                        e.b(static_cast<uint8_t>(0xC0 | ((d & 7) << 3) | (s1 & 7)));
+                        e.i32(static_cast<int32_t>(in.imm));
+                    } else {
+                        if (d != s1) gpr_mov(e, d, s1);
+                        const uint8_t sub = in.opcode == IR_AND ? 4
+                                          : in.opcode == IR_OR  ? 1 : 6;
+                        e.b(static_cast<uint8_t>(0x48 | ((d & 8) ? 0x01 : 0)));
+                        e.b(0x81);
+                        e.b(static_cast<uint8_t>(0xC0 | (sub << 3) | (d & 7)));
+                        e.i32(static_cast<int32_t>(in.imm));
+                    }
+                    gpr_store(e, p_, in.dst, d);
+                    break;
+                }
+                uint8_t s2 = gpr_operand(e, p_, in.src2, GPR_TMP2);
+                if (in.opcode == IR_ADD) {
+                    // LEA computes base+index in one instruction, so the copy
+                    // into the destination disappears. ADD sets flags, but the
+                    // IR never reads them.
+                    e.b(static_cast<uint8_t>(0x48 | ((d & 8) ? 0x04 : 0) |
+                                             ((s2 & 8) ? 0x02 : 0) |
+                                             ((s1 & 8) ? 0x01 : 0)));
+                    e.b(0x8D);
+                    e.b(static_cast<uint8_t>(0x80 | ((d & 7) << 3) | 0x04));
+                    e.b(static_cast<uint8_t>(((s2 & 7) << 3) | (s1 & 7)));
+                    e.i32(0);
+                    gpr_store(e, p_, in.dst, d);
+                    break;
+                }
+                if (d != s1) gpr_mov(e, d, s1);
+                switch (in.opcode) {
+                    case IR_ADD: gpr_bin(e, 0x01, d, s2); break;
+                    case IR_SUB: gpr_bin(e, 0x29, d, s2); break;
+                    case IR_AND: gpr_bin(e, 0x21, d, s2); break;
+                    case IR_OR:  gpr_bin(e, 0x09, d, s2); break;
+                    case IR_XOR: gpr_bin(e, 0x31, d, s2); break;
+                    default:                               // IR_MUL: imul r64,r/m64
+                        e.b(rex_rr(d, s2)); e.seq({0x0F, 0xAF});
+                        e.b(static_cast<uint8_t>(0xC0 | ((d & 7) << 3) | (s2 & 7)));
+                        break;
+                }
+                gpr_store(e, p_, in.dst, d);
+                break;
+            }
+            case IR_NEG: case IR_NOT: {
+                uint8_t s = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                uint8_t d = gpr_dest(p_, in.dst);
+                if (d != s) gpr_mov(e, d, s);
+                gpr_unary(e, in.opcode == IR_NEG ? 3 : 2, d);
+                gpr_store(e, p_, in.dst, d);
+                break;
+            }
+            case IR_SPILL:
+                if (in.imm < 0 || in.imm > 4096) return nullptr;
+                emit_frame_store(e, static_cast<int32_t>(in.imm),
+                                 gpr_operand(e, p_, in.src1, GPR_TMP1));
+                break;
+            case IR_RELOAD: {
+                if (in.imm < 0 || in.imm > 4096) return nullptr;
+                uint8_t d = gpr_dest(p_, in.dst);
+                emit_frame_load(e, static_cast<int32_t>(in.imm), d);
+                gpr_store(e, p_, in.dst, d);
+                break;
+            }
+            case IR_JUMP:
+                if (in.imm <= static_cast<int64_t>(pc)) emit_step_guard(e, limit_fixups);
+                e.b(0xE9);
+                fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
+                e.i32(0);
+                break;
+            case IR_BRANCH_TRUE: case IR_BRANCH_FALSE: {
+                if (in.imm <= static_cast<int64_t>(pc)) emit_step_guard(e, limit_fixups);
+                uint8_t s = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                e.b(rex_rr(s, s)); e.b(0x85);
+                e.b(static_cast<uint8_t>(0xC0 | ((s & 7) << 3) | (s & 7)));
+                e.seq({0x0F, static_cast<uint8_t>(
+                    in.opcode == IR_BRANCH_TRUE ? 0x85 : 0x84)});
+                fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
+                e.i32(0);
+                break;
+            }
+            case IR_SHORT_CIRCUIT_TRUE: case IR_SHORT_CIRCUIT_FALSE: {
+                uint8_t d = gpr_dest(p_, in.dst);
+                gpr_imm(e, d, in.opcode == IR_SHORT_CIRCUIT_TRUE ? 1 : 0);
+                gpr_store(e, p_, in.dst, d);
+                e.b(0xE9);
+                fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
+                e.i32(0);
+                break;
+            }
+            // -----------------------------------------------------------------
+            // Inline integer relation -> bool: cmp + setcc + movzx.
+            // `cmp` writes no register, so the operands are read where they
+            // live; SETcc (SDM Vol.2A) then materialises the bool, and MOVZX
+            // widens the byte without touching the flags.
+            case IR_ICMP: {
+                // 0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=  ->  SETE/NE/L/LE/G/GE
+                static const uint8_t kSetcc[6] = {0x94, 0x95, 0x9C, 0x9E, 0x9F, 0x9D};
+                const uint8_t rel = in.flags & 0x07;
+                uint8_t cc = rel < 6 ? kSetcc[rel] : 0x94;
+
+                // ---- compare-and-branch fusion ---------------------------
+                // `cmp; setcc; movzx; test; je` is a five-deep dependency
+                // chain; `cmp; jcc` is two. Fuse when the very next
+                // instruction branches on exactly this bool, the slot is dead
+                // afterwards, and the branch is not a landing site (a jump into
+                // it would otherwise skip the branch).
+                const IRInst* nx = nullptr;
+                if (pc + 1 < fn.insts.size() && !jump_target[pc + 1] &&
+                    live_out.size() > pc + 1 &&
+                    (live_out[pc + 1] & slot_bit(in.dst)) == 0) {
+                    const IRInst& cand = fn.insts[pc + 1];
+                    if ((cand.opcode == IR_BRANCH_TRUE ||
+                         cand.opcode == IR_BRANCH_FALSE) &&
+                        cand.src1 == in.dst)
+                        nx = &cand;
+                }
+                // The step guard uses r10 as scratch, so it must run before the
+                // operands are loaded into it.
+                if (nx && nx->imm <= static_cast<int64_t>(pc + 1))
+                    emit_step_guard(e, limit_fixups);
+
+                uint8_t a = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                if (in.flags & 0x08) {                  // cmp r/m64, imm32
+                    e.b(static_cast<uint8_t>(0x48 | ((a & 8) ? 0x01 : 0)));
+                    e.b(0x81);
+                    e.b(static_cast<uint8_t>(0xF8 | (a & 7)));
+                    e.i32(static_cast<int32_t>(in.imm));
+                } else {
+                    uint8_t b = gpr_operand(e, p_, in.src2, GPR_TMP2);
+                    gpr_cmp_reg(e, a, b);
+                }
+
+                if (nx) {
+                    if (nx->opcode == IR_BRANCH_FALSE) cc ^= 1;
+                    // SETcc and Jcc share the condition numbering but not the
+                    // opcode: Jcc is SETcc - 0x10 (JE=84 vs SETE=94).
+                    e.seq({0x0F, static_cast<uint8_t>(cc - 0x10)});
+                    fixups.push_back({e.here(), static_cast<uint32_t>(nx->imm)});
+                    e.i32(0);
+                    skip_pc = pc + 1;
+                    break;
+                }
+                // SETcc writes only the low byte; MOVZX then widens it in
+                // place. Doing it in the destination itself saves the move
+                // that the scratch-register version needs.
+                const uint8_t d = gpr_dest(p_, in.dst);
+                gpr_setcc(e, cc, d);
+                e.b(static_cast<uint8_t>(0x48 | ((d & 8) ? 0x04 : 0) |
+                                         ((d & 8) ? 0x01 : 0)));
+                e.seq({0x0F, 0xB6});
+                e.b(static_cast<uint8_t>(0xC0 | ((d & 7) << 3) | (d & 7)));
+                gpr_store(e, p_, in.dst, d);
+                break;
+            }
+            // -----------------------------------------------------------------
+            // Inline three-way compare: dst = (a > b) - (a < b), i.e. -1/0/1.
+            //
+            // IR_CMP is the front end's building block for EVERY integer
+            // relation, so this one instruction decides whether a loop
+            // condition costs a service call. The sequence mirrors the SDM's
+            // CMP/SETcc rules (Vol.2A "CMP", "SETcc"): CMP writes no register,
+            // so both operands can be read wherever they live; MOV (unlike
+            // XOR) does not disturb the flags, which is what lets the two
+            // SETcc results be materialised afterwards.
+            //
+            //   cmp  a, b        ; flags = a - b
+            //   mov  r10d, 0     ; no flag change
+            //   mov  r11d, 0
+            //   setg r11b        ; r11 = a > b
+            //   setl r10b        ; r10 = a < b
+            //   sub  r11, r10    ; r11 = -1 / 0 / +1
+            case IR_CMP: {
+                uint8_t a = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                uint8_t b = gpr_operand(e, p_, in.src2, GPR_TMP2);
+                gpr_cmp_reg(e, a, b);
+                gpr_zero32(e, GPR_TMP1);
+                gpr_zero32(e, GPR_TMP2);
+                gpr_setcc(e, 0x9F, GPR_TMP2);        // SETG
+                gpr_setcc(e, 0x9C, GPR_TMP1);        // SETL
+                gpr_bin(e, 0x29, GPR_TMP2, GPR_TMP1);// sub r11, r10
+                gpr_store(e, p_, in.dst, GPR_TMP2);
+                break;
+            }
+            // -----------------------------------------------------------------
+            // Inline 64-bit divide / remainder.
+            //
+            // Reference: Intel SDM Vol.2B "IDIV" (REX.W + F7 /7): the dividend
+            // is RDX:RAX, the quotient lands in RAX and the remainder in RDX;
+            // non-integral results truncate toward zero, which matches the
+            // interpreter's C++ `/` and `%`. The same page states that #DE is
+            // raised when the divisor is 0 OR when the quotient does not fit.
+            //
+            // #DE is a CPU trap (an OS signal / SEH exception), not a JMS
+            // error, so BOTH conditions must be caught before `idiv` runs:
+            //   * divisor == 0
+            //   * dividend == INT64_MIN && divisor == -1  (quotient overflow)
+            // Only these two are guarded -- full ABI-grade protection (signal
+            // handlers, stack probes, unwinding) is out of scope until the JMS
+            // ABI is settled, per the current constraint.
+            //
+            // The slow path re-enters this instruction's 3.3 service stub,
+            // which raises the same errors the interpreter does.
+            case IR_DIV: case IR_MOD: {
+                // RAX and RDX are slots 0 and 2 under both descriptors, so the
+                // divide implicitly clobbers two live slots. Two pushes (16 B)
+                // keep the 16-byte call alignment the stub needs, and cost
+                // nothing on the fast path (store-forwarded).
+                // Save RAX/RDX only when a later instruction can still read
+                // slot 0/2: with liveness the common case needs nothing.
+                // A slot this instruction DEFINES never needs saving: the
+                // result overwrites it anyway (`DIV d=r2` makes slot 2 dead).
+                const uint16_t lv = pc < live_out.size() ? live_out[pc] : kAllSlots;
+                const uint32_t dst_slot = reg_index(in.dst);
+                const bool save0 = (lv & 0x0001) != 0 && dst_slot != 0;
+                const bool save2 = (lv & 0x0004) != 0 && dst_slot != 2;
+                if (save0) e.b(0x50);            // push rax
+                if (save2) e.b(0x52);            // push rdx
+                // Divisor first: it must not sit in RAX/RDX (x86 encodings 0
+                // and 2, i.e. slots 0 and 2), which CQO and IDIV own. A
+                // frame-slot operand arrives in r11 already.
+                //
+                // A folded constant divisor makes both #DE conditions provably
+                // impossible -- 0 is rejected at compile time and the only
+                // overflow case is INT64_MIN / -1 -- so the whole guard
+                // sequence disappears from the hot path. This is why
+                // `i / 7` is worth folding even though IDIV still needs a
+                // register operand.
+                const bool const_div = in.flags != 0 && in.imm != 0 && in.imm != -1;
+                uint64_t magic = 0;
+                int magic_sh = 0;
+                const bool fast_ok =
+                    in.opcode == IR_DIV && const_div && in.imm > 1 &&
+                    (in.imm & (in.imm - 1)) != 0 &&
+                    div_magic(in.imm, &magic, &magic_sh);
+                uint8_t div;
+                if (in.flags) {
+                    // Deferred: the constant divisor is only needed by IDIV,
+                    // and the fast path below never executes it.
+                    if (!fast_ok) {
+                        e.seq({0x49, 0xBB});          // mov r11, imm64
+                        e.i64(in.imm);
+                    }
+                    div = GPR_TMP2;
+                } else {
+                    div = gpr_operand(e, p_, in.src2, GPR_TMP2);
+                    if (div == 0 || div == 2) {
+                        gpr_mov(e, GPR_TMP2, div);
+                        div = GPR_TMP2;
+                    }
+                }
+                uint8_t num = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                gpr_mov(e, 0, num);              // rax = dividend
+                if (!fast_ok) e.seq({0x48, 0x99});// cqo: rdx = sign(rax)
+
+                auto jcc = [&](uint8_t cc) {     // rel32, patched below
+                    e.seq({0x0F, cc});
+                    const size_t at = e.here();
+                    e.i32(0);
+                    return at;
+                };
+                size_t j_zero = 0, j_ne = 0, j_ovf = 0;
+                const bool guarded = !const_div;
+                if (guarded) {
+                    gpr_test(e, div);                // divisor == 0 -> #DE
+                    j_zero = jcc(0x84);              // jz  slow
+                    gpr_cmp_imm8(e, div, -1);        // divisor == -1 is the only
+                    j_ne = jcc(0x85);                // jne .go    overflow case
+                }
+                if (guarded) {
+                    // divisor == -1: the only overflow is INT64_MIN / -1.
+                    e.seq({0x49, 0xBA});         // mov r10, INT64_MIN
+                    e.i64(INT64_MIN);
+                    e.seq({0x4C, 0x39, 0xD0});   // cmp rax, r10
+                    j_ovf = jcc(0x84);           // je  slow
+                }
+                // Constant-divisor fast path. `rax` already holds the
+                // dividend; a magic multiply replaces a ~40-cycle IDIV.
+                size_t j_hi = 0, j_lo = 0, j_fast = 0;
+                if (fast_ok) {
+                    e.seq({0x48, 0x3D}); e.i32(0x7FFFFFFF);   // cmp rax, 2^31-1
+                    j_hi = jcc(0x8F);                         // jg  idiv
+                    e.seq({0x48, 0x3D});
+                    e.i32(static_cast<int32_t>(0x80000000u));  // cmp rax, -2^31
+                    j_lo = jcc(0x8C);                         // jl  idiv
+                    e.seq({0x49, 0x89, 0xC3});                // mov r11, rax
+                    e.seq({0x49, 0xC1, 0xFB, 0x3F});          // sar r11, 63
+                    e.seq({0x4C, 0x31, 0xD8});                // xor rax, r11
+                    e.seq({0x4C, 0x29, 0xD8});                // sub rax, r11 -> |x|
+                    e.seq({0x49, 0xBA});                      // movabs r10, magic
+                    e.i64(static_cast<int64_t>(magic));
+                    // Two-operand IMUL: the product fits in 64 bits here
+                    // (|x| < 2^31, magic < 2^32), so the low half IS the value.
+                    // The one-operand form would put it in rdx and leave rax
+                    // untouched -- that bug produced a quotient of 0.
+                    e.seq({0x49, 0x0F, 0xAF, 0xC2});          // imul rax, r10
+                    e.seq({0x48, 0xC1, 0xE8});                // shr rax, imm8
+                    e.b(static_cast<uint8_t>(magic_sh));
+                    e.seq({0x4C, 0x31, 0xD8});                // xor rax, r11
+                    e.seq({0x4C, 0x29, 0xD8});                // sub rax, r11
+                    e.b(0xE9);                                // jmp res_ready
+                    j_fast = e.here();
+                    e.i32(0);
+                }
+                const size_t go = e.here();
+                if (fast_ok) {
+                    e.seq({0x49, 0xBB});             // mov r11, imm64
+                    e.i64(in.imm);
+                    e.seq({0x48, 0x99});             // cqo
+                }
+                e.b(rex_r(div)); e.b(0xF7);      // idiv r/m64
+                e.b(static_cast<uint8_t>(0xF8 | (div & 7)));
+                // Quotient (DIV) or remainder (MOD) into scratch, then restore
+                // the two slots before writing the destination (it may BE
+                // slot 0 or slot 3).
+                const uint8_t res = in.opcode == IR_DIV ? 0 : 2;
+                const bool res_lost = (res == 0 ? save0 : save2);
+                const size_t res_ready = e.here();
+                if (res_lost) gpr_mov(e, GPR_TMP1, res);
+                if (save2) e.b(0x5A);            // pop rdx
+                if (save0) e.b(0x58);            // pop rax
+                gpr_store(e, p_, in.dst, res_lost ? GPR_TMP1 : res);
+                e.b(0xE9);                       // jmp done
+                const size_t j_done = e.here();
+                e.i32(0);
+                const size_t slow = e.here();
+                if (save2) e.b(0x5A);            // pop rdx
+                if (save0) e.b(0x58);            // pop rax
+                emit_gpr_sync_out(e, p_);
+                emit_service_call(e, func_index, pc, error_fixups, p_);
+                emit_gpr_sync_in(e, p_);
+                const size_t done = e.here();
+                auto link = [&](size_t at, size_t target) {
+                    e.patch_rel32(at, static_cast<int32_t>(
+                        target - (at + 4)));
+                };
+                if (guarded) {
+                    link(j_zero, slow);
+                    link(j_ne, go);
+                    link(j_ovf, slow);
+                }
+                link(j_done, done);
+                if (fast_ok) {
+                    link(j_hi, go);
+                    link(j_lo, go);
+                    link(j_fast, res_ready);
+                }
+                break;
+            }
+            case IR_CALL: {
+                emit_gpr_sync_out(e, p_);
+                emit_inline_call(e, frame_stride(m),
+                                 static_cast<uint32_t>(in.imm),
+                                 error_fixups, call_patches);
+                gpr_mov(e, GPR_TMP1, 0);       // preserve result across reload
+                emit_gpr_sync_in_window(e, p_);
+                uint8_t dst = gpr_dest(p_, in.dst);
+                gpr_mov(e, dst, GPR_TMP1);
+                gpr_store(e, p_, in.dst, dst);
+                break;
+            }
+            case IR_RET: {
+                uint8_t s = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                gpr_mov(e, 0, s);              // rax = result
+                emit_gpr_epilogue(e, p_);
+                break;
+            }
+            case IR_RET_VOID:
+                e.seq({0x48, 0x31, 0xC0});
+                emit_gpr_epilogue(e, p_);
+                break;
+            case IR_NOP:
+                e.b(0x90);
+                break;
+            default:
+                if (!needs_service(in.opcode)) return nullptr;
+                emit_svc();
+                break;
+        }
+    }
+
+    const size_t fallthrough_off = e.here();
+    e.seq({0x48, 0x31, 0xC0});
+    emit_gpr_epilogue(e, p_);
+    const size_t limit_off = e.here();
+    emit_gpr_error_return(e, 1);
+    const size_t error_off = e.here();
+    emit_gpr_error_return(e, 2);
+
+    for (const auto& f : fixups) {
+        if (f.target_ir > ir_offsets.size()) return nullptr;
+        const size_t target = (f.target_ir == ir_offsets.size())
+                            ? fallthrough_off : ir_offsets[f.target_ir];
+        int64_t rel = static_cast<int64_t>(target) -
+                      static_cast<int64_t>(f.at + 4);
+        e.patch_rel32(f.at, static_cast<int32_t>(rel));
+    }
+    for (size_t at : limit_fixups) {
+        int64_t rel = static_cast<int64_t>(limit_off) - static_cast<int64_t>(at + 4);
+        e.patch_rel32(at, static_cast<int32_t>(rel));
+    }
+    for (size_t at : error_fixups) {
+        int64_t rel = static_cast<int64_t>(error_off) - static_cast<int64_t>(at + 4);
+        e.patch_rel32(at, static_cast<int32_t>(rel));
+    }
+
+    auto nf = std::make_unique<NativeFunction>();
+    nf->func_index = func_index;
+    nf->code = std::move(e.c);
+    nf->frame_slots = std::max<uint32_t>(fn.spill_count, 1);
+    nf->frame_size = nf->frame_slots * SLOT_BYTES;
+    nf->hash = native_code_hash(nf->code);
+    nf->call_patches = std::move(call_patches);
+    return nf;
+}
+
+uint64_t native_code_hash(const std::vector<uint8_t>& code) {
+    uint64_t h = 14695981039346656037ull;
+    for (uint8_t b : code) { h ^= b; h *= 1099511628211ull; }
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// 3.5 Executor: RW -> RX one-way switch (W^X)
+// ---------------------------------------------------------------------------
+static int64_t runtime_result(JmsContext* ctx);
+
+int64_t Executor::execute(const NativeFunction& fn, JmsContext* ctx,
+                           void* frame_base) {
+    if (!ctx || fn.code.empty()) return 0;
+    const size_t size = fn.code.size();
+#ifdef _WIN32
+    void* mem = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) throw JmsError("executor: cannot allocate RW code page");
+    std::memcpy(mem, fn.code.data(), size);
+    DWORD old = 0;
+    if (!VirtualProtect(mem, size, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        throw JmsError("executor: RW->RX switch failed");
+    }
+#else
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t mapped = ((size + ps - 1) / ps) * ps;
+    void* mem = mmap(nullptr, mapped, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) throw JmsError("executor: cannot allocate RW code page");
+    std::memcpy(mem, fn.code.data(), size);
+    if (mprotect(mem, mapped, PROT_READ | PROT_EXEC) != 0) {
+        munmap(mem, mapped);
+        throw JmsError("executor: RW->RX switch failed");
+    }
+#endif
+    // 3.5: int (*)(JmsContext*, void* frame_base). The 64-bit result is an
+    // out parameter in ctx->result; failures use ctx->error, while rax keeps
+    // the value so an inline CALL caller can pick it up.
+    using EntryFn = int64_t (*)(JmsContext*, void*);
+    EntryFn entry = reinterpret_cast<EntryFn>(mem);
+    (void)entry(ctx, frame_base);
+#ifdef _WIN32
+    VirtualFree(mem, 0, MEM_RELEASE);
+#else
+    munmap(mem, mapped);
+#endif
+    return runtime_result(ctx);
+}
+
+// Shared error translation for the single-function and program executors.
+static int64_t runtime_result(JmsContext* ctx) {
+    if (ctx->error != 0) {
+        std::string msg;
+        if (ctx->error == 1) msg = "step limit exceeded (possible infinite loop)";
+        else if (ctx->last_error && ctx->service_self) {
+            const char* s = ctx->last_error(ctx->service_self);
+            msg = (s && *s) ? s : "runtime service stub reported an error";
+        } else msg = "translated execution reported a runtime error";
+        throw JmsError(msg);
+    }
+    return ctx->result;
+}
+
+// 3.3 inline CALL: translate every function into ONE RW->RX page. Calls are
+// rel32 within that page, so no per-call allocation or service transition is
+// needed; frame layers live in a caller-provided contiguous area.
+int64_t Executor::execute_program(const std::vector<const NativeFunction*>& funcs,
+                                  uint32_t entry_index, JmsContext* ctx,
+                                  void* frame_base, uint32_t /*frame_stride*/) {
+    if (!ctx || entry_index >= funcs.size() || !funcs[entry_index]) return 0;
+    std::vector<uint32_t> offsets(funcs.size(), 0);
+    std::vector<uint8_t> code;
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        offsets[i] = static_cast<uint32_t>(code.size());
+        if (funcs[i]) code.insert(code.end(), funcs[i]->code.begin(), funcs[i]->code.end());
+    }
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        if (!funcs[i]) continue;
+        for (const auto& cp : funcs[i]->call_patches) {
+            if (cp.second >= funcs.size() || !funcs[cp.second])
+                throw JmsError("inline CALL target has no translated code");
+            const size_t at = offsets[i] + cp.first;
+            if (at + 4 > code.size())
+                throw JmsError("inline CALL patch outside the code page");
+            const int64_t rel = static_cast<int64_t>(offsets[cp.second]) -
+                                static_cast<int64_t>(at + 4);
+            const uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(rel));
+            for (int k = 0; k < 4; ++k)
+                code[at + k] = static_cast<uint8_t>((u >> (8 * k)) & 0xFF);
+        }
+    }
+    const size_t size = code.size();
+#ifdef _WIN32
+    void* mem = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) throw JmsError("executor: cannot allocate RW code page");
+    std::memcpy(mem, code.data(), size);
+    DWORD old = 0;
+    if (!VirtualProtect(mem, size, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        throw JmsError("executor: RW->RX switch failed");
+    }
+#else
+    const long ps = sysconf(_SC_PAGESIZE);
+    const size_t mapped = ((size + ps - 1) / ps) * ps;
+    void* mem = mmap(nullptr, mapped, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) throw JmsError("executor: cannot allocate RW code page");
+    std::memcpy(mem, code.data(), size);
+    if (mprotect(mem, mapped, PROT_READ | PROT_EXEC) != 0) {
+        munmap(mem, mapped);
+        throw JmsError("executor: RW->RX switch failed");
+    }
+#endif
+    using EntryFn = int64_t (*)(JmsContext*, void*);
+    EntryFn entry = reinterpret_cast<EntryFn>(
+        static_cast<uint8_t*>(mem) + offsets[entry_index]);
+    (void)entry(ctx, frame_base);
+#ifdef _WIN32
+    VirtualFree(mem, 0, MEM_RELEASE);
+#else
+    munmap(mem, mapped);
+#endif
+    return runtime_result(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// 3.6 / appendix B.2 .ump cache
+// ---------------------------------------------------------------------------
+uint32_t UmpCache::checksum(const std::vector<uint8_t>& code) {
+    uint32_t h = 2166136261u;
+    for (uint8_t b : code) { h ^= b; h *= 16777619u; }
+    return h;
+}
+UmpCache::UmpCache(std::string runtime_dir, const PlatformDesc& p)
+    : dir_(std::move(runtime_dir)), p_(p) {}
+std::string UmpCache::path_for(uint64_t msrt_hash, uint32_t func_index) const {
+    return (fs::path(dir_) / "ump" /
+            (fingerprint_hex(p_) + "-" + Translator::revision() + "-" +
+             hex64(msrt_hash) + "-" + std::to_string(func_index) +
+             ".ump")).string();
+}
+bool UmpCache::save(const std::string& path, const NativeFunction& fn,
+                    uint64_t msrt_hash) const {
+    std::error_code ec;
+    fs::create_directories(fs::path(path).parent_path(), ec);
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return false;
+    UmpHeader h{};
+    std::memcpy(h.magic, "UMP\0", 4);
+    h.version = 2;
+    std::memcpy(h.platform, p_.platform_fp.data(), 16);
+    h.msrt_hash = msrt_hash;
+    h.code_size = static_cast<uint32_t>(fn.code.size());
+    h.checksum = checksum(fn.code);
+    out.write(reinterpret_cast<const char*>(&h), sizeof(h));
+    out.write(reinterpret_cast<const char*>(fn.code.data()),
+              static_cast<std::streamsize>(fn.code.size()));
+    return static_cast<bool>(out);
+}
+std::unique_ptr<NativeFunction> UmpCache::load(const std::string& path,
+                                               uint64_t msrt_hash) const {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return nullptr;
+    UmpHeader h{};
+    in.read(reinterpret_cast<char*>(&h), sizeof(h));
+    if (!in || std::memcmp(h.magic, "UMP\0", 4) != 0 || h.version != 2 ||
+        std::memcmp(h.platform, p_.platform_fp.data(), 16) != 0 ||
+        h.msrt_hash != msrt_hash || h.code_size > (1u << 24)) return nullptr;
+    std::vector<uint8_t> code(h.code_size);
+    if (h.code_size) in.read(reinterpret_cast<char*>(code.data()), h.code_size);
+    if (!in || checksum(code) != h.checksum) return nullptr;
+    auto nf = std::make_unique<NativeFunction>();
+    nf->code = std::move(code);
+    nf->frame_size = 0;      // recomputed by the caller
+    nf->hash = native_code_hash(nf->code);
+    // Inline CALL needs rel32 patch data that the 2.0 cache header does not
+    // carry; functions with CALL are simply retranslated (cheap and exact).
+    return nf;
+}
+
+} // namespace jms

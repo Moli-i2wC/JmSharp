@@ -1,0 +1,64 @@
+// A str -> int map built entirely on the class system and the container
+// protocol (`__len` / `__get`). Linear probing over a flat key/value pair of
+// pool blocks: correct and small, and the `for (auto e : m)` form works because
+// `__get` returns an entry object.
+$include <mstring.msh>
+
+class MapEntry {
+    str k;
+    int v;
+}
+
+class MapStrInt {
+    mpit keys;      // string handles
+    mpit vals;      // int values
+    int  n;         // entries in use
+    int  cap;       // capacity
+
+    int find(str key) {
+        int i = 0;
+        while (i < n) {
+            str cur = sget(keys, i);
+            if (cur == key) { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    int put(str key, int val) {
+        // A bare field reads through `this`, but a field cannot be the base of
+        // an indexed assignment, so the blocks are copied into locals first.
+        mpit vs = vals;
+        int at = find(key);
+        if (at >= 0) {
+            vs[at] = val;
+            return 0;
+        }
+        if (n >= cap) { return -1; }        // full: no growth yet
+        mpit ks = keys;
+        sset(ks, n, key);
+        vs[n] = val;
+        n = n + 1;
+        return 0;
+    }
+
+    int has(str key) {
+        if (find(key) >= 0) { return 1; }
+        return 0;
+    }
+
+    int get(str key) {
+        int at = find(key);
+        if (at < 0) { return 0; }
+        return vals[at];
+    }
+
+    int __len() { return n; }
+    MapEntry __get(int i) { return new MapEntry(sget(keys, i), vals[i]); }
+}
+
+//  needs a literal element count, so the factory fixes the capacity.
+// A run-time-sized alloc is a separate language change.
+MapStrInt make_map() {
+    return new MapStrInt(alloc(16), alloc(16), 0, 16);
+}

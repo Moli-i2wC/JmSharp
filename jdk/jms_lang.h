@@ -1,0 +1,310 @@
+#pragma once
+// Stage 2 front end (whitepaper 13.2): a minimal .jms source language that
+// compiles into the SAME Program model / .msrt v2 image as the .msa assembler.
+// This is a deliberately small subset, NOT the full language specification
+// (whitepaper 13.4 lists "JMS Language Specification" as still to be written).
+#include <map>
+#include "common/jms_core.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace jms {
+
+// Public facade: parse -> type check -> IR generation. Throws JmsError.
+// `file` is only used for diagnostics; the default keeps existing callers and
+// tests working without a path.
+struct JEnv;
+Program compile_jms(const std::string& source,
+                    const std::string& file = "<source>",
+                    JEnv* env_out = nullptr,
+                    std::string* class_out = nullptr,
+                    bool library = false);
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+enum class Tok : uint8_t {
+    End, Ident, IntLit, F64Lit, F32Lit, FullLit,
+    KwInt, KwBool, KwVoid, KwF64, KwF32, KwFull, KwMpit, KwStr, KwTrue, KwFalse,
+    Dot,                                         // `p.x`
+    KwIf, KwElse, KwWhile, KwFor, KwBreak, KwContinue, KwReturn,
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket,
+    Comma, Semi, Colon,
+    Assign, Plus, Minus, Star, Slash, Percent,
+    Lt, Gt, Le, Ge, Eq, Ne, Spaceship, Shl, Shr,
+    AndAnd, OrOr, Bang, PlusPlus,
+    At, Dollar, TildeArrow, StrLit, StrInterp,   // v0.1.0 符号篇 / change 篇
+    Include,                                     // `$include <path>`
+    Amp,                                         // `&` in `const T&` parameters
+    Hash,                                        // `#ifdef(...)` / `#if(...)`
+    Unknown,
+};
+struct Token {
+    Tok         kind = Tok::End;
+    std::string text;          // identifier / raw literal spelling
+    int64_t     ival = 0;      // IntLit value
+    size_t      line = 1;
+    size_t      col  = 1;
+};
+std::vector<Token> lex_jms(const std::string& source);
+
+// ---------------------------------------------------------------------------
+// AST
+// ---------------------------------------------------------------------------
+// `Mpit` is the resource-pool entry type: the address of one entry inside a
+// pool block. It is FIRST CLASS — a declared type, not an int convention — so
+// `alloc(n)` yields it, `p[i]` requires it, and arithmetic on it is rejected at
+// compile time. Its 64-bit carriage is that entry address.
+// `Param` is a template type parameter (`T` in `@templete ... [typename T]`).
+// It exists only while a template body is being parsed; instantiation replaces
+// it with a concrete type before code generation.
+// `Obj` is a record handle; the class name travels in JParam::type_name /
+// Stmt::type_name, the same slot a template parameter uses.
+enum class JType : uint8_t { Int, Bool, Void, Error, Float, Float32, Full, Mpit, Str, Param, Obj };
+const char* jtype_name(JType t);
+
+struct Expr;
+using ExprPtr = std::unique_ptr<Expr>;
+enum class ExprKind : uint8_t {
+    IntLit, BoolLit, StrLit, StrInterp, F64Lit, F32Lit, FullLit,
+    Var, Unary, Binary, Call, Index,
+    New,        // `new Point(1, 2)` -- `a` = args
+    Member,     // `p.x`              -- a = object, name = field
+    MethodCall  // `p.move(3)`        -- a = object, name = method, args
+};
+struct Expr {
+    ExprKind kind = ExprKind::IntLit;
+    int64_t  ival = 0;
+    bool     bval = false;
+    std::string name;                 // Var / Call / StrLit (decoded text)
+    std::string op;                   // Unary / Binary
+    ExprPtr a, b;                     // operands; Index: a=base, b=subscript
+    std::vector<ExprPtr> args;        // Call
+    int64_t dispatch_seq = -1;        // f[tag(n)](...): Change dispatch index
+    size_t  line = 1;                 // 1-based
+    size_t  col  = 1;                 // 1-based, for diagnostics
+};
+
+struct Stmt;
+using StmtPtr = std::unique_ptr<Stmt>;
+enum class StmtKind : uint8_t {
+    VarDecl, Assign, IndexAssign, Return, If, While, For, ForEach,
+    Break, Continue, Block, ExprStmt,
+    Cout,                                    // `cout << expr;` / `cout(expr);`
+    Read,                                    // `int n << cin;` / `cin >> n;`
+    Switch,                                  // `switch (x) { case v: {...}, else: {...} }`
+    MemberAssign,                            // `p.x = v;` (index = the Member)
+    ChangeLoad                               // `$load(Root, "tag");` / `$unload(...)`
+};
+struct Stmt {
+    StmtKind kind = StmtKind::ExprStmt;
+    std::string name;                 // VarDecl / Assign / IndexAssign (base)
+    JType    declared = JType::Int;   // VarDecl / function return type marker
+    std::string type_name;            // `T` when Param, class name when Obj
+    ExprPtr  expr;                    // init / value / cond / return value
+    ExprPtr  index;                   // IndexAssign: subscript
+    StmtPtr  update;                  // For: assignment or expression
+    StmtPtr  init;                    // For: initialiser statement
+    std::vector<StmtPtr> body;        // If-then / While body
+    std::vector<StmtPtr> else_body;   // If-else
+    bool     load_on = true;          // ChangeLoad: $load / $unload
+    // `int[3] pos = {1,2,3};` -- fixed-length array with an initialiser list.
+    // array_len == 0 means a plain scalar declaration.
+    int64_t  array_len = 0;
+    std::vector<ExprPtr> array_init;
+    size_t   line = 1;                // 1-based
+    size_t   col  = 1;                // 1-based, for diagnostics
+};
+
+// `~> [$Core::SystemMainWindow::init_program, #ifdef(___windows___)]`
+// A hook is a *pre-start* patch: `@edit` shadows an existing member (same
+// type required), `@add` attaches a new one. Unlike @change there is no
+// dispatch table involved, so a hook is usable before the change system is up.
+struct JCond {
+    enum class Kind : uint8_t { Defined, Compare };
+    Kind        kind = Kind::Defined;
+    std::string sym;      // ___windows___
+    std::string op;       // ">=", ">", "==", "<=", "<", "!="
+    int64_t     value = 0;
+};
+struct JHook {
+    bool                is_edit = true;   // @edit vs @add
+    std::string         object;           // "$Core::SystemMainWindow"
+    std::string         member;           // "init_program" (may be empty)
+    std::vector<JCond>  conds;            // all must hold (&&)
+    size_t              line = 1;
+};
+
+struct JParam {
+    JType type = JType::Int;
+    std::string name;
+    size_t line = 1;
+    std::string type_name;   // `T` when type == Param
+};
+
+// v0.1.0 change 篇 / 符号篇: @root / @change / @Lchange plus the `~>`
+// contract list. A seq inside tag(seq) is resolved to a dispatch index at
+// compile time (global tag assignment is the loader's job, 4.6).
+enum class JChangeKind : uint8_t { None, Root, Change, LChange };
+struct JContract {
+    std::string ret_type;                // declared return type token
+    int64_t     seq = -1;                // tag(n); -1 = dynamic/implicit
+    std::vector<std::string> bindings;   // {val = input[0]} -> val
+    // change v2: `~> [Root, {param: slot, ...}, "tag"]`
+    std::string v2_root;                 // empty when this is a v0.1 contract
+    std::string v2_tag;
+    std::vector<std::pair<std::string, std::string>> v2_binds;  // param <- slot
+};
+struct JFunc {
+    JType       ret = JType::Int;
+    std::string ret_type_name;          // class name when ret == Obj
+    std::string name;
+    std::vector<JParam> params;
+    std::vector<StmtPtr> body;
+    JChangeKind change = JChangeKind::None;
+    JContract   contract;
+    // `@entry` marks an entry method; `@main(priority = N)` orders several of
+    // them (symbol reference 3.2). Several functions may carry @entry: the
+    // image records the highest-priority one and the runner can pick another.
+    bool        is_entry = false;
+    int         priority = 0;
+    // `@logic` + `~> ["<op>", {params}, <type>]`: this function implements an
+    // operator for a type. The compiler resolves `a op b` to a direct call.
+    bool        is_logic = false;
+    std::string logic_op;
+    JType       logic_type = JType::Error;
+    std::string logic_type_name;        // class name when logic_type == Obj
+    // Template bookkeeping: `ret_name` is `T` when the return type is a
+    // parameter, and `owner` names the template class this method came from.
+    std::string ret_name;
+    std::string owner;
+    // Set when the function carries `~> [target, conditions]`.
+    bool        has_hook = false;
+    JHook       hook;
+    size_t line = 1;
+};
+// A class is a record: fields laid out in one pool block, plus methods that
+// receive the object handle as an implicit first argument (`this`).
+struct JClassField {
+    JType       type = JType::Int;
+    std::string name;
+    size_t      line = 1;
+};
+// `@root::change` object: slots are the change's parameters, `@main` is the
+// dispatcher whose return type is what a child change must return.
+struct JRootChange {
+    std::string              name;
+    std::string              main_name;      // the @main method's name
+    JType                    ret = JType::Void;   // what a child change must return
+    std::vector<std::string> slot_names;     // field order (= slot order)
+    size_t                   line = 1;
+};
+
+// `@change ... ~> [Root, {param: slot}, "tag"]`: one implementation.
+struct JChangeImpl {
+    std::string root;      // the root object it belongs to
+    std::string tag;       // may be empty (the only one, or the default)
+    std::vector<std::pair<std::string, std::string>> binds;  // param <- slot
+    JFunc       func;
+    size_t      line = 1;
+};
+
+// `$load(Root, "tag")` / `$unload(Root, "tag")`.
+struct JChangeLoad {
+    std::string root;
+    std::string tag;
+    bool        on = true;
+    size_t      line = 1;
+};
+
+struct JClass {
+    std::string              name;
+    std::vector<JClassField> fields;
+    std::vector<JFunc>       methods;
+};
+
+// Whitepaper 10.1 `#useFFI`: ABI identifier + OPTIONAL library path. These
+// directives are compile-time facts and are written into the .msrt declaration
+// tables; symbol addresses are still resolved at load time (INV-2 / 10.2).
+struct JAbiUse  { std::string abi; std::string lib; };
+struct JFfiSym  { uint32_t abi_index = 0; std::string name; std::string signature; };
+struct JField   { uint32_t abi_index = 0; std::string name;
+                  uint32_t offset = 0, width = 0; uint8_t type = FFI_I64; };
+struct JStructField { std::string name; uint32_t offset = 0; uint8_t type = FFI_I64; };
+struct JStruct  { uint32_t abi_index = 0; std::string name;
+                  uint32_t size = 0, align = 1; std::vector<JStructField> fields; };
+struct JCallback { uint32_t abi_index = 0; std::string name;
+                   std::string signature; std::string target; };
+struct JExtern  { uint32_t abi_index = 0; std::string name; std::string signature; };
+struct JDecls {
+    std::vector<JAbiUse>   abis;
+    std::vector<JFfiSym>   syms;
+    std::vector<JField>    fields;
+    std::vector<JStruct>   structs;
+    std::vector<JCallback> callbacks;
+    std::vector<JExtern>   externs;
+};
+// The environment list an entry class carries: `} ~> [null];` means "all
+// defaults", which the language doc spells [true, "UTF-8", null] -- input and
+// output allowed, UTF-8, and no converter for main's return value.
+struct JEnv {
+    bool        allow_io = true;
+    std::string encoding = "UTF-8";
+    std::string converter;
+    bool        explicit_spec = false;
+};
+
+// `@templete class N { ... } ~> [typename T];`: the methods are kept aside,
+// not compiled until a call site fixes T.
+struct JTemplate {
+    std::string         name;
+    std::vector<std::string> params;
+    std::vector<JFunc>  funcs;
+    // `@instantiate(int, str)`: a flat list of type names, grouped by the
+    // template's parameter count (1 param -> one binding per name; 2 params ->
+    // one binding per pair). A library must list what it ships.
+    std::vector<std::string> pre_types;
+};
+
+// `@label` on a class: the library that declared the label receives this.
+struct JMetaEntry {
+    std::string label;
+    std::string class_name;
+    std::string fields_desc;      // "id:int,name:str"
+    size_t      line = 1;
+};
+
+struct JModule {
+    std::vector<JFunc> funcs;
+    // Symbols pulled in by `$import <lib.msrt>`: signature only, index is a
+    // virtual one a linker will replace.
+    std::vector<ImportDecl> imports;
+    std::vector<JTemplate> templates;
+    // A library has no entry point at all: `main` is optional in this mode.
+    bool                library_mode = false;
+    std::vector<JClass> classes;
+    std::vector<JRootChange> change_roots;
+    std::vector<JChangeImpl> change_impls;
+    std::vector<JChangeLoad> change_loads;
+    // `$label name ~> [handler];` -- a label a library owns.
+    std::map<std::string, std::string> label_handlers;
+    std::vector<JMetaEntry>            meta_entries;
+    std::vector<JHook>  hooks;        // collected from @edit / @add
+    JDecls decls;
+    JEnv   env;
+    std::string class_name;      // entry class, if the program uses one
+    // `@templete class ... ~> [typename T];` parses, but instantiation is not
+    // implemented: the compiler refuses rather than silently ignoring T.
+    std::string template_class;
+};
+
+JModule parse_jms(const std::vector<Token>& toks);
+
+// Strips '#' directives into `out` and returns source with those spans
+// blanked out (newlines kept, so diagnostics keep their original line).
+std::string strip_jms_directives(const std::string& source, JDecls& out);
+
+} // namespace jms

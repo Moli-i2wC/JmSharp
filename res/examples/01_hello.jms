@@ -1,0 +1,35 @@
+// 01 基础输出：普通打印、带变量的输出、布尔值
+//
+// 标准入口形式是多入口：`@entry` 标在类上，`@main` 标在方法上。
+// 一个程序可以有多组这样的入口，用 `jms run --entry=<名字>` 选择。
+//
+// 运行：
+//   res\jms.exe run examples\01_hello.msrt
+// 编译：
+//   res\jms.exe build examples\01_hello.jms examples\01_hello.msrt
+
+@entry
+class HelloMain {
+    @main
+    int main() {
+        // 1) 最简：打印字符串字面量。反引号包起来的是字符串常量。
+        cout << `Hello, JMS!\n`;
+
+        // 2) 变量与表达式：<< 把每一项依次接到输出流上。
+        int year = 2026;
+        int born = 2000;
+        cout << `year=` << year << `\n`;
+        cout << `age=` << year - born << `\n`;
+
+        // 3) 多个值拼在一行
+        str name = `JMS`;
+        int version = 6;
+        cout << `language=` << name << ` v` << version << `\n`;
+
+        // 4) 布尔值打印成 true / false
+        bool ok = 3 > 2;
+        cout << `3 > 2 is ` << ok << `\n`;
+
+        return 0;
+    }
+}

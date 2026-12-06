@@ -1,0 +1,23 @@
+// EXPECT 1
+// 2.7 的显式 spill 纪律在浮点路径同样成立：如果浮点左操作数一直留在寄存器里，
+// 右操作数中的 CALL 会把自己的实参 RELOAD 到 r0..，把左操作数覆盖掉。
+// 这里每个表达式都让「左操作数 × 嵌套调用」同时出现，并覆盖 f32/f64/full。
+double dbl(double x) { return x * 2.0; }
+float single(float x) { return x * 2.0f; }
+int int_of_full(full v) { if (v == 3.0full) { return 1; } return 0; }
+
+int main() {
+    double a = 4.0;
+    if (!(a + dbl(1.5) == 7.0)) { return 2; }       // 4.0 + 3.0
+    if (!(dbl(1.5) + a == 7.0)) { return 3; }       // 调用在左侧
+    if (!(a * dbl(1.5) - a / dbl(0.5) == 8.0)) { return 4; }   // 12 - 4
+
+    float f = 1.5f;
+    if (!(f + single(1.0f) == 3.5f)) { return 5; }
+
+    full q = 2.0full;
+    if (!(q + 1.0full == 3.0full)) { return 6; }
+    if (int_of_full(q + 1.0full) != 1) { return 7; }   // 调用在右侧
+
+    return 1;
+}

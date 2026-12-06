@@ -1,0 +1,13 @@
+// EXPECT 12
+// 符号篇 1 / 13.4: nested {} blocks introduce a local scope. An inner `x`
+// shadows the outer one while the block runs; after it, the outer `x` is
+// restored with its original value.
+int main() {
+    int x = 1;
+    int y = 0;
+    {
+        int x = 10;
+        y = x + 1;
+    }
+    return x + y;
+}

@@ -1,0 +1,15 @@
+// EXPECT 11
+// v0.1.0 change 篇 / 符号篇: @root marks the base implementation, @change
+// registers a compile-time overload under `tag(seq)` via the `~>` contract.
+// `f[0](x)` dispatches through the frozen 4.6 main table.
+@root
+int add(int x) { return x; } ~> [int, {x}, 0]
+
+@change
+int add(int x) { return x + 1; } ~> [tag(0), {x = input[0]}]
+
+int main() {
+    int a = add(5);       // base: 5
+    int b = add[0](5);    // change: 6
+    return a + b;
+}

@@ -1,0 +1,32 @@
+// EXPECT 20110
+// change v2 的错误兜底：没有启用子 change 时，run_change() 返回 0 并置错误码，
+// @main 用 switch(error()) 走自己的默认实现。
+@root::change
+class D2 {
+    slot:
+    int amount;
+
+    @main
+    int result() {
+        int r = run_change();
+        switch (error()) {
+            case 0: { return r; },                    // 子 change 已接管
+            else:   { return amount * 2; }            // 落到 @main 自身
+        }
+        return 0;
+    }
+};
+
+@change
+int hit2(int x) { return x + 100; } ~> [D2, {x: amount}, "v2"];
+
+@entry
+class ErrMain {
+    @main
+    int main() {
+        int a = D2(10);          // 未 $load：error()==1 → 20
+        $load(D2, "v2");
+        int b = D2(10);          // 已 $load：hit2 → 110
+        return a * 1000 + b;     // 20110
+    }
+}

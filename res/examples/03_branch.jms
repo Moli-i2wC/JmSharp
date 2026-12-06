@@ -1,0 +1,57 @@
+// 03 分支：if / else if / else、逻辑运算、嵌套
+//
+// 运行：res\jms.exe run examples\03_branch.msrt
+
+@entry
+class BranchMain {
+    // 辅助函数放在同一个类里；没有字段的类只是声明容器，
+    // 它的函数就是普通函数，可以被 main 直接调用。
+    str grade(int score) {
+        if (score >= 90) {
+            return `A`;
+        } else if (score >= 80) {
+            return `B`;
+        } else if (score >= 60) {
+            return `C`;
+        } else {
+            return `F`;
+        }
+    }
+
+    @main
+    int main() {
+        cout << `90 -> ` << grade(90) << `\n`;
+        cout << `85 -> ` << grade(85) << `\n`;
+        cout << `61 -> ` << grade(61) << `\n`;
+        cout << `12 -> ` << grade(12) << `\n`;
+
+        // 逻辑运算：&& / || 会短路，两侧都必须是 bool
+        int age = 20;
+        bool has_id = true;
+        if (age >= 18 && has_id) {
+            cout << `can enter\n`;
+        } else {
+            cout << `cannot enter\n`;
+        }
+
+        // 嵌套
+        if (age < 18) {
+            cout << `minor\n`;
+        } else {
+            if (has_id) {
+                cout << `adult with id\n`;
+            } else {
+                cout << `adult without id\n`;
+            }
+        }
+
+        // 取反
+        if (!has_id) {
+            cout << `no id\n`;
+        } else {
+            cout << `has id\n`;
+        }
+
+        return 0;
+    }
+}

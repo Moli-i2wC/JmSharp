@@ -1,0 +1,9 @@
+// EXPECT 42
+// 符号篇 7: `alloc(n)` is a pool allocation of n int64 elements and `a[i]`
+// is a constant subscript backed by the ABI-neutral LOAD/STORE operations.
+int main() {
+    mpit a = alloc(2);
+    a[0] = 10;
+    a[1] = 32;
+    return a[0] + a[1];
+}

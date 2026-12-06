@@ -1,0 +1,89 @@
+; EXPECT 1
+; Real libffi marshalling: f64/f32, narrow integers, unsigned types and an
+; arity of 7. JMS registers carry IEEE-754 bit patterns (integer-only VM).
+; None of these signatures could be served by an integer static thunk.
+.abi c ffi_sample
+.ffi c mul_f64 f64(f64,f64)
+.ffi c mul_f32 f32(f32,f32)
+.ffi c mix_scalars f64(f64,f32,i32,f64)
+.ffi c sum7 i64(i32,i16,u8,i8,u32,i64,u16)
+.ffi c sign_extend_i8 i64(i8)
+.ffi c zero_extend_u16 i64(u16)
+.ffi c u64_roundtrip u64(u64,u32)
+
+.func main
+entry
+  ; 2.0 * 3.0 = 6.0  (all values are f64 bit patterns)
+  MOV_IMM64 r0, 4611686018427387904
+  MOV_IMM64 r1, 4613937818241073152
+  FFI_CALL r2, 2, mul_f64
+  MOV_IMM64 r3, 4618441417868443648
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; 2.0f * 3.0f = 6.0f  (f32 goes through XMM, not the integer register file)
+  MOV_IMM r0, 1073741824
+  MOV_IMM r1, 1077936128
+  FFI_CALL r2, 2, mul_f32
+  MOV_IMM r3, 1086324736
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; mixed signature: f64, f32, i32, f64 -> 2*3 + 4 + 0.5 = 10.5
+  MOV_IMM64 r0, 4611686018427387904
+  MOV_IMM r1, 1077936128
+  MOV_IMM r2, 4
+  MOV_IMM64 r3, 4602678819172646912
+  FFI_CALL r4, 4, mix_scalars
+  MOV_IMM64 r5, 4622100592565682176
+  CMP r15, r4, r5
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; 7 parameters across 7 different widths -> 100+20+3-2+5+1000+7 = 1133
+  MOV_IMM r0, 100
+  MOV_IMM r1, 20
+  MOV_IMM r2, 3
+  MOV_IMM r3, -2
+  MOV_IMM r4, 5
+  MOV_IMM r5, 1000
+  MOV_IMM r6, 7
+  FFI_CALL r7, 7, sum7
+  MOV_IMM r8, 1133
+  CMP r15, r7, r8
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; signed i8 must sign-extend on both sides
+  MOV_IMM r0, -1
+  FFI_CALL r2, 1, sign_extend_i8
+  MOV_IMM r3, -1
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; unsigned u16 must NOT sign-extend
+  MOV_IMM r0, 65535
+  FFI_CALL r2, 1, zero_extend_u16
+  MOV_IMM r3, 65535
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; u64 + u32
+  MOV_IMM r0, 1024
+  MOV_IMM r1, 2
+  FFI_CALL r2, 2, u64_roundtrip
+  MOV_IMM r3, 256
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

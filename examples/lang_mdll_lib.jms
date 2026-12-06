@@ -1,0 +1,11 @@
+// EXPECT 0
+// mdll 的"库"一侧：它自己也是可运行的程序（有 @entry），但导出的符号
+// 可以被别的模块 $import。编译：jms build lang_mdll_lib.jms -o lib.msrt
+@entry
+class LibMain {
+    @main
+    int main() { return 0; }
+}
+
+int triple(int x) { return x * 3; }
+int add2(int a, int b) { return a + b; }

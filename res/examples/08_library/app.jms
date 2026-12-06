@@ -1,0 +1,20 @@
+// 08 库（mdll）示例 —— 使用方
+//
+// `$import` 只读库的签名表；`jms run` 会在同目录找到 greeter.mdll 并自动装载，
+// 不需要先手动 link。
+//
+// 运行：
+//   res\jms.exe build examples\08_library\app.jms examples\08_library\app.msrt
+//   res\jms.exe run   examples\08_library\app.msrt
+$include <mstring.msh>
+$import <greeter.mdll>
+
+@entry
+class AppMain {
+    @main
+    int main() {
+        cout << greet_name(`JMS`) << `\n`;
+        cout << `greet_times(7)=` << greet_times(7) << `\n`;
+        return 0;
+    }
+}

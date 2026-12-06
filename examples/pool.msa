@@ -1,0 +1,12 @@
+; EXPECT 1234
+; Minimal memory pool: alloc / store / load / eval / free
+.func main
+entry
+  POOL_ALLOC r0, 4, 16   ; level hint L4, 16 bytes -> handle in r0
+  MOV_IMM r1, 1234
+  STORE r0, r1, 0        ; base handle, value, offset
+  LOAD r2, r0, 0
+  POOL_EVAL r3, r0       ; minimal eval returns the level
+  POOL_FREE r0
+  RET r2
+.end

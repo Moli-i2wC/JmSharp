@@ -1,0 +1,8 @@
+; EXPECT 5
+; ABI declarations are serialized into the .msrt (no bridge loading yet)
+.func main
+entry
+  MOV_IMM r0, 5
+  RET r0
+.end
+.abi c libc.so

@@ -1,0 +1,94 @@
+name: cross-platform conformance
+
+# Whitepaper 11.4: reproducibly exercise the implementation on platforms the
+# developer's Windows box cannot run. Public repositories get free hosted
+# Linux x64 / ARM64 runners (4 CPU / 16 GB), so no local RAM is consumed.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-x64-sysv:
+    name: Linux x64 - native SysV backend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libffi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev python3
+      - name: Build with g++
+        run: |
+          mkdir -p build
+          CFLAGS=$(pkg-config --cflags libffi)
+          LIBS=$(pkg-config --libs libffi)
+          g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
+            jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
+            jer/runtime.cpp jer/ffi.cpp jer/native.cpp cli/main.cpp \
+            $LIBS -ldl -o build/jms
+      - name: Full regression (default platform = SysV on Linux)
+        run: python3 tests/run_tests.py --bin build/jms
+      - name: In-process benchmark (soft: wall clock varies on shared runners)
+        # --soft: timing drift warns; a missing binary or crash still fails.
+        run: python3 tests/bench.py --bin build/jms --check --soft
+
+      - name: Machine-code hash is byte-identical across repeated loads
+        run: |
+          ./build/jms build examples/arith.msa build/arith.msrt >/dev/null
+          A=$(./build/jms native build/arith.msrt | grep code_hash)
+          B=$(./build/jms native build/arith.msrt | grep code_hash)
+          test "$A" = "$B"
+          printf '  sysv code_hash %s\n' "$A"
+
+  linux-arm64:
+    name: Linux ARM64 - template stub + explicit emitter refusal
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libffi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev python3
+      - name: Build with g++
+        run: |
+          mkdir -p build
+          CFLAGS=$(pkg-config --cflags libffi)
+          LIBS=$(pkg-config --libs libffi)
+          g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
+            jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
+            jer/runtime.cpp jer/ffi.cpp jer/native.cpp cli/main.cpp \
+            $LIBS -ldl -o build/jms
+      - name: Verify the ARM64 descriptor refuses native translation
+        run: |
+          ./build/jms build examples/core_calls.jms build/core_calls.msrt >/dev/null
+          ./build/jms native build/core_calls.msrt --platform=arm64 | tee native.txt
+          grep -q 'unresolved=3' native.txt
+          ! grep -q 'code_hash' native.txt
+          if ./build/jms run build/core_calls.msrt --engine=native --platform=arm64 2>&1 | grep -q TRACK_UNRESOLVED; then
+            echo '  native engine correctly refused ARM64'
+          else
+            echo '  native engine MUST refuse ARM64' >&2
+            exit 1
+          fi
+      - name: Template stub still executes correctly on ARM64
+        run: |
+          ./build/jms run build/core_calls.msrt --engine=template --platform=arm64 | grep 'result = 120'
+
+  windows-msvc:
+    name: Windows - MSVC 2026 CMake path
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build
+        shell: bash
+        run: |
+          env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy \
+              cmake -S . -B build/ci
+          env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy \
+              cmake --build build/ci --config Release
+      - name: CTest
+        shell: bash
+        run: |
+          env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy \
+              ctest --test-dir build/ci -C Release --output-on-failure

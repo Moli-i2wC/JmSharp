@@ -1,0 +1,27 @@
+// EXPECT 6
+// EXPECT_STDOUT a<b yes
+// EXPECT_STDOUT b>a yes
+// EXPECT_STDOUT a==a yes
+// 字符串运算符来自导入库（lib/mstring.msh），不是编译器内置：
+//   @logic bool str_gt(str a, str b) { ... } ~> [">", {a, b}, <str>];
+// 编译器按"操作数类型 == <str>"匹配，把 `a > b` 编成对 str_gt 的直接 CALL
+// （函数序号在编译期固定，运行期没有分派）。body 里的 str_cmp 是运行时原语，
+// 所以同一份 .msh 在 Windows/Linux 上都能用。
+$include <mstring.msh>
+
+int main() {
+    str a = `apple`;
+    str b = `banana`;
+
+    if (a < b) { println(`a<b yes`); } else { return 1; }
+    if (b > a) { println(`b>a yes`); } else { return 2; }
+    if (a == a) { println(`a==a yes`); } else { return 3; }
+    if (a == b) { return 4; }
+    if (a > b) { return 5; }
+
+    // 运算符只对 str 生效：整数比较仍走内建 ICMP
+    int x = 3;
+    int y = 9;
+    if (!(x < y)) { return 7; }
+    return 6;
+}

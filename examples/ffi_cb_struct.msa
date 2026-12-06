@@ -1,0 +1,45 @@
+; EXPECT 1
+; Whitepaper 10.3: a reverse callback whose RETURN TYPE is a by-value struct.
+; The JMS function returns a struct BOX id; the bridge copies the boxed bytes
+; into the foreign return buffer that libffi prepared for the thunk.
+
+.abi c ffi_sample
+.struct c Vec2 natural f64:x f64:y
+.callback c cb_vec $Vec2()
+.ffi c call_vec_cb $Vec2(ptr)
+
+.func cb_vec_impl
+entry
+  FFI_BOX r0, Vec2
+  MOV_IMM64 r1, 4611686018427387904   ; 2.0
+  FFI_BOX_SET r0, r1, 0
+  MOV_IMM64 r1, 4613937818241073152   ; 3.0
+  FFI_BOX_SET r0, r1, 1
+  RET r0
+.end
+
+.func main
+entry
+  FFI_CLOSURE r1, cb_vec_impl, cb_vec
+  MOV_REG r0, r1
+  FFI_CALL r2, 1, call_vec_cb         ; r2 = returned struct box id
+
+  FFI_BOX_GET r3, r2, 0
+  MOV_IMM64 r4, 4611686018427387904
+  CMP r5, r3, r4
+  TEST r5, r5
+  BRANCH_TRUE r5, fail
+
+  FFI_BOX_GET r3, r2, 1
+  MOV_IMM64 r4, 4613937818241073152
+  CMP r5, r3, r4
+  TEST r5, r5
+  BRANCH_TRUE r5, fail
+
+  FFI_CB_FREE r1
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

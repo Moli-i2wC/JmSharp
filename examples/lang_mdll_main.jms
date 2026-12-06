@@ -1,0 +1,14 @@
+// EXPECT 63
+// mdll 的"程序"一侧：$import 只读对方的签名表，调用先编成虚拟序号；
+// 链接：jms link <本模块> <lib> -o app.msrt
+$import <lang_mdll_lib.msrt>
+
+@entry
+class App {
+    @main
+    int main() {
+        int a = triple(20);      // 60
+        int b = add2(a, 3);      // 63
+        return b;
+    }
+}

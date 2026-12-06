@@ -1,0 +1,15 @@
+; EXPECT 6
+; Whitepaper 2.8 / 4.6: a PH_TAG placeholder is RS_RUNTIME. Its value (7) is
+; deliberately NOT a valid owner, so if it were patched into the IR as an
+; RS_LOAD immediate the dispatch would fail. Instead the loader binds it to a
+; writable dispatch slot and leaves the instruction's imm untouched.
+.change main 0 impl
+.func main
+entry
+  DISPATCH r0, ?PH_TAG(7), 0
+  RET r0
+.end
+.func impl
+  MOV_IMM r0, 6
+  RET r0
+.end

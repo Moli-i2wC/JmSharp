@@ -1,0 +1,24 @@
+// EXPECT 28
+// Whitepaper 10.1: #useFFI declares the ABI identifier and an OPTIONAL
+// library path. The compiler writes all four declaration tables into the
+// .msrt; symbol addresses are still resolved at load time (10.2 / INV-2).
+// #extern makes a declared C symbol callable with ordinary .jms syntax.
+// #callback carries its target function, so 10.4 prepares the reverse thunk
+// once at LOAD time instead of on the first IR_FFI_CLOSURE.
+#useFFI({
+    { abi: "c", lib: "ffi_sample" }
+})
+#extern c sum7 i64(i32,i16,u8,i8,u32,i64,u16)
+#ffi c rect_area i64(ptr)
+#field c rect_w 0 4 i32
+#struct c Rect 16 8 w:0:i32,h:4:i32,area:8:i64
+#callback c cb_add i64(i32,i32) -> cb_add_impl
+
+int cb_add_impl(int a, int b) {
+    return a + b;
+}
+
+int main() {
+    int s = sum7(1, 2, 3, 4, 5, 6, 7);
+    return s;
+}

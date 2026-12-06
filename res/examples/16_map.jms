@@ -1,0 +1,15 @@
+// EXPECT 53
+// `map<str,int>` 用类系统实现（lib/map.msh）：开放寻址的键值双数组 + 容器协议。
+// 迭代产出 `MapEntry` 对象，所以 `e.k` / `e.v` 直接可用——不需要新语法。
+$include <map.msh>
+
+int main() {
+    MapStrInt m = make_map();
+    m.put(`a`, 1);
+    m.put(`b`, 2);
+    m.put(`a`, 3);            // 覆盖同一个键
+
+    int sum = 0;
+    for (auto e : m) { sum = sum + e.v; }   // 3 + 2
+    return sum * 10 + m.get(`a`);           // 53
+}

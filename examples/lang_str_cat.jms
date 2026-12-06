@@ -1,0 +1,22 @@
+// EXPECT 11
+// EXPECT_STDOUT len=11
+// EXPECT_STDOUT hello world
+// 字符串拼接收口：`+` 不是编译器内置，而是 lib/mstring.msh 里的
+//   @logic str str_add(str a, str b) { return str_concat(a, b); } ~> ["+", {a, b}, <str>];
+// 编译器把 `a + b` 编成对 str_add 的直接 CALL，body 里调用运行时原语 str_concat。
+$include <mstring.msh>
+
+str join(str a, str b) { return a + b; }      // 形参也是 str，运算符照样解析
+
+int main() {
+    str a = `hello`;
+    str b = ` world`;
+    str c = a + b;
+    cout << `len=` << len(c) << `\n`;
+    cout << c << `\n`;
+
+    // 拼接结果仍然是 str，可以继续参与比较和拼接
+    str d = join(c, `!`);
+    if (d == `hello world!`) { return len(c); }
+    return 0;
+}

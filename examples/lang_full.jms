@@ -1,0 +1,21 @@
+// EXPECT 1
+// Q64.64 fixed point: one int64 integer part + one uint64 fraction (2^-64),
+// giving 64 significant bits on BOTH sides of the radix point (vs f64's 53).
+// `full` literals are parsed as decimals then normalised by FULL_FROM_F64.
+int main() {
+    full a = 10.5full;
+    full b = 2.25full;
+    full c = a + b;          // 12.75
+    full d = a * b;          // 23.625
+    full e = a - b;          // 8.25
+    full f = a / b;          // 4.666...
+
+    bool ci = c > 12.75full;  // strict compare must be false
+    bool di = d == 23.625full;
+    bool ei = e == 8.25full;
+    bool fi = f < 5.0full;
+    bool neg = -c == -12.75full;
+
+    if (!ci && di && ei && fi && neg) { return 1; }
+    return 0;
+}

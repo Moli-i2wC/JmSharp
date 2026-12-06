@@ -1,0 +1,15 @@
+; EXPECT 0
+; a && b with a = false; b is never evaluated (whitepaper 6.6 clipping)
+.func main
+entry
+  MOV_IMM r0, 0          ; a
+  MOV_IMM r1, 1          ; b
+  TEST r2, r0
+  BRANCH_FALSE r2, sc
+  TEST r2, r1
+  JUMP @end
+sc:
+  SC_FALSE r2, @end      ; boolean constant + jump to merge label (not a return)
+end:
+  RET r2
+.end

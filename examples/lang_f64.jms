@@ -1,0 +1,18 @@
+// EXPECT 1
+// 符号篇 / 13.4: `double` locals and f64 literals. The integer-only VM carries
+// IEEE-754 bit patterns; the FFI bridge hands them to real C doubles and
+// f64_bits() returns the bits for comparison.
+#useFFI({ { abi: "c", lib: "ffi_sample" } })
+#ffi c mix_f64 f64(f64,f64)
+#ffi c f64_bits i64(f64)
+#extern c mix_f64 f64(f64,f64)
+#extern c f64_bits i64(f64)
+
+int main() {
+    double a = 1.5;
+    double b = 2.5;
+    double r = mix_f64(a, b);
+    int bits = f64_bits(r);
+    if (bits == 4616189618054758400) { return 1; }   // 4.0
+    return 0;
+}

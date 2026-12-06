@@ -1,0 +1,9 @@
+int main() {
+    int i = 0;
+    int acc = 0;
+    while (i < 50000) {
+        acc = acc + i * 3 - (i / 7);
+        i = i + 1;
+    }
+    return acc;
+}

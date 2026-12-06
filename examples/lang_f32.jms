@@ -1,0 +1,32 @@
+// EXPECT 1
+// 单精度是真的 binary32，不是 f64 的别名：2^24 + 1 在 f32 中会舍回 2^24，
+// 同样的算式在 f64 中保留增量。三次经过真实 C float ABI 的调用证明
+// FFI_F32 的 4 字节编组与语言层的 32 位位模式是同一套表示。
+#useFFI({ { abi: "c", lib: "ffi_sample" } })
+#ffi c mul_f32 f32(f32,f32)
+#extern c mul_f32 f32(f32,f32)
+
+int main() {
+    float a = 2.5f;
+    float b = 3.0f;
+    float p = a * b;              // 7.5，全程 binary32
+    float q = mul_f32(a, b);      // 同一个值经 C 的 float 参数/返回值
+    bool same = (p == q);
+
+    float big = 16777216.0f;      // 2^24，f32 能精确表示的最大连续整数 + 1
+    float one = 1.0f;
+    float rounded = big + one;    // binary32 舍入回 2^24
+    bool lost = (rounded == big);
+
+    double wide = 16777216.0;
+    double wide1 = wide + 1.0;    // f64 保留 2^24 + 1
+    float narrow = wide1;         // 显式窄化回 f32 时又舍回 2^24
+    bool narrow_lost = (narrow == big);
+
+    float neg = -a;               // IEEE 取负 = 符号位翻转，精确
+    bool neg_ok = (neg + a == 0.0f);
+
+    bool order = (a < b);
+    if (same && lost && narrow_lost && neg_ok && order) { return 1; }
+    return 0;
+}

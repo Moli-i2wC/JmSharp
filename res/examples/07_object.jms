@@ -1,0 +1,49 @@
+// 07 对象：class + 字段 + 方法（record 模型）
+//
+// 有字段的 class 是一条记录：字段按声明顺序放进一个池块，
+// 方法以 this 作为隐式第 0 个参数，所以方法里可以直接写字段名。
+//
+// 运行：res\jms.exe run examples\07_object.msrt
+
+class Point {
+    int x;
+    int y;
+
+    int sum() { return x + y; }
+    int scaled(int k) { return sum() * k; }
+    void shift(int dx, int dy) { x = x + dx; y = y + dy; }
+}
+
+class Counter {
+    int value;
+
+    void bump() { value = value + 1; }
+    void add(int n) { value = value + n; }
+    int get() { return value; }
+}
+
+@entry
+class ObjectMain {
+    @main
+    int main() {
+        Point p = new Point(3, 4);       // 按字段顺序初始化
+        cout << `p=(` << p.x << `,` << p.y << `)\n`;
+        cout << `p.sum()=` << p.sum() << `\n`;
+        cout << `p.scaled(10)=` << p.scaled(10) << `\n`;
+
+        p.shift(10, 20);                 // 方法可以改字段
+        cout << `after shift: (` << p.x << `,` << p.y << `)\n`;
+
+        Point q = new Point();           // 未给的字段读作 0
+        cout << `q=(` << q.x << `,` << q.y << `)\n`;
+        cout << `q.sum()=` << q.sum() << `\n`;
+
+        Counter c = new Counter();
+        c.bump();
+        c.bump();
+        c.add(10);
+        cout << `counter=` << c.get() << `\n`;
+
+        return 0;
+    }
+}

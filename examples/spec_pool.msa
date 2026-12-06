@@ -1,0 +1,40 @@
+; EXPECT 1
+; Whitepaper 5.1: a level hint is a SUGGESTION. POOL_EVAL reports the ACTUAL
+; level after the runtime's degradation chain (L1 has no value residency in an
+; interpreting framework; an over-capacity request degrades to the next level).
+.func main
+entry
+  POOL_ALLOC r0, 1, 16          ; L1 unavailable -> L2
+  POOL_EVAL r1, r0
+  MOV_IMM r2, 2
+  CMP r15, r1, r2
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  POOL_ALLOC r0, 4, 16          ; L4 honoured
+  POOL_EVAL r1, r0
+  MOV_IMM r2, 4
+  CMP r15, r1, r2
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  POOL_ALLOC r0, 2, 131072      ; 128 KiB exceeds L2 capacity -> L3
+  POOL_EVAL r1, r0
+  MOV_IMM r2, 3
+  CMP r15, r1, r2
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  POOL_ALLOC r0, 99, 16         ; invalid hint -> default L4
+  POOL_EVAL r1, r0
+  MOV_IMM r2, 4
+  CMP r15, r1, r2
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

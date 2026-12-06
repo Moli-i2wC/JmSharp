@@ -1,0 +1,13 @@
+// 08 库（mdll）示例 —— 库这一侧
+//
+// 库不需要 main：`@lib` 模式下编译器不要求入口，只要导出至少一个符号。
+// 编译成 .mdll：
+//   res\jms.exe build examples\08_library\greeter.jms examples\08_library\greeter.mdll --lib
+
+$include <mstring.msh>          // 提供 str 的 + 绑定
+
+int greet_times(int n) { return n * 3; }
+
+str greet_name(str who) {
+    return `Hello, ` + who + `!`;
+}

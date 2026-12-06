@@ -1,0 +1,27 @@
+// EXPECT 1
+// Liveness for IDIV: the emitter only preserves RAX/RDX when a later
+// instruction can still read slot 0/2. These expressions keep a division
+// result alive across another division, which is exactly the case where the
+// save/restore must NOT be skipped.
+int main() {
+    int x = 100;
+    int y = 7;
+
+    // the first quotient stays live while two more divisions run
+    int a = (x / 2) + (y / 3) * (x / y);      // 50 + 2*14 = 78
+    if (a != 78) { return 2; }
+
+    // remainder and quotient of the same dividend, plus a nested product
+    int b = (x % 9) - (x / 9) + (x % 4) * (x / 4);   // 1 - 11 + 0*25 = -10
+    if (b != 0 - 10) { return 3; }
+
+    // the inner quotient is consumed twice by the outer division
+    int c = (x / y) / (y / 2);                // 14 / 3 = 4
+    if (c != 4) { return 4; }
+
+    // division inside a call argument, with a live value on both sides
+    int d = (x / 4) + (y / 2) * (x / 25);     // 25 + 3*4 = 37
+    if (d != 37) { return 5; }
+
+    return 1;
+}

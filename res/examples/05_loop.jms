@@ -1,0 +1,51 @@
+// 05 循环：while、for、嵌套、提前返回
+//
+// 运行：res\jms.exe run examples\05_loop.msrt
+
+@entry
+class LoopMain {
+    int sum_to(int n) {
+        int i = 1;
+        int total = 0;
+        while (i <= n) {
+            total = total + i;
+            i = i + 1;
+        }
+        return total;
+    }
+
+    int fact(int n) {
+        int r = 1;
+        for (int i = 1; i <= n; i = i + 1) {
+            r = r * i;
+        }
+        return r;
+    }
+
+    @main
+    int main() {
+        cout << `sum_to(10)=` << sum_to(10) << `\n`;
+        cout << `sum_to(100)=` << sum_to(100) << `\n`;
+        cout << `fact(6)=` << fact(6) << `\n`;
+
+        // 嵌套循环：打印三角形
+        for (int row = 1; row <= 4; row = row + 1) {
+            for (int col = 1; col <= row; col = col + 1) {
+                cout << `*`;
+            }
+            cout << `\n`;
+        }
+
+        // 循环里提前返回
+        int i = 0;
+        while (i < 100) {
+            if (i * i > 50) {
+                cout << `第一个平方超过 50 的数是 ` << i << `\n`;
+                return 0;
+            }
+            i = i + 1;
+        }
+
+        return 0;
+    }
+}

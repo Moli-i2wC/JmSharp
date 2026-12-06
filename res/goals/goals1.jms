@@ -1,0 +1,51 @@
+//这个文件示例是：算法
+
+$include <alog.msh>
+//提供一些辅助函数，例如：swap
+
+$namespace test {
+
+const int MaxN = 1007;
+int n;
+int arr[MaxN];
+
+@add {
+	int& begin() {  return &arr[0];  }
+	int& end() {  return &arr[n];  }
+} ~> [arr]
+/*
+同时因为add有时被大量使用，所以我们设定Logic在所有情况下都可以扩写为上述形式（但这不是硬性要求）。
+对于参数解析：对于变量式作用域arr，添加成员。
+对于变量式作用域：即一个临时的作用域，它的生命周期与绑定的对象本身是相同的。
+对于@add进行拓展，现在支持两种add，由编译器优化IR：
+  @add {
+    //...
+  } ~> [作用域, (条件)] 或 [{作用域列表}, (条件)]。此处的(条件)表示可有有条件，也可以没有。
+  
+同时为了防止代码膨胀问题，编译器在进行add时，对于重复的add，即在不同作用域内添加相同对象时优化为，对象独立，作用域内为直连（即一个指向这个函数的函数指针）。对于无法独立的对象，例如：变量、列表，我们并不需要处理，因为它们本身在代码中的大小并不大。
+*/
+
+}
+
+@entry
+class TestMain {
+using namespace test;
+	@main
+	int main() {
+		cin >> n;
+		
+		for (int i = 0; i < n; i ++) 
+			cin >> arr[i];
+		
+		for (int i = 0; i < n; i ++) 
+			for (int j = i; j < n-1; j ++) 
+				if (arr[j] > arr[j+1]) {
+					swap(arr[j], arr[j+1]);
+		
+		for (const int& i : arr) {
+			cout << i;
+		}
+		return 0;
+		//此处相当于调用上文中的两个迭代器
+	}
+};

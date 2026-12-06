@@ -1,0 +1,31 @@
+// EXPECT 110
+// change v2：本体（slot + @main 调度）+ 子 change（类型匹配 + 槽位绑定）
+// + $load/$unload 开关。调用时写本体名，子 change 的名字不出现。
+@root::change
+class Damage {
+    slot:
+    int amount;                 // 槽位：本体对象的字段
+
+    @main
+    int result() { return run_change(); }
+};
+
+// 子 change：参数 x 接本体的 amount；tag 为 "v2"
+@change
+int hit(int x) { return x + 100; } ~> [Damage, {x: amount}, "v2"];
+
+@entry
+class ChangeMain {
+    @main
+    int main() {
+        $load(Damage, "v2");
+        int loaded = Damage(10);          // 走 hit → 110
+
+        $unload(Damage, "v2");
+        int unloaded = Damage(10);        // 回到 @main 自身 → run_change 返回 0
+
+        // 用高位验证"加载时走了子 change、卸载后没有"
+        if (unloaded != 0) { return 1; }
+        return loaded;
+    }
+}

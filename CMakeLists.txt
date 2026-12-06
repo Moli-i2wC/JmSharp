@@ -1,0 +1,108 @@
+cmake_minimum_required(VERSION 3.20)
+project(JmSharp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    add_compile_options(/utf-8 /W4)
+else()
+    add_compile_options(-Wall -Wextra -O2)
+endif()
+
+# Header-only shared definitions (IR format, opcodes, program model).
+add_library(jms_core INTERFACE)
+target_include_directories(jms_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# JDK front end: .msa assembly text AND the stage-2 .jms source compiler,
+# both producing the same Program model -> .msrt v2.
+add_library(jms_jdk STATIC
+    jdk/assembler.cpp
+    jdk/lexer.cpp
+    jdk/parser.cpp
+    jdk/codegen.cpp)
+target_link_libraries(jms_jdk PUBLIC jms_core)
+
+# ---------------------------------------------------------------------------
+# libffi: a real foreign-function-interface library (upstream 3.8.0, MSYS2
+# mingw-w64 package). The vendored Windows x64 build supplies headers plus a
+# GNU import library (MinGW) and an MSVC import library generated from the
+# DLL's export table with lib.exe. On other platforms the system libffi is
+# located via find_path/find_library instead.
+# ---------------------------------------------------------------------------
+set(JMS_LIBFFI_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mingw64")
+add_library(jms_libffi INTERFACE)
+set(JMS_LIBFFI_DLL "")
+if(WIN32 AND EXISTS "${JMS_LIBFFI_ROOT}/include/ffi.h")
+    target_include_directories(jms_libffi INTERFACE "${JMS_LIBFFI_ROOT}/include")
+    if(MSVC)
+        set(JMS_LIBFFI_IMPORT "${JMS_LIBFFI_ROOT}/lib/libffi_msvc.lib")
+    else()
+        set(JMS_LIBFFI_IMPORT "${JMS_LIBFFI_ROOT}/lib/libffi.dll.a")
+    endif()
+    if(NOT EXISTS "${JMS_LIBFFI_IMPORT}")
+        message(FATAL_ERROR "missing libffi import library: ${JMS_LIBFFI_IMPORT}")
+    endif()
+    target_link_libraries(jms_libffi INTERFACE "${JMS_LIBFFI_IMPORT}")
+    set(JMS_LIBFFI_DLL "${JMS_LIBFFI_ROOT}/bin/libffi-8.dll")
+else()
+    find_path(LIBFFI_INCLUDE_DIR ffi.h REQUIRED)
+    find_library(LIBFFI_LIBRARY NAMES ffi libffi REQUIRED)
+    target_include_directories(jms_libffi INTERFACE "${LIBFFI_INCLUDE_DIR}")
+    target_link_libraries(jms_libffi INTERFACE "${LIBFFI_LIBRARY}")
+endif()
+
+# Minimal JER: read-only loader + interpreting runtime + libffi-driven bridge.
+add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp)
+target_link_libraries(jms_jer PUBLIC jms_core jms_libffi)
+
+# Unified CLI: build / dump / run / trace / selftest.
+add_executable(jms cli/main.cpp)
+target_link_libraries(jms PRIVATE jms_jdk jms_jer ${CMAKE_DL_LIBS})
+if(JMS_LIBFFI_DLL)
+    add_custom_command(TARGET jms POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${JMS_LIBFFI_DLL}" "$<TARGET_FILE_DIR:jms>")
+endif()
+
+# Native C ABI sample library, loaded at runtime through .abi declarations.
+# Kept next to the executable so os_dlopen() can find it platform-independently.
+add_library(ffi_sample SHARED native/ffi_sample.cpp)
+set_target_properties(ffi_sample PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}")
+
+# Convenience: put the binary at the project root so tests can find it easily.
+set_target_properties(jms PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}")
+
+# CTest entry point: run the same end-to-end regression against this build's binary.
+# Usage: ctest --test-dir <build-dir> -C Release --output-on-failure
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME e2e
+                 COMMAND "${Python3_EXECUTABLE}"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.py"
+                         "--bin" "$<TARGET_FILE:jms>")
+    endif()
+endif()

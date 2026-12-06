@@ -1,0 +1,32 @@
+// 06 字符串：拼接、长度、比较
+//
+// 字符串的 == / < / > / + 由 examples/lib/mstring.msh 里的 @logic 绑定提供，
+// 所以要 $include 它；该库随本示例一起提供，不需要外部依赖。
+//
+// 运行：res\jms.exe run examples\06_string.msrt
+$include <mstring.msh>
+
+@entry
+class StringMain {
+    @main
+    int main() {
+        str a = `Hello`;
+        str b = `, JMS`;
+        str c = a + b;                    // + 连接两个字符串
+        cout << c << `\n`;
+
+        cout << `len(a)=` << len(a) << `\n`;
+        cout << `len(c)=` << len(c) << `\n`;
+
+        if (a == `Hello`) { cout << `a == Hello\n`; }
+        if (!(a == b))    { cout << `a != b\n`; }      // 没有 != 绑定，用取反
+        if (`abc` < `abd`) { cout << `abc < abd\n`; }
+
+        // str 的下标是按 8 字节"字"寻址（mpit 视角），不是按字符。
+        // 需要逐字符处理时请用 str_cmp 这类运行时原语，而不是 s[i]。
+        cout << `str_cmp(a, Hello)=` << str_cmp(a, `Hello`) << `\n`;
+        cout << `str_cmp(a, b)=` << str_cmp(a, b) << `\n`;
+
+        return 0;
+    }
+}

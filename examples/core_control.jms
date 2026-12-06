@@ -1,0 +1,19 @@
+// EXPECT 45
+// Stage 2: while loops and nested conditionals.
+int main() {
+    int sum = 0;
+    int i = 0;
+    while (i < 10) {
+        sum = sum + i;
+        i = i + 1;
+    }
+    if (sum > 44) {
+        if (sum < 46) {
+            return sum;
+        } else {
+            return -1;
+        }
+    } else {
+        return -1;
+    }
+}

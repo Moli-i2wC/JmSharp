@@ -1,0 +1,10 @@
+// EXPECT 12
+// 使用方：$import 之后直接写 `id(7)`，编译器按实参类型选 `id$int`。
+// 若库没有对应绑定（例如 id(2.5)），会明确报「库未提供该实例」而不是链接期崩溃。
+$import <lang_mdll_generic_lib.mdll>
+
+@entry
+class AppG {
+    @main
+    int main() { return id(7) + id(5); }
+}

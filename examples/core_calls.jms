@@ -1,0 +1,19 @@
+// EXPECT 120
+// Stage 2: forward calls, recursion and argument marshalling.
+// Arguments are parked in frame slots and reloaded into r0..r(n-1), so a
+// nested call cannot clobber live expression temporaries in r8..r15.
+int fact(int n) {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * fact(n - 1);
+}
+
+int add(int a, int b) {
+    return a + b;
+}
+
+int main() {
+    int x = add(3, 2);
+    return fact(x);
+}

@@ -1,0 +1,3259 @@
+#include "jdk/jms_lang.h"
+
+#include "jdk/diag.h"
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <cstdlib>
+
+#include <algorithm>
+#include <unordered_map>
+#include <cstring>
+#include <map>
+#include <utility>
+
+namespace jms {
+namespace {
+
+// Whitepaper 2.7: C = 8 is the public register budget (the lower bound of
+// usable GPRs across all backends). The compiler keeps at most C values
+// resident in slots 0..7 and inserts EXPLICIT IR_SPILL / IR_RELOAD for
+// everything else. r0..r7 carry call arguments only while a CALL is being
+// marshalled; on function entry they are parked in frame slots and then
+// become the expression window. No implicit spill machinery, and nothing is
+// deferred to load time: the loader only maps slots through phys_of_slot.
+constexpr int TEMP_BASE  = 0;
+// The variable holder lives at the TOP of the register file. On x86-64 ten
+// slots have a GPR (0..9), so 9 is the last one; a descriptor with fewer
+// resident slots spills these to the frame area -- same IR, same semantics,
+// slower code.
+// The variable holder is slots [kHolderBase, kHolderTop): above the C = 8
+// call/expression window, so a CALL (args in r0..r(n-1)) can never overwrite a
+// variable, and a variable can never overwrite a temporary.
+constexpr uint32_t kHolderBase = PUBLIC_REG_BUDGET;   // 8
+constexpr uint32_t kHolderTop  = 10;                  // slots 8 and 9
+constexpr int MAX_PARAMS = PUBLIC_REG_BUDGET;
+constexpr int REG_BUDGET = PUBLIC_REG_BUDGET;
+
+struct Val {
+    int reg = 0;
+    JType type = JType::Error;
+    std::string cls;      // record class, when type is an object handle
+};
+// A local lives either in a REGISTER SLOT (the variable holder: slots handed
+// out from the top of the register file) or, when that window is exhausted, in
+// a frame slot (the 2.7 fallback). `frame` says which.
+struct VarInfo {
+    JType    type = JType::Int;
+    std::string cls;          // record class when type == Obj
+    uint32_t slot = 0;
+    bool     frame = false;
+    size_t   array_len = 0;   // `int[3] a` -- 0 for a scalar
+};
+struct FuncSig {
+    uint32_t index = 0;
+    JType ret = JType::Void;
+    std::vector<JType> params;
+    bool is_extern = false;        // #extern: lowers to IR_FFI_CALL (10.1)
+    bool is_import = false;        // $import: defined in another module
+    uint32_t ffi_sym_index = 0;
+};
+struct Label { int target = -1; };
+struct Fixup { uint32_t inst_index = 0; size_t label = 0; };
+
+uint8_t R(int i) { return reg_code(REG_ARITH, static_cast<uint8_t>(i)); }
+
+class Codegen {
+public:
+    explicit Codegen(const JModule& m) : m_(m) {}
+
+    Program run() {
+        collect_functions();
+        apply_decls();
+        // By index, with a copy per function: a template instantiation appends
+        // to extra_ while this loop is running, and the copy keeps the
+        // reference valid across a reallocation.
+        for (size_t i = 0; i < m_.funcs.size(); ++i) {
+            const JFunc& f = m_.funcs[i];   // the module never grows
+            gen_func(f);
+        }
+        // `@instantiate(...)`: bindings a library ships even without a call
+        // site. This is what lets a .mdll carry usable generic code.
+        for (const auto& jt : m_.templates) {
+            const size_t np = jt.params.size();
+            if (np == 0 || jt.pre_types.size() % np != 0)
+                err(1, ec::kType,
+                    "@instantiate on '" + jt.name + "' lists " +
+                    std::to_string(jt.pre_types.size()) +
+                    " type name(s), which is not a multiple of its " +
+                    std::to_string(np) + " parameter(s)");
+            for (size_t at = 0; at < jt.pre_types.size(); at += np) {
+                std::map<std::string, JType> bind;
+                for (size_t k = 0; k < np; ++k)
+                    bind[jt.params[k]] =
+                        type_from_name(jt.pre_types[at + k], jt.name);
+                for (const auto& tf : jt.funcs) instantiate(jt, tf, bind, nullptr);
+            }
+        }
+        for (size_t i = 0; i < extra_.size(); ++i) {
+            const Extra e = extra_[i];      // the vector may still grow
+            if (e.is_direct) {
+                out_.functions.push_back(e.direct);
+                continue;
+            }
+            cur_class_ = class_of(e.cls);
+            gen_func(*e.body, e.name);
+            cur_class_ = nullptr;
+        }
+        out_.entry_index = entry_;
+        fold_identical_functions();
+        build_sig_table();
+        return std::move(out_);
+    }
+
+private:
+    const JModule& m_;
+    Program        out_;
+    std::unordered_map<std::string, FuncSig> sigs_;
+    // `@templete` classes and the monomorphised instances they produced.
+    std::unordered_map<std::string, const JTemplate*> templates_;
+    // Either an AST body to generate, or a ready-made IR function (change v2
+    // thunks / the "no implementation" fallback are emitted directly).
+    struct Extra {
+        const JFunc* body = nullptr;
+        std::string  name;
+        std::string  cls;
+        Function     direct;
+        bool         is_direct = false;
+    };
+    std::vector<Extra> extra_;
+    std::unordered_map<std::string, std::map<std::string, JType>> subst_;
+    std::string fn_name_;             // function being generated
+    std::unordered_map<std::string, const JClass*> classes_;
+    std::string entry_name_;              // name of the chosen entry, if any
+    const JClass* cur_class_ = nullptr;   // non-null while generating a method
+    // `this` is a hidden variable, so it lands in a holder slot (or a frame
+    // slot) exactly like a parameter would. Keeping it in r0 would put it in
+    // the temporary window, which the body is free to overwrite.
+    VarInfo       this_vi_;
+    bool          has_this_ = false;
+
+    Val this_val(size_t line) {
+        if (!this_vi_.frame) return {static_cast<int>(this_vi_.slot),
+                                     JType::Mpit, cur_class_ ? cur_class_->name
+                                                            : std::string()};
+        const int d = temp(line);
+        emit(make_inst(IR_RELOAD, R(d), 0, 0,
+                       static_cast<int64_t>(this_vi_.slot)));
+        next_temp_ = d + 1;
+        return {d, JType::Mpit, cur_class_ ? cur_class_->name : std::string()};
+    }
+
+    const JClass* class_of(const std::string& n) const {
+        auto it = classes_.find(n);
+        return it == classes_.end() ? nullptr : it->second;
+    }
+    static int field_index(const JClass* c, const std::string& f) {
+        if (!c) return -1;
+        for (size_t i = 0; i < c->fields.size(); ++i)
+            if (c->fields[i].name == f) return static_cast<int>(i);
+        return -1;
+    }
+
+    // Inside a monomorphised instance `T` means the bound type.
+    JType resolve_param(JType t, const std::string& pname,
+                        const std::string& owner, size_t line) const {
+        if (t != JType::Param) return t;
+        auto f = subst_.find(owner);
+        if (f != subst_.end()) {
+            auto b = f->second.find(pname);
+            if (b != f->second.end()) return b->second;
+        }
+        err({line, 1}, ec::kType,
+            "template parameter '" + pname + "' is not bound in this context");
+    }
+
+    std::string mangle(const std::string& base,
+                       const std::vector<std::string>& order,
+                       const std::map<std::string, JType>& bind) const {
+        std::string s = base + "$";
+        for (size_t i = 0; i < order.size(); ++i) {
+            if (i) s += "_";
+            auto it = bind.find(order[i]);
+            s += (it == bind.end()) ? "?" : jtype_name(it->second);
+        }
+        return s;
+    }
+
+    // Compile one instance on demand; returns its function index and ret type.
+    uint32_t instantiate(const JTemplate& jt, const JFunc& tf,
+                         const std::map<std::string, JType>& bind,
+                         JType* ret_out) {
+        const std::string name = mangle(tf.name, jt.params, bind);
+        auto it = sigs_.find(name);
+        if (it != sigs_.end()) {
+            if (ret_out) *ret_out = it->second.ret;
+            return it->second.index;
+        }
+        // The body is shared: substitution happens at generation time through
+        // subst_, keyed by the mangled name. JFunc owns unique_ptr statements,
+        // so copying it is not an option anyway.
+        FuncSig sig;
+        // Resolved from `bind` directly: subst_ is keyed by the mangled name,
+        // which is only registered after this point.
+        sig.ret = (tf.ret == JType::Param) ? bind.at(tf.ret_name) : tf.ret;
+        for (const auto& p : tf.params) {
+            if (p.type == JType::Param) sig.params.push_back(bind.at(p.type_name));
+            else                        sig.params.push_back(p.type);
+        }
+        const uint32_t idx =
+            static_cast<uint32_t>(m_.funcs.size() + extra_.size());
+        sig.index = idx;
+        sigs_[name] = sig;          // visible to a recursive instantiation
+        subst_[name] = bind;
+        extra_.push_back(Extra{&tf, name, std::string()});
+        // Remember the binding: a linker receiving this module can skip this
+        // instance and only monomorphise the bindings it has not seen.
+        TemplateInstance rec;
+        rec.name = name;
+        rec.tmpl = jt.name;
+        rec.method = tf.name;
+        for (size_t i = 0; i < jt.params.size(); ++i) {
+            if (i) rec.binding += ",";
+            rec.binding += jt.params[i] + "=" +
+                           jtype_name(bind.at(jt.params[i]));
+        }
+        out_.template_instances.push_back(std::move(rec));
+        if (ret_out) *ret_out = sig.ret;
+        return idx;
+    }
+
+    uint32_t       entry_ = 0;
+
+    // Per-function state
+    Function*      fn_ = nullptr;
+    std::unordered_map<std::string, VarInfo> vars_;
+    std::vector<std::vector<std::string>> scope_stack_;  // nested block shadows
+    // v0.1.0 change 篇: @root is the owner; @change/@Lchange are dispatch
+    // implementations keyed by their contract's tag(seq).
+    std::unordered_map<std::string, uint32_t> root_by_name_;
+    // @change is a COMPILE-TIME binding: fold f[seq] into a direct IR_CALL
+    // (O(0), no table lookup). Only @Lchange keeps IR_DISPATCH so a runtime
+    // extension can replace the slot. Both are still registered in 4.6's
+    // table for reflection / load-time rebinding.
+    struct ChangeImpl { int64_t seq; uint32_t index; JChangeKind kind; };
+    std::unordered_map<std::string, std::vector<ChangeImpl>> change_impls_;
+    // change v2: implementations attached to a root object instead of to a
+    // same-named base function.
+    struct V2Impl { std::string tag; uint32_t func_index; bool lchange;
+                    std::vector<std::pair<std::string, std::string>> binds; };
+    std::unordered_map<std::string, std::vector<V2Impl>> v2_impls_;
+    std::unordered_map<std::string, std::string> change_default_;   // root -> fallback
+    uint32_t       next_slot_ = 0;
+    int            next_temp_ = TEMP_BASE;
+    // Variable holder: locals are allocated DOWNWARD from LOCAL_TOP, so the
+    // parameter/home slots (0..n-1) and the expression window (temp_base_ ..
+    // local_floor_-1) can never be handed to a variable. The watermark is
+    // saved and restored by Scope, which is the stack that makes nested
+    // scopes and shadowing free at run time.
+    // `x = x <op> ...`: the result can be written straight into x's slot, which
+    // removes the copy that would otherwise follow the statement. Set for the
+    // duration of one Assign and consumed by the first dest_of() that matches.
+    int            self_target_ = -1;
+    // `@logic` bindings: operator -> implementing function, for `str`.
+    std::unordered_map<std::string, std::string> logic_;
+    // Same bindings for class operands: class name -> operator -> function.
+    // `logic_` stays for `str`, which has no class to key on.
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>>
+        class_logic_;
+    int            temp_base_ = TEMP_BASE;
+    uint32_t       next_var_ = kHolderTop;   // holder allocates DOWNWARD
+    std::vector<Label>  labels_;
+    std::vector<std::pair<size_t, size_t>> loops_;  // (continue, break) labels
+    std::vector<Fixup>  fixups_;
+    JType          ret_type_ = JType::Void;
+
+    // Diagnostics carry a source position and a stable code (see jdk/diag.h
+    // and docs/ERRORS.md). Expression/statement sites pass the node's own
+    // column; function-level facts fall back to column 1.
+    [[noreturn]] static void err(DiagPos p, const char* code,
+                                 const std::string& msg) {
+        diag_throw(p, code, msg);
+    }
+    [[noreturn]] static void err(size_t line, const char* code,
+                                 const std::string& msg) {
+        diag_throw(DiagPos{line, 1}, code, msg);
+    }
+    // A `str` IS a pool-backed address: the representation is the 64-bit mpit
+    // value, so the two are interchangeable wherever a pool address is what
+    // matters (indexing, len, print, FFI). The distinction only drives
+    // operator resolution, which is what @logic binds.
+    static bool same_kind(JType a, JType b) {
+        if (a == b) return true;
+        const bool sa = (a == JType::Mpit || a == JType::Str);
+        const bool sb = (b == JType::Mpit || b == JType::Str);
+        return sa && sb;
+    }
+    static void require_type(JType got, JType want, DiagPos p,
+                             const std::string& where) {
+        if (!same_kind(got, want))
+            err(p, ec::kType, where + " expects " + jtype_name(want) +
+                      ", got " + jtype_name(got));
+    }
+
+    // Identical code folding: two monomorphisations can produce byte-identical
+    // IR (e.g. `twice(4)` and `twice(true)` both add). Keeping both wastes
+    // space, so the later one is dropped and every reference is relocated --
+    // the same remap a linker needs, done on one image.
+    void fold_identical_functions() {
+        if (out_.functions.size() < 2) return;
+        std::unordered_map<std::string, uint32_t> seen;
+        std::vector<int32_t> remap(out_.functions.size(), -1);
+        std::vector<Function> kept;
+        for (size_t i = 0; i < out_.functions.size(); ++i) {
+            const Function& f = out_.functions[i];
+            std::string key = std::to_string(f.spill_count) + "|" +
+                              std::to_string(f.reg_count) + "|";
+            for (const auto& in : f.insts) {
+                key += std::to_string(in.opcode) + "," +
+                       std::to_string(in.dst) + "," +
+                       std::to_string(in.src1) + "," +
+                       std::to_string(in.src2) + "," +
+                       std::to_string(in.imm) + "," +
+                       std::to_string(in.flags) + ";";
+            }
+            // The entry function is never folded away: its index is the image
+            // entry point, and it must keep its own identity.
+            if (!f.scopes.empty() || static_cast<uint32_t>(i) == entry_) {
+                remap[i] = static_cast<int32_t>(kept.size());
+                kept.push_back(f);
+                continue;
+            }
+            auto it = seen.find(key);
+            if (it == seen.end()) {
+                seen[key] = static_cast<uint32_t>(kept.size());
+                remap[i] = static_cast<int32_t>(kept.size());
+                kept.push_back(f);
+            } else {
+                remap[i] = static_cast<int32_t>(it->second);
+            }
+        }
+        if (kept.size() == out_.functions.size()) return;
+
+        // Relocate every function reference: CALL's immediate and the owner
+        // of a DISPATCH both carry a function index.
+        for (auto& f : kept) {
+            for (auto& in : f.insts) {
+                if (in.opcode == IR_CALL && in.imm >= 0 &&
+                    static_cast<size_t>(in.imm) < remap.size())
+                    in.imm = remap[static_cast<size_t>(in.imm)];
+                else if (in.opcode == IR_DISPATCH && in.imm >= 0 &&
+                         static_cast<size_t>(in.imm) < remap.size())
+                    in.imm = remap[static_cast<size_t>(in.imm)];
+            }
+        }
+        for (auto& c : out_.changes) {
+            if (c.owner_func < remap.size()) c.owner_func = static_cast<uint32_t>(remap[c.owner_func]);
+            if (c.impl_func < remap.size())  c.impl_func  = static_cast<uint32_t>(remap[c.impl_func]);
+        }
+        entry_ = static_cast<uint32_t>(remap[entry_]);
+        out_.entry_index = entry_;
+        // Names now point at the surviving index.
+        for (auto& kv : sigs_) {
+            if (kv.second.index < remap.size())
+                kv.second.index = static_cast<uint32_t>(remap[kv.second.index]);
+        }
+        out_.functions = std::move(kept);
+    }
+
+    // v4: every callable symbol carries a signature, so a linker never has to
+    // guess. Template methods appear with `kHoles` and NO body: the image says
+    // "this name exists, its types are symbolic, instantiate it".
+    static uint8_t code_of(JType t) { return static_cast<uint8_t>(t); }
+
+    JType type_from_name(const std::string& n, const std::string& tmpl) const {
+        if (n == "int")   return JType::Int;
+        if (n == "bool")  return JType::Bool;
+        if (n == "str")   return JType::Str;
+        if (n == "f64" || n == "double") return JType::Float;
+        if (n == "f32" || n == "float")  return JType::Float32;
+        if (n == "full")  return JType::Full;
+        if (n == "mpit")  return JType::Mpit;
+        err(1, ec::kType,
+            "@instantiate names an unknown type '" + n + "' (template '" +
+            tmpl + "')");
+        return JType::Error;
+    }
+
+    void build_sig_table() {
+        // Driven by the name table, not by the function vector: folding can
+        // leave two names pointing at one body, and both must stay exported.
+        for (const auto& kv : sigs_) {
+            const FuncSig& s = kv.second;
+            if (s.is_extern) continue;         // externs have no body here
+            if (s.is_import) continue;         // provided by another module
+            if (m_.library_mode && kv.first == entry_name_) continue;
+            SigDecl g;
+            g.name  = kv.first;
+            g.index = s.index;
+            g.ret   = code_of(s.ret);
+            for (JType t : s.params) g.params.push_back(code_of(t));
+            g.flags = SigDecl::kExported;
+            if (s.index == entry_ && !m_.library_mode) g.flags |= SigDecl::kEntry;
+            out_.sigs.push_back(std::move(g));
+        }
+        for (const auto& jt : m_.templates) {
+            for (const auto& tf : jt.funcs) {
+                SigDecl g;
+                g.name = "@tmpl:" + jt.name + "::" + tf.name;
+                g.ret  = code_of(tf.ret);
+                for (const auto& p : tf.params) {
+                    g.params.push_back(code_of(p.type));
+                    g.param_names.push_back(p.type == JType::Param ? p.type_name
+                                                                   : std::string());
+                }
+                if (tf.ret == JType::Param) g.param_names.push_back(tf.ret_name);
+                g.flags = SigDecl::kHoles;
+                out_.sigs.push_back(std::move(g));
+            }
+        }
+        for (const auto& kv : logic_)
+            out_.logic.push_back(LogicDecl{kv.first,
+                                           code_of(JType::Str), kv.second, ""});
+    }
+
+    void collect_functions() {
+        // `$import`ed symbols are callable but not defined here: the CALL keeps
+        // the virtual index and a linker replaces it with the real one.
+        for (const auto& im : m_.imports) {
+            FuncSig s2;
+            s2.ret = static_cast<JType>(im.ret);
+            for (uint8_t t : im.params) s2.params.push_back(static_cast<JType>(t));
+            s2.index = im.virtual_index;
+            s2.is_import = true;
+            sigs_[im.name] = s2;
+        }
+        for (const auto& f : m_.funcs) {
+            // A `@logic` binding names the function that implements `<op>` for
+            // the given type; `a > b` on two str values becomes a direct CALL.
+            if (f.is_logic && !f.logic_op.empty()) {
+                if (f.logic_type == JType::Str) logic_[f.logic_op] = f.name;
+                else if (f.logic_type == JType::Obj && !f.logic_type_name.empty())
+                    class_logic_[f.logic_type_name][f.logic_op] = f.name;
+            }
+        }
+        for (uint32_t i = 0; i < m_.funcs.size(); ++i) {
+            const JFunc& f = m_.funcs[i];
+            if (f.change == JChangeKind::Change || f.change == JChangeKind::LChange) {
+                if (f.contract.v2_root.empty()) {
+                    change_impls_[f.name].push_back(
+                        {f.contract.seq, i, f.change});
+                    continue;                 // v0.1 overloads are not callable
+                }
+                // A v2 implementation is a normal function that a root object
+                // dispatches to; it stays callable and is registered below.
+                v2_impls_[f.contract.v2_root].push_back(
+                    {f.contract.v2_tag, i,
+                     f.change == JChangeKind::LChange, f.contract.v2_binds});
+            }
+            if (sigs_.count(f.name))
+                err({f.line, 1}, ec::kDecl, "duplicate function '" + f.name + "'");
+            if (f.params.size() > MAX_PARAMS)
+                err({f.line, 1}, ec::kDecl, "function '" + f.name + "' has more than " +
+                            std::to_string(MAX_PARAMS) + " parameters");
+            FuncSig s;
+            s.index = i; s.ret = f.ret;
+            for (const auto& p : f.params) s.params.push_back(p.type);
+            sigs_[f.name] = std::move(s);
+            if (f.change == JChangeKind::Root) root_by_name_[f.name] = i;
+        }
+        // An `@change` group needs its `@root` owner to build the main table.
+        for (const auto& kv : change_impls_)
+            if (!root_by_name_.count(kv.first) && !sigs_.count(kv.first))
+                err({m_.funcs[kv.second.front().index].line, 1}, ec::kDispatch,
+                    "change implementations of '" + kv.first +
+                    "' have no @root or base function");
+        // `@edit` / `@add` hooks. The compiler owns the platform object's
+        // member table: a hook may only name a member that exists, and @edit
+        // must match its signature (it shadows, it does not overload).
+        for (const auto& hk : m_.hooks) {
+            if (hk.object != "$Core::SystemMainWindow")
+                err({hk.line, 1}, ec::kDecl,
+                    "unknown platform object '" + hk.object + "'");
+            if (hk.is_edit && hk.member.empty())
+                err({hk.line, 1}, ec::kDecl,
+                    "@edit must name the member it shadows "
+                    "(e.g. $Core::SystemMainWindow::init_program)");
+            // @edit shadows, it does not overload: the signature must match the
+            // platform member exactly (init_program is `void(void)`).
+            if (hk.is_edit) {
+                const JFunc* tf = nullptr;
+                for (const auto& f : m_.funcs)
+                    if (f.has_hook && f.hook.is_edit && f.hook.member == hk.member)
+                        tf = &f;
+                if (tf && (tf->ret != JType::Void || !tf->params.empty()))
+                    err({hk.line, 1}, ec::kType,
+                        "@edit of '" + hk.member +
+                        "' must be 'void name()' to match the platform member");
+            }
+            if (hk.is_edit && hk.member != "init_program")
+                err({hk.line, 1}, ec::kDecl,
+                    "$Core::SystemMainWindow has no member '" + hk.member +
+                    "' (known: init_program)");
+            HookDecl d;
+            d.is_edit = hk.is_edit ? 1 : 0;
+            d.object = hk.object;
+            d.member = hk.member;
+            for (size_t i = 0; i < hk.conds.size(); ++i) {
+                const JCond& c = hk.conds[i];
+                if (i) d.cond += ",";
+                d.cond += (c.kind == JCond::Kind::Defined)
+                              ? "ifdef:" + c.sym
+                              : "if:" + c.sym + c.op + std::to_string(c.value);
+            }
+            out_.hooks.push_back(std::move(d));
+        }
+        for (const auto& jt : m_.templates) templates_[jt.name] = &jt;
+        // A record class compiles its methods once, as `Class$method`, with
+        // the object handle as the implicit first argument.
+        for (const auto& c : m_.classes) {
+            classes_[c.name] = &c;
+            for (const auto& meth : c.methods) {
+                FuncSig sig;
+                sig.ret = meth.ret;
+                sig.params.push_back(JType::Mpit);      // this
+                for (const auto& p : meth.params) sig.params.push_back(p.type);
+                sig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
+                sigs_[c.name + "$" + meth.name] = sig;
+                extra_.push_back(Extra{&meth, c.name + "$" + meth.name, c.name});
+            }
+        }
+        build_change_functions();
+        build_meta_init();
+        // `@entry` marks entry methods and `@main(priority = N)` orders them
+        // (symbol reference 3.2). The highest priority wins the image header;
+        // the others stay callable through `--entry=<name>`.
+        int best = -1, best_prio = INT32_MIN;
+        for (const auto& f : m_.funcs) {
+            if (!f.is_entry) continue;
+            auto s = sigs_.find(f.name);
+            if (s == sigs_.end()) continue;
+            if (f.priority > best_prio ||
+                (f.priority == best_prio && best < 0)) {
+                best_prio = f.priority;
+                best = static_cast<int>(s->second.index);
+            }
+        }
+        const int annotated_entry = best;      // -1 when nothing was marked
+        if (best < 0 && m_.library_mode) {
+            // A library is not a program: it exports functions and nothing
+            // else. `best` still feeds the generic `entry_ =` line below, so it
+            // has to be a valid index rather than -1.
+            best = 0;
+        } else if (best < 0) {
+            auto it = sigs_.find("main");
+            if (it == sigs_.end())
+                err(1, ec::kEntry, "no @entry or 'main' function defined");
+            if (it->second.ret != JType::Int || !it->second.params.empty())
+                err({m_.funcs[it->second.index].line, 1}, ec::kEntry,
+                    "entry point must be 'int main()'");
+            best = static_cast<int>(it->second.index);
+        } else {
+            const JFunc& ef = m_.funcs[static_cast<size_t>(best)];
+            if (ef.ret != JType::Int || !ef.params.empty())
+                err({ef.line, 1}, ec::kEntry, "@entry must be 'int name()'");
+        }
+        entry_ = static_cast<uint32_t>(best);
+        // Only a genuinely declared entry is "the entry": in library mode
+        // `best` is a placeholder index and must not hide a real symbol.
+        if (annotated_entry >= 0 && static_cast<size_t>(best) < m_.funcs.size())
+            entry_name_ = m_.funcs[static_cast<size_t>(best)].name;
+
+
+        // 10.1: #extern names are callable from .jms source but lower to the
+        // forward ABI bridge rather than a JMS IR_CALL.
+        for (const auto& e : m_.decls.externs) {
+            if (sigs_.count(e.name))
+                err(1, ec::kDecl, "duplicate function/extern '" + e.name + "'");
+            FuncSig s;
+            s.is_extern = true;
+            s.ffi_sym_index = sym_index_of(e.name);
+            const std::string sig = e.signature;
+            const size_t lp = sig.find('('), rp = sig.rfind(')');
+            if (lp == std::string::npos || rp == std::string::npos || rp < lp)
+                err(1, ec::kDir, "#extern '" + e.name + "' has a malformed signature");
+            std::string rets = sig.substr(0, lp);
+            while (!rets.empty() && rets.back() == ' ') rets.pop_back();
+            s.ret = (rets == "f64") ? JType::Float
+                  : (rets == "f32") ? JType::Float32
+                  : (rets == "void") ? JType::Void : JType::Int;
+            const std::string args = sig.substr(lp + 1, rp - lp - 1);
+            size_t n = args.empty() ? 0 : 1;
+            for (char c : args) if (c == ',') ++n;
+            if (n > 8) err(1, ec::kDir, "#extern '" + e.name + "' has more than 8 parameters");
+            size_t start = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const size_t comma = args.find(',', start);
+                std::string tok = args.substr(start, comma == std::string::npos
+                                              ? std::string::npos : comma - start);
+                while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
+                JType ty = JType::Int;
+                if (tok == "f64") ty = JType::Float;
+                else if (tok == "f32") ty = JType::Float32;
+                s.params.push_back(ty);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            sigs_[e.name] = std::move(s);
+        }
+    }
+
+    uint32_t sym_index_of(const std::string& name) const {
+        for (uint32_t i = 0; i < m_.decls.syms.size(); ++i)
+            if (m_.decls.syms[i].name == name) return i;
+        err(1, ec::kDir, "#extern '" + name + "' has no matching #ffi declaration");
+    }
+
+    // 10.1: write the declaration tables into the read-only image. Symbol
+    // ADDRESSES remain a load-time concern (10.2 / INV-2).
+    void apply_decls() {
+        const JDecls& d = m_.decls;
+        for (const auto& a : d.abis)
+            out_.abis.push_back({a.abi, a.lib});
+        for (const auto& s : d.syms)
+            out_.ffi_syms.push_back({s.abi_index, s.name, s.signature});
+        for (const auto& f : d.fields)
+            out_.ffi_fields.push_back({f.abi_index, f.name, f.offset, f.width, f.type});
+        for (const auto& s : d.structs) {
+            FfiStructDecl sd;
+            sd.abi_index = s.abi_index; sd.name = s.name;
+            sd.size = s.size; sd.align = s.align;
+            for (const auto& f : s.fields)
+                sd.fields.push_back({f.name, f.offset, f.type});
+            out_.ffi_structs.push_back(std::move(sd));
+        }
+        for (const auto& c : d.callbacks) {
+            auto it = sigs_.find(c.target);
+            if (it == sigs_.end() || it->second.is_extern)
+                err(1, ec::kDir, "#callback target '" + c.target + "' is not a JMS function");
+            // 10.4: the target travels in the callback table, so the thunk is
+            // prepared ONCE at load time instead of on first IR_FFI_CLOSURE.
+            out_.ffi_callbacks.push_back({c.abi_index, c.name, c.signature,
+                                          static_cast<int32_t>(it->second.index)});
+        }
+        // 4.6: the contract's tag(seq) becomes a permanent dispatch slot.
+        // The @root function is registered at slot 0 so an unmatched tag
+        // falls back to the base implementation.
+        for (const auto& kv : change_impls_) {
+            const uint32_t owner = root_by_name_.count(kv.first)
+                ? root_by_name_[kv.first] : sigs_[kv.first].index;
+            out_.changes.push_back({owner, 0, owner});
+            for (const auto& impl : kv.second) {
+                if (impl.seq < 0 || impl.seq > 255)
+                    err({m_.funcs[impl.index].line, 1}, ec::kDispatch,
+                        "tag(seq) must be in 0..255 for '" + kv.first + "'");
+                out_.changes.push_back({owner,
+                                        static_cast<uint32_t>(impl.seq),
+                                        impl.index});
+            }
+        }
+    }
+
+    // ---- emission helpers ----
+    void emit(IRInst i) { fn_->insts.push_back(i); }
+    uint32_t here() const { return static_cast<uint32_t>(fn_->insts.size()); }
+
+    size_t new_label() { labels_.push_back(Label{}); return labels_.size() - 1; }
+    void   mark(size_t id) { labels_[id].target = static_cast<int>(here()); }
+
+    void emit_jump(uint8_t op, uint8_t cond, size_t label) {
+        emit(make_inst(op, 0, cond, 0, 0));
+        fixups_.push_back({here() - 1, label});
+    }
+
+    int temp(size_t line) {
+        if (next_temp_ >= REG_BUDGET)
+            err(line, ec::kBudget, "expression too complex: the public register budget C=" +
+                      std::to_string(REG_BUDGET) +
+                      " is exhausted; split the expression");
+        return next_temp_++;
+    }
+    // A `full` value occupies a register PAIR; align the start to an even
+    // slot so (reg, reg+1) never crosses a pair boundary.
+    int full_temp(size_t line) {
+        if (next_temp_ & 1) ++next_temp_;
+        int d = temp(line);
+        if (d + 1 >= REG_BUDGET)
+            err(line, ec::kBudget, "expression too complex: full values need a register pair");
+        (void)temp(line);          // reserve the fractional register
+        return d;
+    }
+    // 2.7 linear-scan spill: park a live value in a frame slot and free its
+    // register. The caller reloads it before use with IR_RELOAD. This is a
+    // compile-time decision, deterministic and platform independent.
+    uint32_t spill_value(int reg) {
+        uint32_t s = slots(1);
+        emit(make_inst(IR_SPILL, 0, R(reg), 0, static_cast<int64_t>(s)));
+        return s;
+    }
+    int reload_value(uint32_t s, size_t line) {
+        int d = temp(line);
+        emit(make_inst(IR_RELOAD, R(d), 0, 0, static_cast<int64_t>(s)));
+        return d;
+    }
+    // A slot is a variable (must not be written by an expression) when it is a
+    // parameter slot or a register-slot local.
+    static bool is_var_slot(int r) {
+        return r >= static_cast<int>(kHolderBase);
+    }
+    // Destination for an operation that would otherwise write in place: a
+    // variable slot must never be clobbered, so such operations land in a
+    // fresh temporary and the caller stores the result afterwards.
+    // Copy a value OUT of its variable slot so it can be written in place.
+    // Only used by conversions/unary paths that have no natural destination.
+    Val own(Val v, size_t line) {
+        if (!is_var_slot(v.reg)) return v;
+        int d = (v.type == JType::Full) ? full_temp(line) : temp(line);
+        emit(make_inst(IR_MOV_REG, R(d), R(v.reg), 0, 0));
+        if (v.type == JType::Full)
+            emit(make_inst(IR_MOV_REG, R(d + 1), R(v.reg + 1), 0, 0));
+        next_temp_ = d + (v.type == JType::Full ? 2 : 1);
+        return {d, v.type};
+    }
+    int dest_of(Val v, size_t line) {
+        if (self_target_ >= 0 && v.reg == self_target_) {
+            const int t = self_target_;
+            self_target_ = -1;            // only the outermost operation
+            return t;
+        }
+        return is_var_slot(v.reg) ? temp(line) : v.reg;
+    }
+    VarInfo alloc_var(JType type, size_t line) {
+        const uint32_t need = (type == JType::Full) ? 2u : 1u;
+        VarInfo vi;
+        vi.type = type;
+        if (next_var_ >= kHolderBase + need) {
+            next_var_ -= need;
+            vi.slot  = next_var_;
+            vi.frame = false;
+        } else {
+            vi.slot  = slots(need);      // window exhausted: 2.7 frame fallback
+            vi.frame = true;
+        }
+        (void)line;
+        return vi;
+    }
+    // Assign to a local: a register slot takes a MOV; a frame slot a SPILL.
+    void store_var(const VarInfo& vi, Val v, size_t line) {
+        if (vi.frame) {
+            emit(make_inst(IR_SPILL, 0, R(v.reg), 0, vi.slot));
+            if (vi.type == JType::Full)
+                emit(make_inst(IR_SPILL, 0, R(v.reg + 1), 0, vi.slot + 1));
+            return;
+        }
+        if (v.reg != static_cast<int>(vi.slot))
+            emit(make_inst(IR_MOV_REG, R(vi.slot), R(v.reg), 0, 0));
+        if (vi.type == JType::Full && v.reg + 1 != static_cast<int>(vi.slot + 1))
+            emit(make_inst(IR_MOV_REG, R(vi.slot + 1), R(v.reg + 1), 0, 0));
+        (void)line;
+    }
+    uint32_t slots(uint32_t n) {
+        uint32_t s = next_slot_;
+        next_slot_ += n;
+        return s;
+    }
+    void emit_mov_imm(int d, int64_t v, bool wide) {
+        emit(make_inst(wide ? IR_MOV_IMM64 : IR_MOV_IMM, R(d), 0, 0, v));
+    }
+
+    // Implicit conversions INSIDE the floating family (C-like usual
+    // conversions): f32 <-> f64, and f32 -> full. int <-> float stays a
+    // compile error so a silent precision change never happens by accident.
+    Val coerce(Val v, JType want, DiagPos line, const std::string& where) {
+        if (same_kind(v.type, want)) {
+            // Keep the declared type: `str s = \`hi\`` must be a str, not an
+            // mpit that merely looks like one.
+            return {v.reg, want};
+        }
+        // A widening/narrowing conversion writes in place, so a variable read
+        // (holder slot) must be copied out first -- otherwise `float y = x`
+        // would rewrite `x` itself.
+        v = own(v, line.line);
+        if (v.type == JType::Float32 && want == JType::Float) {
+            emit(make_inst(IR_F32_TO_F64, R(v.reg), R(v.reg), 0, 0));
+            return {v.reg, JType::Float};
+        }
+        if (v.type == JType::Float && want == JType::Float32) {
+            emit(make_inst(IR_F32_FROM_F64, R(v.reg), R(v.reg), 0, 0));
+            return {v.reg, JType::Float32};
+        }
+        if (v.type == JType::Float32 && want == JType::Full) {
+            emit(make_inst(IR_F32_TO_F64, R(v.reg), R(v.reg), 0, 0));
+            int d = full_temp(line.line);
+            emit(make_inst(IR_FULL_FROM_F64, R(d), R(v.reg), 0, 0));
+            next_temp_ = d + 2;
+            return {d, JType::Full};
+        }
+        err(line, ec::kType, where + " expects " + jtype_name(want) +
+                  ", got " + jtype_name(v.type));
+    }
+
+    // ---- expression generation -----------------------------------------
+    // Result always ends up in slot `ret`, with next_temp_ == ret + 1.
+    // `base` is the first register this subexpression may use; everything
+    // below it stays alive (whitepaper 2.7 explicit spill discipline).
+    // Comparison flag encoding shared by FCMP / F32_CMP / FULL_CMP.
+    static uint8_t cmp_flag(const std::string& rop) {
+        if (rop == "!=")  return 1;
+        if (rop == "<")   return 2;
+        if (rop == "<=")  return 3;
+        if (rop == ">")   return 4;
+        if (rop == ">=")  return 5;
+        if (rop == "<=>") return 6;
+        return 0;                                   // "=="
+    }
+    static bool is_float_type(JType t) {
+        return t == JType::Float || t == JType::Float32 || t == JType::Full;
+    }
+    // Static type probe: decide whether a subtree is in the float family
+    // WITHOUT evaluating it, so side-effecting children are never emitted twice.
+    bool looks_float(const Expr& x) const {
+        if (x.kind == ExprKind::F64Lit || x.kind == ExprKind::F32Lit ||
+            x.kind == ExprKind::FullLit) return true;
+        if (x.kind == ExprKind::Var) {
+            auto it = vars_.find(x.name);
+            return it != vars_.end() && is_float_type(it->second.type);
+        }
+        if (x.kind == ExprKind::Call) {
+            auto it = sigs_.find(x.name);
+            return it != sigs_.end() && is_float_type(it->second.ret);
+        }
+        if (x.kind == ExprKind::Binary)
+            return looks_float(*x.a) || looks_float(*x.b);
+        if (x.kind == ExprKind::Unary) return looks_float(*x.a);
+        if (x.kind == ExprKind::Index) return looks_float(*x.a);
+        return false;
+    }
+
+    Val eval_string_op(const Expr& e, int base) {
+        next_temp_ = base;
+        Val a = eval(*e.a, base);
+        Val b = eval(*e.b, a.reg + 1);
+        // A `full` value is a register pair; keep the fractional half alive
+        // until the service instruction runs, then put the result above it.
+        if (b.type == JType::Full) next_temp_ = b.reg + 2;
+        int d = temp(e.line);
+        // A string value is appended as-is; formatting is only for scalars.
+        // Without this branch a str went through the int formatter and printed
+        // its handle value.
+        const bool append = e.op == "$cat" || b.type == JType::Str;
+        auto inst = make_inst(append ? IR_STR_APPEND : IR_STR_FMT,
+                              R(d), R(a.reg), R(b.reg), 0);
+        if (e.op == "$fmt" && !append) {
+            if (b.type == JType::Mpit)
+                err({e.line, e.col}, ec::kType,
+                    "mpit has no text form: a pool entry address is not a value "
+                    "(index it, or convert the entry with to_int)");
+            // flags select the scalar formatter (see IR_STR_FMT).
+            inst.flags = b.type == JType::Float   ? 1
+                       : b.type == JType::Float32 ? 2
+                       : b.type == JType::Full    ? 3
+                       : b.type == JType::Bool    ? 4 : 0;
+        }
+        emit(inst);
+        next_temp_ = d + 1;
+        return {d, JType::Mpit};      // the result is a pool entry address
+    }
+
+    Val eval(const Expr& e, int base, int forced = -1) {
+        next_temp_ = base;
+        switch (e.kind) {
+            case ExprKind::IntLit: {
+                int d = temp(e.line);
+                emit_mov_imm(d, e.ival, true);
+                return {d, JType::Int};
+            }
+            case ExprKind::BoolLit: {
+                int d = temp(e.line);
+                emit_mov_imm(d, e.bval ? 1 : 0, false);
+                return {d, JType::Bool};
+            }
+            case ExprKind::F64Lit: {
+                int d = temp(e.line);
+                emit_mov_imm(d, e.ival, true);   // bit pattern, integer-only VM
+                next_temp_ = d + 1;
+                return {d, JType::Float};
+            }
+            case ExprKind::F32Lit: {
+                int d = temp(e.line);
+                emit_mov_imm(d, e.ival, true);   // binary32 bits, zero-extended
+                next_temp_ = d + 1;
+                return {d, JType::Float32};
+            }
+            case ExprKind::FullLit: {
+                int d = full_temp(e.line);
+                emit_mov_imm(d, e.ival, true);   // f64 bits; convert at runtime
+                emit(make_inst(IR_FULL_FROM_F64, R(d), R(d), 0, 0));
+                next_temp_ = d + 2;
+                return {d, JType::Full};
+            }
+            case ExprKind::StrLit: {
+                // 符号篇 5: a backquoted string is a pool-backed byte block.
+                // Its value is the ENTRY ADDRESS of that block (`mpit`), so it
+                // can be indexed but not added to an integer.
+                // The bytes go to the read-only DATA section once; the code
+                // carries an offset. A 20-byte literal used to cost 3 MOV_IMM64
+                // + 3 STORE, now it costs one instruction and 20 bytes of data.
+                const std::string& s = e.name;
+                while (out_.data.size() % 8 != 0) out_.data.push_back(0);
+                const uint32_t off = static_cast<uint32_t>(out_.data.size());
+                out_.data.insert(out_.data.end(), s.begin(), s.end());
+                out_.data.push_back(0);
+                int d = temp(e.line);
+                // imm = offset; the length is the run up to the NUL, which the
+                // data section always contains.
+                emit(make_inst(IR_STR_LIT, R(d), 0, 0,
+                               static_cast<int64_t>(off)));
+                next_temp_ = d + 1;
+                // A string literal is a `str`: that is what lets operators on
+                // it be resolved through the @logic table.
+                return {d, JType::Str};
+            }
+            case ExprKind::New: {
+                const JClass* c = class_of(e.name);
+                if (!c) err({e.line, e.col}, ec::kUndecl,
+                            "unknown class '" + e.name + "'");
+                if (e.args.size() > c->fields.size())
+                    err({e.line, e.col}, ec::kArgs,
+                        "class '" + e.name + "' has " +
+                        std::to_string(c->fields.size()) + " fields");
+                // Arguments are evaluated and parked BEFORE the block exists:
+                // `eval` reuses the temporary window, so an argument evaluated
+                // after the allocation would land on the handle itself.
+                std::vector<uint32_t> parked;
+                for (size_t i = 0; i < e.args.size(); ++i) {
+                    Val v = eval(*e.args[i], temp_base_);
+                    v = coerce(v, c->fields[i].type, {e.line, e.col},
+                               "field '" + c->fields[i].name + "'");
+                    parked.push_back(spill_value(v.reg));
+                }
+                const int d = temp(e.line);
+                // One pool block of 8 bytes per field; the allocator hands out
+                // zeroed bytes, so an unset field reads as 0.
+                emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0,
+                               static_cast<int64_t>(c->fields.size()) * 8));
+                next_temp_ = d + 1;
+                for (size_t i = 0; i < parked.size(); ++i) {
+                    const int vr = reload_value(parked[i], e.line);
+                    emit(make_inst(IR_STORE, 0, R(d), R(vr),
+                                   static_cast<int64_t>(i) * 8));
+                }
+                return {d, JType::Obj, c->name};
+            }
+            case ExprKind::Member: {
+                Val b = eval(*e.a, base);
+                const JClass* c = class_of(b.cls);
+                if (!c) err({e.line, e.col}, ec::kType,
+                            "field access needs an object");
+                const int fi = field_index(c, e.name);
+                if (fi < 0) err({e.line, e.col}, ec::kUndecl,
+                                "class '" + b.cls + "' has no field '" + e.name + "'");
+                const int d = temp(e.line);
+                emit(make_inst(IR_LOAD, R(d), R(b.reg), 0, fi * 8));
+                next_temp_ = d + 1;
+                return {d, c->fields[fi].type};
+            }
+            case ExprKind::MethodCall: {
+                Val b = eval(*e.a, base);
+                const JClass* c = class_of(b.cls);
+                if (!c) err({e.line, e.col}, ec::kType,
+                            "method call needs an object");
+                const std::string fn = c->name + "$" + e.name;
+                if (!sigs_.count(fn))
+                    err({e.line, e.col}, ec::kCall,
+                        "class '" + c->name + "' has no method '" + e.name + "'");
+                return call_with_this(fn, b.reg, e.args, e.line, base);
+            }
+            case ExprKind::Index: {
+                Val a = eval(*e.a, base);
+                require_type(a.type, JType::Mpit, {e.line, e.col}, "index base");
+                int d = temp(e.line);
+                if (e.b->kind == ExprKind::IntLit && e.b->ival >= 0) {
+                    emit(make_inst(IR_LOAD, R(d), R(a.reg), 0,
+                                   e.b->ival * 8));       // static fast path
+                } else {
+                    // Dynamic subscript: imm = -1 selects src2 as the byte
+                    // offset; no new opcode and no image-format change.
+                    uint32_t sa = spill_value(a.reg);
+                    Val idx = eval(*e.b, base);
+                    require_type(idx.type, JType::Int, {e.line, e.col}, "subscript");
+                    int rh = reload_value(sa, e.line);
+                    int three = temp(e.line);
+                    emit_mov_imm(three, 3, false);
+                    int off = temp(e.line);
+                    emit(make_inst(IR_SHL, R(off), R(idx.reg), R(three), 0));
+                    emit(make_inst(IR_LOAD, R(d), R(rh), R(off), -1));
+                }
+                next_temp_ = d + 1;
+                return {d, JType::Int};
+            }
+            case ExprKind::Var: {
+                auto fit = vars_.find(e.name);
+                if (fit == vars_.end() && cur_class_ && has_this_) {
+                    // A bare field name inside a method reads through `this`.
+                    const int fi = field_index(cur_class_, e.name);
+                    if (fi >= 0) {
+                        Val th = this_val(e.line);
+                        const int d = temp(e.line);
+                        emit(make_inst(IR_LOAD, R(d), R(th.reg), 0, fi * 8));
+                        next_temp_ = d + 1;
+                        return {d, cur_class_->fields[fi].type};
+                    }
+                }
+                auto it = vars_.find(e.name);
+                if (it == vars_.end())
+                    err({e.line, e.col}, ec::kUndecl, "undeclared variable '" + e.name + "'");
+                if (!it->second.frame) {
+                    // Register slot: a read emits NOTHING and consumes NO
+                    // temporary. Consumers that need to write allocate a fresh
+                    // temporary (dest_of), so the variable is never clobbered.
+                    return {static_cast<int>(it->second.slot), it->second.type,
+                            it->second.cls};
+                }
+                if (it->second.type == JType::Full) {
+                    int d = full_temp(e.line);
+                    emit(make_inst(IR_RELOAD, R(d), 0, 0,
+                                   static_cast<int64_t>(it->second.slot)));
+                    emit(make_inst(IR_RELOAD, R(d + 1), 0, 0,
+                                   static_cast<int64_t>(it->second.slot + 1)));
+                    next_temp_ = d + 2;
+                    return {d, JType::Full};
+                }
+                int d = temp(e.line);
+                emit(make_inst(IR_RELOAD, R(d), 0, 0,
+                               static_cast<int64_t>(it->second.slot)));
+                // The class name has to survive the spill: without it a field
+                // access or method call on a frame-resident object cannot be
+                // resolved (`method call needs an object`).
+                return {d, it->second.type, it->second.cls};
+            }
+            case ExprKind::Unary: {
+                Val a = eval(*e.a, base);
+                // `*it` / `++it` on an object: a function operator resolved
+                // through @logic, compiled to a direct CALL.
+                if ((e.op == "*" || e.op == "++") && a.type == JType::Obj) {
+                    const std::string* fn = nullptr;
+                    auto ct = class_logic_.find(a.cls);
+                    if (ct != class_logic_.end()) {
+                        auto ot = ct->second.find(e.op);
+                        if (ot != ct->second.end()) fn = &ot->second;
+                    }
+                    if (!fn)
+                        err({e.line, e.col}, ec::kOper,
+                            "operator " + e.op + " is not defined for class '" +
+                            a.cls + "' (no @logic binding)");
+                    Val r = emit_logic_call1(*fn, a, e.line);
+                    return r;
+                }
+                if (e.op == "-") {
+                    // The source must be captured BEFORE choosing the
+                    // destination: dest_of() may hand out a temporary whose
+                    // number would otherwise overwrite a.reg and turn this
+                    // into a no-op on the wrong slot.
+                    const int src = a.reg;
+                    if (a.type == JType::Int) {
+                        a.reg = forced >= 0 ? forced : dest_of(a, e.line);
+                        emit(make_inst(IR_NEG, R(a.reg), R(src), 0, 0));
+                    } else if (a.type == JType::Float ||
+                               a.type == JType::Float32) {
+                        // IEEE-754 negation is an exact sign-bit flip.
+                        a.reg = dest_of(a, e.line);
+                        auto ni = make_inst(IR_FNEG, R(a.reg), R(src), 0, 0);
+                        ni.flags = (a.type == JType::Float32) ? 1 : 0;
+                        emit(ni);
+                    } else if (a.type == JType::Full) {
+                        a.reg = dest_of(a, e.line);
+                        emit(make_inst(IR_FULL_NEG, R(a.reg), R(src), 0, 0));
+                    } else {
+                        err({e.line, e.col}, ec::kType, "unary '-' expects int, f32, f64 or full");
+                    }
+                } else {
+                    require_type(a.type, JType::Bool, {e.line, e.col}, "unary '!'");
+                    const int src = a.reg;
+                    a.reg = dest_of(a, e.line);
+                    int one = temp(e.line);
+                    emit_mov_imm(one, 1, false);
+                    emit(make_inst(IR_XOR, R(a.reg), R(src), R(one), 0));
+                }
+                next_temp_ = a.reg + (a.type == JType::Full ? 2 : 1);
+                return a;
+            }
+            case ExprKind::Call: return eval_call(e, base);
+            case ExprKind::StrInterp:
+                err({e.line, e.col}, ec::kInternal, "unexpanded string interpolation");
+            case ExprKind::Binary: {
+                if (e.op == "$cat" || e.op == "$fmt")
+                    return eval_string_op(e, base);
+                if (e.op == "&&" || e.op == "||") return eval_short_circuit(e, base);
+                // f64 / full arithmetic uses dedicated opcodes. Both operands
+                // are materialised in fresh temporaries (no 2.7 spill of a
+                // register PAIR), then consumed by one deterministic opcode.
+                // Shifts are integer-only; don't let a float operand pull the
+                // expression into the float path and produce a worse message.
+                const bool int_only_op = (e.op == "<<" || e.op == ">>");
+                if (!int_only_op && (looks_float(*e.a) || looks_float(*e.b))) {
+                    next_temp_ = base;
+                    Val pa = eval(*e.a, base);
+                    if (is_float_type(pa.type)) {
+                        // 2.7: park the LHS in frame slots BEFORE evaluating
+                        // the RHS. A CALL inside the RHS reloads its arguments
+                        // into r0.. and would otherwise overwrite the still
+                        // live operand (a `full` operand is a whole pair).
+                        const bool pair = (pa.type == JType::Full);
+                        const uint32_t sa = spill_value(pa.reg);
+                        uint32_t sb_slot = 0;
+                        if (pair) sb_slot = spill_value(pa.reg + 1);
+                        const int rhs_base = base + (pair ? 2 : 1);
+                        Val pb = eval(*e.b, rhs_base);
+                        next_temp_ = base;
+                        const int ra = reload_value(sa, e.line);
+                        if (pair) (void)reload_value(sb_slot, e.line);
+                        pa = {ra, pa.type};
+                        // C-like usual conversions inside the float family:
+                        // f32 meets f64 -> both f64; everything else must match.
+                        if (pa.type == JType::Float32 && pb.type == JType::Float)
+                            pa = coerce(pa, JType::Float, {e.line, e.col}, "operator " + e.op);
+                        else if (pa.type == JType::Float && pb.type == JType::Float32)
+                            pb = coerce(pb, JType::Float, {e.line, e.col}, "operator " + e.op);
+                        if (pb.type != pa.type)
+                            err({e.line, e.col}, ec::kType, "operator " + e.op +
+                                        " requires operands of the same type");
+                        const uint8_t fop = e.op == "+" ? IR_FADD :
+                                            e.op == "-" ? IR_FSUB :
+                                            e.op == "*" ? IR_FMUL :
+                                            e.op == "/" ? IR_FDIV : 0;
+                        const uint8_t sop = e.op == "+" ? IR_F32_ADD :
+                                            e.op == "-" ? IR_F32_SUB :
+                                            e.op == "*" ? IR_F32_MUL :
+                                            e.op == "/" ? IR_F32_DIV : 0;
+                        const uint8_t hop = e.op == "+" ? IR_FULL_ADD :
+                                            e.op == "-" ? IR_FULL_SUB :
+                                            e.op == "*" ? IR_FULL_MUL :
+                                            e.op == "/" ? IR_FULL_DIV :
+                                            e.op == "==" || e.op == "!=" ||
+                                            e.op == "<"  || e.op == ">"  ||
+                                            e.op == "<=" || e.op == ">=" ||
+                                            e.op == "<=>" ? IR_FULL_CMP : 0;
+                        // Every float/full opcode reads BOTH source operands
+                        // into locals before writing the result, so dst may
+                        // alias the LHS. That is what keeps a full comparison
+                        // (two pairs) inside the C=8 budget.
+                        if (fop && pa.type == JType::Float) {
+                            const int d = dest_of(pa, e.line);
+                            emit(make_inst(fop, R(d), R(pa.reg), R(pb.reg), 0));
+                            next_temp_ = d + 1;
+                            return {d, JType::Float};
+                        }
+                        if (sop && pa.type == JType::Float32) {
+                            const int d = dest_of(pa, e.line);
+                            emit(make_inst(sop, R(d), R(pa.reg), R(pb.reg), 0));
+                            next_temp_ = d + 1;
+                            return {d, JType::Float32};
+                        }
+                        if (hop && pa.type == JType::Full) {
+                            const bool is_cmp = (hop == IR_FULL_CMP);
+                            const int d = dest_of(pa, e.line);
+                            auto fi = make_inst(hop, R(d), R(pa.reg), R(pb.reg), 0);
+                            if (is_cmp) fi.flags = cmp_flag(e.op);
+                            emit(fi);
+                            next_temp_ = d + (is_cmp ? 1 : 2);
+                            // Comparisons produce bool, like the int paths.
+                            return is_cmp ? Val{d, JType::Bool} : Val{d, JType::Full};
+                        }
+                        if (pa.type == JType::Float || pa.type == JType::Float32) {
+                            const std::string& rop = e.op;
+                            if (rop != "==" && rop != "!=" && rop != "<" &&
+                                rop != "<=" && rop != ">" && rop != ">=")
+                                err({e.line, e.col}, ec::kOper, "unsupported operator '" + e.op +
+                                            "' for " + jtype_name(pa.type));
+                            const int d = pa.reg;
+                            auto ci = make_inst(
+                                pa.type == JType::Float32 ? IR_F32_CMP : IR_FCMP,
+                                R(d), R(pa.reg), R(pb.reg), 0);
+                            ci.flags = cmp_flag(rop);
+                            emit(ci);
+                            next_temp_ = d + 1;
+                            return Val{d, JType::Bool};
+                        }
+                        err({e.line, e.col}, ec::kOper, "unsupported operator '" + e.op +
+                                    "' for " + jtype_name(pa.type));
+                    }
+                }
+                Val a = eval(*e.a, base);
+
+                // Fold an integer literal into the operation: `x + 3` becomes
+                // one LEA, `x * 3` one IMUL, `x < 3` one CMP -- instead of
+                // materialising 3 into a register first. INT32_MIN is excluded
+                // because its negation does not fit the disp32/imm32 slot.
+                const bool div_by_const = (e.op == "/" || e.op == "%") &&
+                                          e.b->kind == ExprKind::IntLit &&
+                                          e.b->ival != 0;
+                if (e.b->kind == ExprKind::IntLit &&
+                    a.type == JType::Int &&
+                    e.b->ival > INT32_MIN && e.b->ival <= INT32_MAX &&
+                    (e.op == "+" || e.op == "-" || e.op == "*" ||
+                     div_by_const ||
+                     e.op == "==" || e.op == "!=" || e.op == "<" ||
+                     e.op == "<=" || e.op == ">" || e.op == ">=")) {
+                    const int d = forced >= 0 ? forced : dest_of(a, e.line);
+                    // `x / 2^k` is a shift plus a sign bias: three inline
+                    // instructions instead of a ~40-cycle IDIV. The bias makes
+                    // it truncate toward zero like C, not floor like `sar`.
+                    if (e.op == "/" && e.b->ival > 0 &&
+                        (e.b->ival & (e.b->ival - 1)) == 0) {
+                        const int64_t c = e.b->ival;
+                        int k = 0;
+                        while ((int64_t(1) << k) < c) ++k;
+                        // The sequence rewrites `d` several times, so it must
+                        // not alias the dividend: `dest_of` would hand back the
+                        // operand's own register and lose `x` on the first step.
+                        const int d = (forced >= 0) ? forced : temp(e.line);
+                        auto s1 = make_inst(IR_SHR, R(d), R(a.reg), 0, 63);
+                        s1.flags = 1;                  // shift amount is `imm`
+                        emit(s1);
+                        auto m = make_inst(IR_AND, R(d), R(d), 0, c - 1);
+                        m.flags = 1;                   // right operand is `imm`
+                        emit(m);
+                        emit(make_inst(IR_ADD, R(d), R(a.reg), R(d), 0));
+                        auto s2 = make_inst(IR_SHR, R(d), R(d), 0, k);
+                        s2.flags = 1;
+                        emit(s2);
+                        next_temp_ = d + 1;
+                        return {d, JType::Int};
+                    }
+                    if (e.op == "+" || e.op == "-" || e.op == "*" ||
+                        div_by_const) {
+                        const uint8_t op = e.op == "+" ? IR_ADD
+                                         : e.op == "-" ? IR_SUB
+                                         : e.op == "*" ? IR_MUL
+                                         : e.op == "/" ? IR_DIV : IR_MOD;
+                        auto in = make_inst(op, R(d), R(a.reg), 0, e.b->ival);
+                        in.flags = 1;               // right operand is `imm`
+                        emit(in);
+                        next_temp_ = d + 1;
+                        return {d, JType::Int};
+                    }
+                    auto in = make_inst(IR_ICMP, R(d), R(a.reg), 0, e.b->ival);
+                    in.flags = static_cast<uint8_t>(0x08 | cmp_flag(e.op));
+                    emit(in);
+                    next_temp_ = d + 1;
+                    return {d, JType::Bool};
+                }
+
+                Val b = eval_binary_rhs(*e.b, a, base, e.line);
+
+                // Two strings: the operator comes from the imported library's
+                // `@logic` binding, resolved here into a direct CALL.
+                if (a.type == JType::Str && b.type == JType::Str) {
+                    auto lg = logic_.find(e.op);
+                    if (lg == logic_.end())
+                        err({e.line, e.col}, ec::kOper,
+                            "operator " + e.op + " is not defined for str "
+                            "(no @logic binding; $include a string library)");
+                    return emit_logic_call(lg->second, a, b, e.line);
+                }
+
+                // Two objects: the operator comes from a class `@logic`
+                // binding, keyed by the class name. This is what lets an
+                // iterator class define `!=`, `++`, `*` for a range-for.
+                if (a.type == JType::Obj && b.type == JType::Obj) {
+                    const std::string* fn = nullptr;
+                    auto ct = class_logic_.find(a.cls);
+                    if (ct != class_logic_.end()) {
+                        auto ot = ct->second.find(e.op);
+                        if (ot != ct->second.end()) fn = &ot->second;
+                    }
+                    if (!fn)
+                        err({e.line, e.col}, ec::kOper,
+                            "operator " + e.op + " is not defined for class '" +
+                            a.cls + "' (no @logic binding)");
+                    return emit_logic_call(*fn, a, b, e.line);
+                }
+
+                // A pool entry address is an ADDRESS, not a number: only
+                // identity comparison is defined. Everything else must go
+                // through p[i] to read the entry it points at.
+                if (a.type == JType::Mpit || b.type == JType::Mpit) {
+                    if (a.type != b.type)
+                        err({e.line, e.col}, ec::kType,
+                            std::string("cannot combine mpit with ") +
+                            jtype_name(a.type == JType::Mpit ? b.type : a.type));
+                    if (e.op != "==" && e.op != "!=")
+                        err({e.line, e.col}, ec::kOper,
+                            "operator " + e.op + " is not defined for mpit; "
+                            "a pool entry address has no arithmetic "
+                            "(use p[i] to read or write entries)");
+                    return eval_compare(e.op, a.reg, b.reg, e.line, base);
+                }
+
+                if (e.op == "<<" || e.op == ">>") {   // IR_SHL / IR_SHR
+                    require_type(a.type, JType::Int, {e.line, e.col}, "operator " + e.op);
+                    require_type(b.type, JType::Int, {e.line, e.col}, "operator " + e.op);
+                    const int d = forced >= 0 ? forced : dest_of(a, e.line);
+                    emit(make_inst(e.op == "<<" ? IR_SHL : IR_SHR,
+                                   R(d), R(a.reg), R(b.reg), 0));
+                    next_temp_ = d + 1;
+                    return {d, JType::Int};
+                }
+                const bool arith = (e.op == "+" || e.op == "-" || e.op == "*" ||
+                                    e.op == "/" || e.op == "%");
+                if (arith) {
+                    require_type(a.type, JType::Int, {e.line, e.col}, "operator " + e.op);
+                    require_type(b.type, JType::Int, {e.line, e.col}, "operator " + e.op);
+                    uint8_t op = e.op == "+" ? IR_ADD : e.op == "-" ? IR_SUB :
+                                 e.op == "*" ? IR_MUL : e.op == "/" ? IR_DIV : IR_MOD;
+                    const int d = forced >= 0 ? forced : dest_of(a, e.line);
+                    emit(make_inst(op, R(d), R(a.reg), R(b.reg), 0));
+                    next_temp_ = d + 1;
+                    return {d, JType::Int};
+                }
+                if (a.type != b.type || a.type == JType::Void)
+                    err({e.line, e.col}, ec::kOper, "operator " + e.op + " requires two operands "
+                                "of the same non-void type");
+                if (e.op == "<=>") {           // appendix A: three-way compare
+                    const int d = forced >= 0 ? forced : dest_of(a, e.line);
+                    emit(make_inst(IR_CMP, R(d), R(a.reg), R(b.reg), 0));
+                    next_temp_ = d + 1;
+                    return {d, JType::Int};
+                }
+                return eval_compare(e.op, a.reg, b.reg, e.line, base);
+            }
+        }
+        err({e.line, e.col}, ec::kInternal, "internal: unknown expression kind");
+    }
+
+    // 2.7 linear scan: keep the left operand resident while the right side is
+    // evaluated; when the public budget is exhausted, the compiler explicitly
+    // SPILLs the live value, restarts the register window at `base` and
+    // RELOADs it. Nothing about this depends on the target platform.
+    // Upper bound on how many slots a subexpression may touch from its base
+    // register. Deliberately an OVER-estimate: too large only costs the spill,
+    // too small would run the C=8 window dry and turn working code into an
+    // "expression too complex" error.
+    static int expr_regs(const Expr& e) {
+        switch (e.kind) {
+            case ExprKind::Call: {
+                int w = 2;                       // argument window + result
+                for (const auto& x : e.args) w += expr_regs(*x) + 1;
+                return w;
+            }
+            case ExprKind::Unary:  return expr_regs(*e.a) + 1;
+            case ExprKind::Binary: return std::max(expr_regs(*e.a),
+                                                   expr_regs(*e.b) + 1) + 1;
+            case ExprKind::Index:  return 4;
+            default:               return 2;      // literal / variable
+        }
+    }
+    // Only a CALL can reach into r0..r(n-1) and overwrite a live lhs, because
+    // the call-argument window overlaps the expression window (2.7).
+    static bool has_call(const Expr& e) {
+        // A method call clobbers the whole argument window exactly like a
+        // written call, so the lhs must be parked before it too.
+        if (e.kind == ExprKind::Call || e.kind == ExprKind::MethodCall)
+            return true;
+        if (e.a && has_call(*e.a)) return true;
+        if (e.b && has_call(*e.b)) return true;
+        for (const auto& x : e.args) if (has_call(*x)) return true;
+        return false;
+    }
+
+    Val eval_binary_rhs(const Expr& rhs, Val& a, int base, size_t line) {
+        // Call-free rhs that fits above the lhs: evaluate it in place. The lhs
+        // stays in its register, which removes a SPILL/RELOAD pair from every
+        // binary operator -- the single most common IR shape.
+        if (!has_call(rhs)) {
+            // A variable lhs lives in the holder, above the whole expression
+            // window, so the rhs may use that window from its base. A
+            // temporary lhs must stay untouched, so the rhs starts above it.
+            const int need = expr_regs(rhs);
+            if (is_var_slot(a.reg)) {
+                if (need <= REG_BUDGET) {
+                    // The variable itself needs no temporary, but an OUTER
+                    // expression may already hold live temporaries: start at
+                    // the current watermark, never below it.
+                    const int b0 = std::max(next_temp_, temp_base_);
+                    return eval(rhs, b0);
+                }
+            } else if (a.reg + 1 + need <= REG_BUDGET) {
+                return eval(rhs, a.reg + 1);
+            }
+        }
+        // Otherwise park the lhs: a nested CALL would overwrite it. This is
+        // exactly the compile-time explicit spill the 2.7 contract prescribes.
+        uint32_t sa = spill_value(a.reg);
+        Val b = eval(rhs, base);
+        if (b.reg + 1 >= REG_BUDGET) {
+            uint32_t sb = spill_value(b.reg);
+            next_temp_ = base;
+            int ra = reload_value(sa, line);
+            int rb = reload_value(sb, line);
+            a.reg = ra;
+            return {rb, b.type};
+        }
+        a.reg = reload_value(sa, line);
+        return b;
+    }
+
+    // Whitepaper 6.5: fold short-circuit evaluation into conditional branches
+    // so no logic-stack operations are emitted for && / ||.
+    Val eval_short_circuit(const Expr& e, int base) {
+        Val a = eval(*e.a, base);
+        require_type(a.type, JType::Bool, {e.line, e.col}, "operator " + e.op);
+        size_t sc   = new_label();
+        size_t done = new_label();
+        emit_jump(e.op == "&&" ? IR_BRANCH_FALSE : IR_BRANCH_TRUE, R(a.reg), sc);
+
+        // The lhs value has already been consumed by the branch above, so the
+        // rhs may reuse the same register window from `base` (2.7).
+        Val b = eval(*e.b, base);
+        require_type(b.type, JType::Bool, {e.line, e.col}, "operator " + e.op);
+        emit(make_inst(IR_TEST, R(a.reg), R(b.reg), 0, 0));  // booleanise rhs
+        emit_jump(IR_JUMP, 0, done);
+        mark(sc);
+        emit_mov_imm(a.reg, e.op == "||" ? 1 : 0, false);
+        mark(done);
+        next_temp_ = a.reg + 1;
+        return {a.reg, JType::Bool};
+    }
+
+    // CMP gives -1 / 0 / 1. Derive the six boolean relations without adding
+    // new opcodes: (a != b) = CMP & 1, (a < b) = CMP == -1, and the rest by
+    // swapping operands and/or toggling with XOR 1.
+    // A relation is ONE IR instruction. IR_ICMP carries the relation in
+    // `flags` and produces a bool, so the emitter can lower it to
+    // `cmp` + `setcc`; deriving booleans from the three-way IR_CMP cost four
+    // IR instructions and two service calls per `if`.
+    Val eval_compare(const std::string& op, int a, int b, size_t line, int base) {
+        (void)base;
+        const int d = is_var_slot(a) ? temp(line) : a;
+        auto inst = make_inst(IR_ICMP, R(d), R(a), R(b), 0);
+        inst.flags = cmp_flag(op);
+        emit(inst);
+        next_temp_ = d + 1;
+        return {d, JType::Bool};
+    }
+
+    // Explicit numeric conversions. Whitepaper v1.1 fixes the value model but
+    // defines no cast syntax, so conversions are builtins in the same spirit as
+    // alloc(n): to_int / to_f64 / to_f32 / to_full.
+    Val eval_convert(const Expr& e, int base) {
+        Val v = eval(*e.args[0], base);
+        const DiagPos ln{e.line, e.col};
+        v = own(v, e.line);          // conversions work in place
+        const std::string& w = e.name;
+        const JType want = w == "to_int"  ? JType::Int
+                         : w == "to_f64"  ? JType::Float
+                         : w == "to_f32"  ? JType::Float32
+                                          : JType::Full;
+        if (v.type == want) return v;
+        if (v.type == JType::Void || v.type == JType::Error)
+            err(ln, ec::kConvert, w + " needs a value");
+
+        if (want == JType::Int) {
+            // Address -> integer is the explicit FFI escape hatch (the ABI sees
+            // a handle). It is never implicit: `int x = alloc(n)` is an error.
+            if (v.type == JType::Mpit) { next_temp_ = v.reg + 1; return {v.reg, JType::Int}; }
+            if (v.type == JType::Bool) { next_temp_ = v.reg + 1; return {v.reg, JType::Int}; }
+            if (v.type == JType::Float32) {
+                emit(make_inst(IR_F32_TO_F64, R(v.reg), R(v.reg), 0, 0));
+                v.type = JType::Float;
+            }
+            const uint8_t op = v.type == JType::Full ? IR_FULL_TO_I : IR_F64_TO_I;
+            emit(make_inst(op, R(v.reg), R(v.reg), 0, 0));
+            next_temp_ = v.reg + 1;
+            return {v.reg, JType::Int};
+        }
+        if (v.type == JType::Bool)
+            err(ln, ec::kConvert, w + " cannot take bool; use to_int(x) first");
+        if (v.type == JType::Mpit)
+            err(ln, ec::kConvert, w + " cannot take mpit; a pool entry address "
+                                     "is not a number (use to_int for FFI)");
+
+        if (want == JType::Float) {
+            if (v.type == JType::Float32) {
+                emit(make_inst(IR_F32_TO_F64, R(v.reg), R(v.reg), 0, 0));
+            } else if (v.type == JType::Full) {
+                emit(make_inst(IR_FULL_TO_F64, R(v.reg), R(v.reg), 0, 0));
+            } else {                                    // int
+                emit(make_inst(IR_I2F64, R(v.reg), R(v.reg), 0, 0));
+            }
+            next_temp_ = v.reg + 1;
+            return {v.reg, JType::Float};
+        }
+        if (want == JType::Float32) {
+            if (v.type == JType::Full) {
+                emit(make_inst(IR_FULL_TO_F64, R(v.reg), R(v.reg), 0, 0));
+            } else if (v.type == JType::Int) {
+                emit(make_inst(IR_I2F64, R(v.reg), R(v.reg), 0, 0));
+            }
+            emit(make_inst(IR_F32_FROM_F64, R(v.reg), R(v.reg), 0, 0));
+            next_temp_ = v.reg + 1;
+            return {v.reg, JType::Float32};
+        }
+        // want == Full: the result is a fresh pair, never an in-place widening.
+        if (v.type == JType::Float32) {
+            emit(make_inst(IR_F32_TO_F64, R(v.reg), R(v.reg), 0, 0));
+            v.type = JType::Float;
+        }
+        next_temp_ = v.reg + 1;
+        const int d = full_temp(ln.line);
+        if (v.type == JType::Int)
+            emit(make_inst(IR_I2FULL, R(d), R(v.reg), 0, 0));
+        else
+            emit(make_inst(IR_FULL_FROM_F64, R(d), R(v.reg), 0, 0));
+        next_temp_ = d + 2;
+        return {d, JType::Full};
+    }
+
+    // `cout << x` / `print(x)`: one IR_PRINT; the entry class may forbid IO
+    // through its environment list (`~> [false, ...]`).
+    void emit_print(Val v, bool newline, size_t line) {
+        if (!m_.env.allow_io)
+            err({line, 1}, ec::kBuiltin,
+                "IO is disabled by the entry environment (~> [false, ...])");
+        uint8_t kind = 0;
+        switch (v.type) {
+            case JType::Int:     kind = 0; break;
+            case JType::Bool:    kind = 1; break;
+            case JType::Float32: kind = 2; break;
+            case JType::Float:   kind = 3; break;
+            case JType::Full:    kind = 4; break;
+            case JType::Mpit:
+            case JType::Str:     kind = 5; break;
+            default:
+                err({line, 1}, ec::kType,
+                    std::string("cannot print ") + jtype_name(v.type));
+        }
+        auto inst = make_inst(IR_PRINT, 0, R(v.reg), 0, 0);
+        inst.flags = static_cast<uint8_t>(kind | (newline ? 0x08 : 0));
+        emit(inst);
+        next_temp_ = v.reg + (v.type == JType::Full ? 2 : 1);
+    }
+
+    // `this.m(args)` with `this` already in a register: park the handle, park
+    // each argument as it is evaluated, then reload the whole list into r0..
+    // A call into a library's pre-instantiated generic: the binding is chosen
+    // by the argument types, and the callee already exists in the library.
+    Val eval_generic_import(const Expr& e, int base, const std::string& stem) {
+        std::vector<Val> vals;
+        std::vector<uint32_t> parked;
+        int win = 0;
+        for (const auto& a : e.args) {
+            Val v = eval(*a, temp_base_ + win);
+            vals.push_back(v);
+            parked.push_back(spill_value(v.reg));
+            if (v.type == JType::Full) spill_value(v.reg + 1);
+            win = (win + (v.type == JType::Full ? 2 : 1)) % 5;
+        }
+        std::string name = stem + "$";
+        for (size_t i = 0; i < vals.size(); ++i) {
+            if (i) name += "_";
+            name += jtype_name(vals[i].type);
+        }
+        auto it = sigs_.find(name);
+        if (it == sigs_.end())
+            err({e.line, e.col}, ec::kCall,
+                "library has no instance '" + name + "' for '" + stem +
+                "': rebuild the library with @instantiate(" +
+                [&] {
+                    std::string t;
+                    for (size_t i = 0; i < vals.size(); ++i) {
+                        if (i) t += ", ";
+                        t += jtype_name(vals[i].type);
+                    }
+                    return t;
+                }() + ")");
+        next_temp_ = 0;
+        for (size_t i = 0; i < parked.size(); ++i) {
+            reload_value(parked[i], e.line);
+            if (vals[i].type == JType::Full) reload_value(parked[i] + 1, e.line);
+        }
+        const int d = base;
+        emit(make_inst(IR_CALL, R(d), 0, 0, static_cast<int64_t>(it->second.index)));
+        next_temp_ = d + 1;
+        return {d, it->second.ret};
+    }
+
+    // `@label` classes are handed to the library's handler once, at load time.
+    // The hand-off is compiled into a single function so the strings travel as
+    // ordinary IR literals instead of C++-side pool handles.
+    void build_meta_init() {
+        if (m_.meta_entries.empty()) return;
+        Function f;
+        f.name = "__meta_init";
+        for (const auto& me : m_.meta_entries) {
+            auto h = m_.label_handlers.find(me.label);
+            if (h == m_.label_handlers.end() || h->second.empty())
+                err({me.line, 1}, ec::kDecl,
+                    "label '@" + me.label + "' has no handler ($label ... ~> [f])");
+            auto sig = sigs_.find(h->second);
+            if (sig == sigs_.end())
+                err({me.line, 1}, ec::kUndecl,
+                    "label handler '" + h->second + "' is not defined");
+            if (sig->second.params.size() != 2 ||
+                sig->second.params[0] != JType::Str ||
+                sig->second.params[1] != JType::Str)
+                err({me.line, 1}, ec::kArgs,
+                    "label handler '" + h->second +
+                    "' must take (str class_name, str fields)");
+            f.insts.push_back(make_inst(IR_STR_LIT, R(0), 0, 0,
+                                        static_cast<int64_t>(add_data_string(me.class_name))));
+            f.insts.push_back(make_inst(IR_STR_LIT, R(1), 0, 0,
+                                        static_cast<int64_t>(add_data_string(me.fields_desc))));
+            f.insts.push_back(make_inst(IR_CALL, R(0), 0, 0,
+                                        static_cast<int64_t>(sig->second.index)));
+        }
+        f.insts.push_back(make_inst(IR_RET_VOID));
+        FuncSig msig;
+        msig.ret = JType::Void;
+        msig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
+        sigs_[f.name] = msig;
+        out_.meta_init = msig.index;
+        Extra me;
+        me.name = f.name;
+        me.direct = std::move(f);
+        me.is_direct = true;
+        extra_.push_back(std::move(me));
+    }
+
+    const JRootChange* root_of(const std::string& n) const {
+        for (const auto& rc : m_.change_roots)
+            if (rc.name == n) return &rc;
+        return nullptr;
+    }
+
+    // Each root gets a `Root$none` fallback (returns zero and sets __cerr = 1)
+    // and one thunk per child change (`Root$impl$<tag>(this)`), so the writable
+    // slot always holds a function of the same shape.
+    void build_change_functions() {
+        for (const auto& rc : m_.change_roots) {
+            const JClass* root_cls = class_of(rc.name);
+            auto main_it = sigs_.find(rc.name + "$" + rc.main_name);
+            if (main_it == sigs_.end()) continue;
+            const uint32_t main_idx = main_it->second.index;
+            const size_t err_off = rc.slot_names.size();   // __cerr is last
+
+            Function nonef;
+            nonef.name = rc.name + "$none";
+            const std::string none_name = nonef.name;   // survives the move below
+            nonef.insts.push_back(make_inst(IR_MOV_IMM64, R(1), 0, 0, 1));
+            nonef.insts.push_back(make_inst(IR_STORE, 0, R(0), R(1),
+                                            static_cast<int64_t>(err_off) * 8));
+            nonef.insts.push_back(make_inst(IR_MOV_IMM64, R(0), 0, 0, 0));
+            nonef.insts.push_back(make_inst(IR_RET, 0, R(0), 0, 0));
+            FuncSig nsig;
+            nsig.ret = rc.ret;
+            nsig.params.push_back(JType::Obj);
+            nsig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
+            sigs_[nonef.name] = nsig;
+            const uint32_t none_idx = nsig.index;
+            Extra ne;
+            ne.name = nonef.name;
+            ne.direct = std::move(nonef);
+            ne.is_direct = true;
+            extra_.push_back(std::move(ne));
+
+            // Default target of the slot: the `@Lchange` implementation when
+            // there is one, otherwise `none` so `run_change()` lands on the
+            // root's own body.
+            uint32_t default_idx = none_idx;
+            std::string default_name = none_name;
+
+            // Install the `$none` stub first: a later @Lchange registration
+            // overwrites it, which is what "works without $load" means.
+            out_.runtime_slots.push_back({main_idx, 0, none_idx});
+            out_.change_sets.push_back({main_idx, 0, none_idx, true, 0});
+
+            auto group = v2_impls_.find(rc.name);
+            if (group == v2_impls_.end()) {
+                change_default_[rc.name] = none_name;
+                continue;
+            }
+            for (const auto& vi : group->second) {
+                const std::string impl_name = m_.funcs[vi.func_index].name;
+                auto impl_it = sigs_.find(impl_name);
+                if (impl_it == sigs_.end()) continue;
+                Function tf;
+                tf.name = rc.name + "$impl$" + (vi.tag.empty() ? "0" : vi.tag);
+                const std::string tf_name = tf.name;
+                tf.insts.push_back(make_inst(IR_SPILL, 0, R(0), 0, 0));
+                bool ok = true;
+                for (size_t i = 0; i < vi.binds.size(); ++i) {
+                    int off = -1;
+                    for (size_t k = 0; k < rc.slot_names.size(); ++k)
+                        if (rc.slot_names[k] == vi.binds[i].second) off = static_cast<int>(k);
+                    if (off < 0) { ok = false; break; }
+                    // Second layer of the two-layer check: the slot's type must
+                    // match the child's parameter. The first layer (argument ->
+                    // slot) is enforced when the root object is constructed.
+                    if (i < impl_it->second.params.size()) {
+                        const JType slot_ty =
+                            root_cls->fields[static_cast<size_t>(off)].type;
+                        const JType param_ty = impl_it->second.params[i];
+                        if (slot_ty != param_ty)
+                            err({m_.funcs[vi.func_index].line, 1}, ec::kType,
+                                "child change '" + impl_name + "' binds '" +
+                                vi.binds[i].second + "' (" + jtype_name(slot_ty) +
+                                ") to parameter '" + vi.binds[i].first + "' (" +
+                                jtype_name(param_ty) + ")");
+                    }
+                    tf.insts.push_back(make_inst(IR_RELOAD, R(i), 0, 0, 0));
+                    tf.insts.push_back(make_inst(IR_LOAD, R(i), R(i), 0,
+                                                 static_cast<int64_t>(off) * 8));
+                }
+                if (!ok) continue;
+                tf.insts.push_back(make_inst(IR_CALL, R(0), 0, 0,
+                                             static_cast<int64_t>(impl_it->second.index)));
+                tf.insts.push_back(make_inst(IR_RET, 0, R(0), 0, 0));
+                FuncSig tsig;
+                tsig.ret = rc.ret;
+                tsig.params.push_back(JType::Obj);
+                tsig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
+                sigs_[tf.name] = tsig;
+                Extra te;
+                te.name = tf.name;
+                te.direct = std::move(tf);
+                te.is_direct = true;
+                extra_.push_back(std::move(te));
+
+                // `@Lchange` is the half that works without `$load`: it becomes
+                // the slot's default, so a library extends a root just by being
+                // present. Later declarations win.
+                if (vi.lchange) {
+                    // Registered on the extension chain at load time: the frozen
+                    // main table is untouched, so a library can be added or
+                    // dropped without invalidating any call site.
+                    out_.change_sets.push_back({main_idx, 0, tsig.index, true, 2});
+                    default_name = tf_name;
+                }
+            }
+            change_default_[rc.name] = default_name;
+        }
+    }
+
+    // Append bytes to the read-only data section and return the offset, the
+    // same way a string literal is stored.
+    uint32_t add_data_string(const std::string& s) {
+        while (out_.data.size() % 8 != 0) out_.data.push_back(0);
+        const uint32_t off = static_cast<uint32_t>(out_.data.size());
+        out_.data.insert(out_.data.end(), s.begin(), s.end());
+        out_.data.push_back(0);
+        return off;
+    }
+
+    // `Root(args)`: allocate the object, fill its slots, call `Root$main(this)`.
+    Val eval_root_call(const Expr& e, int base, const JRootChange& rc) {
+        const JClass* c = class_of(rc.name);
+        if (!c) err({e.line, e.col}, ec::kUndecl, "unknown change root '" + rc.name + "'");
+        if (e.args.size() > rc.slot_names.size())
+            err({e.line, e.col}, ec::kArgs,
+                "change '" + rc.name + "' takes " +
+                std::to_string(rc.slot_names.size()) + " slot(s), got " +
+                std::to_string(e.args.size()));
+        std::vector<uint32_t> parked;
+        for (size_t i = 0; i < e.args.size(); ++i) {
+            Val v = eval(*e.args[i], temp_base_);
+            v = coerce(v, c->fields[i].type, {e.line, e.col},
+                       "slot '" + rc.slot_names[i] + "'");
+            parked.push_back(spill_value(v.reg));
+        }
+        const int obj = temp(e.line);
+        emit(make_inst(IR_POOL_ALLOC, R(obj), 4, 0,
+                       static_cast<int64_t>(c->fields.size()) * 8));
+        next_temp_ = obj + 1;
+        for (size_t i = 0; i < parked.size(); ++i) {
+            const int vr = reload_value(parked[i], e.line);
+            emit(make_inst(IR_STORE, 0, R(obj), R(vr),
+                           static_cast<int64_t>(i) * 8));
+        }
+        // The dispatcher takes only `this`; call_with_this handles parking and
+        // puts arguments in r0.. by the callee's convention.
+        const std::vector<ExprPtr> no_args;
+        return call_with_this(rc.name + "$" + rc.main_name, obj, no_args,
+                              e.line, base);
+    }
+
+    Val call_with_this(const std::string& fn, int this_reg,
+                       const std::vector<ExprPtr>& args, size_t line,
+                       int base) {
+        auto it = sigs_.find(fn);
+        if (it == sigs_.end()) return {0, JType::Error};
+        const FuncSig& sig = it->second;
+        if (sig.params.size() != args.size() + 1)
+            err({line, 1}, ec::kArgs,
+                "method expects " + std::to_string(sig.params.size() - 1) +
+                " arguments, got " + std::to_string(args.size()));
+        std::vector<uint32_t> parked;
+        std::vector<JType> types;
+        parked.push_back(spill_value(this_reg));
+        types.push_back(JType::Mpit);
+        int win = 0;
+        for (const auto& a : args) {
+            Val v = eval(*a, temp_base_ + win);
+            parked.push_back(spill_value(v.reg));
+            types.push_back(v.type);
+            win = (win + (v.type == JType::Full ? 2 : 1)) % 5;
+        }
+        // Arguments always arrive in r0..: that is the callee's convention.
+        // The caller's live temporaries are safe because a call in the rhs
+        // makes eval_binary_rhs spill the lhs first; only the RESULT uses the
+        // caller's base (`p.f() == q.f()` gets its two results in different
+        // registers).
+        next_temp_ = 0;
+        for (size_t i = 0; i < parked.size(); ++i) {
+            reload_value(parked[i], line);
+            if (types[i] == JType::Full) reload_value(parked[i] + 1, line);
+        }
+        const int d = base;
+        emit(make_inst(IR_CALL, R(d), 0, 0, static_cast<int64_t>(sig.index)));
+        next_temp_ = d + 1;
+        return {d, sig.ret};
+    }
+
+    // One-operand form of the above: a function operator like `begin(c)`.
+    Val emit_logic_call1(const std::string& fn, Val a, size_t line) {
+        auto it = sigs_.find(fn);
+        if (it == sigs_.end())
+            err({line, 1}, ec::kCall, "@logic target '" + fn + "' is not defined");
+        const FuncSig& sig = it->second;
+        const uint32_t sa = spill_value(a.reg);
+        next_temp_ = temp_base_;
+        reload_value(sa, line);
+        const int d = temp_base_;
+        emit(make_inst(IR_CALL, R(d), 0, 0, static_cast<int64_t>(sig.index)));
+        next_temp_ = d + 1;
+        return {d, sig.ret};
+    }
+
+    // Direct call with already-evaluated operands: the @logic path. Same
+    // marshalling as a written call (park, reload into r0.., CALL).
+    Val emit_logic_call(const std::string& fn, Val a, Val b, size_t line) {
+        auto it = sigs_.find(fn);
+        if (it == sigs_.end())
+            err({line, 1}, ec::kCall, "@logic target '" + fn + "' is not defined");
+        const FuncSig& sig = it->second;
+        uint32_t sa = spill_value(a.reg);
+        uint32_t sb = spill_value(b.reg);
+        next_temp_ = temp_base_;
+        reload_value(sa, line);
+        reload_value(sb, line);
+        const int d = temp_base_;
+        emit(make_inst(IR_CALL, R(d), 0, 0, static_cast<int64_t>(sig.index)));
+        next_temp_ = d + 1;
+        return {d, sig.ret};
+    }
+
+    // A call into a template method: infer the bindings from the argument
+    // types, monomorphise once per binding, then call it like any function.
+    Val eval_template_call(const Expr& e, int, const JTemplate& jt,
+                           const JFunc& tf) {
+        if (e.args.size() != tf.params.size())
+            err({e.line, e.col}, ec::kDecl,
+                "template method '" + tf.name + "' expects " +
+                std::to_string(tf.params.size()) + " arguments, got " +
+                std::to_string(e.args.size()));
+        // Evaluate one argument at a time and spill it immediately: `eval`
+        // resets the temporary window, so two literals would otherwise both
+        // land in r0 and the second would overwrite the first.
+        std::vector<Val> vals;
+        std::vector<uint32_t> parked;
+        int win = 0;
+        for (const auto& a : e.args) {
+            Val v = eval(*a, temp_base_ + win);
+            vals.push_back(v);
+            const uint32_t s0 = spill_value(v.reg);
+            if (v.type == JType::Full) spill_value(v.reg + 1);
+            parked.push_back(s0);
+            win += (v.type == JType::Full ? 2 : 1);
+            if (temp_base_ + win > 7) win = 0;
+        }
+        std::map<std::string, JType> bind;
+        for (size_t i = 0; i < vals.size(); ++i) {
+            const JParam& p = tf.params[i];
+            if (p.type != JType::Param) {
+                require_type(vals[i].type, p.type, {e.line, e.col},
+                             "argument " + std::to_string(i + 1));
+                continue;
+            }
+            auto b = bind.find(p.type_name);
+            if (b == bind.end()) bind[p.type_name] = vals[i].type;
+            else if (!same_kind(b->second, vals[i].type))
+                err({e.line, e.col}, ec::kType,
+                    "cannot infer '" + p.type_name + "': argument types disagree");
+        }
+        for (const auto& tp : jt.params)
+            if (!bind.count(tp))
+                err({e.line, e.col}, ec::kType,
+                    "cannot infer template parameter '" + tp + "'");
+        JType ret = JType::Int;
+        const uint32_t idx = instantiate(jt, tf, bind, &ret);
+        // Park every argument, then reload into r0.. -- the same discipline a
+        // written call uses, so nesting cannot clobber a live temporary.
+        next_temp_ = temp_base_;
+        for (size_t i = 0; i < parked.size(); ++i) {
+            reload_value(parked[i], e.line);
+            if (vals[i].type == JType::Full) reload_value(parked[i] + 1, e.line);
+        }
+        const int d = temp_base_;
+        emit(make_inst(IR_CALL, R(d), 0, 0, static_cast<int64_t>(idx)));
+        next_temp_ = d + 1;
+        return {d, ret};
+    }
+
+    Val eval_call(const Expr& e, int base) {
+        // `logic::begin(c)`: a function operator. The binding is static, so
+        // this compiles to a direct CALL -- unlike change, which needs a
+        // dispatch slot.
+        if (e.name.rfind("logic::", 0) == 0 && e.dispatch_seq < 0) {
+            const std::string op = e.name.substr(7);
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kArgs,
+                    "logic::" + op + " expects exactly one argument");
+            Val a = eval(*e.args[0], base);
+            const std::string* fn = nullptr;
+            if (a.type == JType::Obj) {
+                auto ct = class_logic_.find(a.cls);
+                if (ct != class_logic_.end()) {
+                    auto ot = ct->second.find(op);
+                    if (ot != ct->second.end()) fn = &ot->second;
+                }
+            } else {
+                auto lt = logic_.find(op);
+                if (lt != logic_.end()) fn = &lt->second;
+            }
+            if (!fn) {
+                // `using namespace logic` prefixes every bare call, so a name
+                // with no binding falls back to an ordinary function.
+                auto plain = sigs_.find(op);
+                if (plain == sigs_.end())
+                    err({e.line, e.col}, ec::kOper,
+                        "no @logic binding for function operator '" + op +
+                        "' on '" +
+                        (a.type == JType::Obj ? a.cls : std::string("scalar")) +
+                        "', and no function of that name");
+                // Ordinary call, same marshalling as a written one.
+                std::vector<uint32_t> parked;
+                std::vector<JType> ptypes;
+                for (const auto& arg : e.args) {
+                    Val v = eval(*arg, base);
+                    parked.push_back(spill_value(v.reg));
+                    ptypes.push_back(v.type);
+                }
+                next_temp_ = 0;
+                for (size_t i = 0; i < parked.size(); ++i) {
+                    reload_value(parked[i], e.line);
+                    if (ptypes[i] == JType::Full)
+                        reload_value(parked[i] + 1, e.line);
+                }
+                const int d0 = base;
+                emit(make_inst(IR_CALL, R(d0), 0, 0,
+                               static_cast<int64_t>(plain->second.index)));
+                next_temp_ = d0 + 1;
+                return {d0, plain->second.ret};
+            }
+            return emit_logic_call1(*fn, a, e.line);
+        }
+        // 符号篇 7: alloc(n) returns a pool handle of n int64 elements.
+        // Size is a compile-time fact (the IR POOL_ALLOC immediate).
+        if (e.name == "alloc" && e.dispatch_seq < 0) {
+            if (e.args.size() != 1 || e.args[0]->kind != ExprKind::IntLit ||
+                e.args[0]->ival <= 0)
+                err({e.line, e.col}, ec::kBuiltin, "alloc expects a positive literal element count");
+            int d = temp(e.line);
+            emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0,
+                           static_cast<int64_t>(e.args[0]->ival) * 8));
+            next_temp_ = d + 1;
+            // The result is a pool ENTRY ADDRESS, not an integer: it can be
+            // indexed, compared for identity, and handed to FFI, nothing else.
+            return {d, JType::Mpit};
+        }
+        // argc() / argv(i): the runner's arguments, not the image's.
+        if (e.dispatch_seq < 0 && e.name == "argc" && e.args.empty()) {
+            const int d = temp(e.line);
+            emit(make_inst(IR_ARGC, R(d), 0, 0, 0));
+            next_temp_ = d + 1;
+            return {d, JType::Int};
+        }
+        if (e.dispatch_seq < 0 && e.name == "argv" && e.args.size() == 1) {
+            Val i = eval(*e.args[0], base);
+            require_type(i.type, JType::Int, {e.line, e.col}, "argv index");
+            const int d = temp(e.line);
+            emit(make_inst(IR_ARGV, R(d), R(i.reg), 0, 0));
+            next_temp_ = d + 1;
+            return {d, JType::Str};
+        }
+        // str_concat(a, b): the primitive behind the `+` binding.
+        if (e.dispatch_seq < 0 && e.name == "str_concat") {
+            if (e.args.size() != 2)
+                err({e.line, e.col}, ec::kArgs, "'str_concat' expects 2 arguments");
+            Val a = eval(*e.args[0], base);
+            Val b = eval(*e.args[1], base);
+            const int d = temp(e.line);
+            emit(make_inst(IR_STR_CONCAT, R(d), R(a.reg), R(b.reg), 0));
+            next_temp_ = d + 1;
+            return {d, JType::Str};
+        }
+        // str_cmp(a, b): -1 / 0 / +1, the primitive a string library binds
+        // its operators to. It is a service instruction on every backend, so
+        // the library stays portable (no libc symbol names).
+        if (e.dispatch_seq < 0 && e.name == "str_cmp") {
+            if (e.args.size() != 2)
+                err({e.line, e.col}, ec::kArgs, "'str_cmp' expects 2 arguments");
+            Val a = eval(*e.args[0], base);
+            Val b = eval(*e.args[1], base);
+            const int d = temp(e.line);
+            emit(make_inst(IR_STR_CMP, R(d), R(a.reg), R(b.reg), 0));
+            next_temp_ = d + 1;
+            return {d, JType::Int};
+        }
+        // `sset(a, i, s)` / `sget(a, i)`: a string handle inside a pool block.
+        // The generic index path is int-typed by design, so string slots get
+        // their own pair instead of loosening that check.
+        if (e.dispatch_seq < 0 && e.name == "sset") {
+            if (e.args.size() != 3)
+                err({e.line, e.col}, ec::kArgs, "'sset' expects 3 arguments");
+            Val base_v = eval(*e.args[0], base);
+            require_type(base_v.type, JType::Mpit, {e.line, e.col}, "sset base");
+            const uint32_t bp = spill_value(base_v.reg);
+            Val iv = eval(*e.args[1], base);
+            require_type(iv.type, JType::Int, {e.line, e.col}, "sset index");
+            const uint32_t ip = spill_value(iv.reg);
+            Val sv = eval(*e.args[2], base);
+            require_type(sv.type, JType::Str, {e.line, e.col}, "sset value");
+            const uint32_t sp = spill_value(sv.reg);
+            // All three operands are parked: computing the offset allocates a
+            // temporary that would otherwise land on the value's register.
+            const int h = reload_value(bp, e.line);
+            const int i2 = reload_value(ip, e.line);
+            const int off = temp(e.line);
+            auto sh = make_inst(IR_SHL, R(off), R(i2), 0, 3);
+            sh.flags = 1;
+            emit(sh);
+            const int v2 = reload_value(sp, e.line);
+            // STORE is (value, handle, offset); imm = -1 says the offset is
+            // in src2.
+            emit(make_inst(IR_STORE, R(v2), R(h), R(off), -1));
+            const int d = temp(e.line);
+            emit_mov_imm(d, 0, false);
+            next_temp_ = d + 1;
+            return {d, JType::Int};
+        }
+        if (e.dispatch_seq < 0 && e.name == "sget") {
+            if (e.args.size() != 2)
+                err({e.line, e.col}, ec::kArgs, "'sget' expects 2 arguments");
+            Val base_v = eval(*e.args[0], base);
+            require_type(base_v.type, JType::Mpit, {e.line, e.col}, "sget base");
+            const uint32_t bp = spill_value(base_v.reg);
+            Val iv = eval(*e.args[1], base);
+            require_type(iv.type, JType::Int, {e.line, e.col}, "sget index");
+            const uint32_t ip = spill_value(iv.reg);
+            const int h = reload_value(bp, e.line);
+            const int i2 = reload_value(ip, e.line);
+            const int off = temp(e.line);
+            auto sh = make_inst(IR_SHL, R(off), R(i2), 0, 3);
+            sh.flags = 1;
+            emit(sh);
+            const int d = temp(e.line);
+            emit(make_inst(IR_LOAD, R(d), R(h), R(off), -1));
+            next_temp_ = d + 1;
+            return {d, JType::Str};
+        }
+        if (e.dispatch_seq < 0 && e.name == "alen") {
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kArgs, "'alen' expects 1 argument");
+            Val v = eval(*e.args[0], base);
+            require_type(v.type, JType::Mpit, {e.line, e.col}, "alen");
+            const int d = temp(e.line);
+            emit(make_inst(IR_ALEN, R(d), R(v.reg), 0, 0));
+            next_temp_ = d + 1;
+            return {d, JType::Int};
+        }
+        if (e.dispatch_seq < 0 && e.name == "len") {
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kArgs, "'len' expects 1 argument");
+            Val v = eval(*e.args[0], base);
+            require_type(v.type, JType::Mpit, {e.line, e.col}, "len");
+            const int d = temp(e.line);
+            emit(make_inst(IR_STRLEN, R(d), R(v.reg), 0, 0));
+            next_temp_ = d + 1;
+            return {d, JType::Int};
+        }
+        // print(x) / println(x): one service instruction, whatever the kind.
+        // The kinds match IR_STR_FMT so the text is identical to `${x}`.
+        if (e.dispatch_seq < 0 && (e.name == "print" || e.name == "println")) {
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kArgs, "'" + e.name +
+                            "' expects 1 argument, got " +
+                            std::to_string(e.args.size()));
+            Val v = eval(*e.args[0], base);
+            emit_print(v, e.name == "println", e.line);
+            return {0, JType::Void};
+        }
+        if (e.dispatch_seq < 0 &&
+            (e.name == "to_int" || e.name == "to_f64" ||
+             e.name == "to_f32" || e.name == "to_full")) {
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kArgs, "'" + e.name + "' expects 1 argument, got " +
+                            std::to_string(e.args.size()));
+            return eval_convert(e, base);
+        }
+        auto it = sigs_.find(e.name);
+        if (it == sigs_.end()) {
+            // Not a plain function: maybe a method of a `@templete` class.
+            for (const auto& kv : templates_) {
+                for (const auto& tf : kv.second->funcs) {
+                    if (tf.name == e.name)
+                        return eval_template_call(e, base, *kv.second, tf);
+                }
+            }
+            // `error()` / `str_error()`: the root's own error slot. `__cerr` is
+            // the last field, so its index is the slot count.
+            if ((e.name == "error" || e.name == "str_error") && cur_class_ &&
+                e.args.empty()) {
+                if (const JRootChange* rc = root_of(cur_class_->name)) {
+                    const size_t err_off = rc->slot_names.size();
+                    Val th = this_val(e.line);
+                    const uint32_t hs = spill_value(th.reg);
+                    const int d = base;
+                    const int br = reload_value(hs, e.line);
+                    emit(make_inst(IR_LOAD, R(d), R(br), 0,
+                                   static_cast<int64_t>(err_off) * 8));
+                    if (e.name == "error") {
+                        next_temp_ = d + 1;
+                        return {d, JType::Int};
+                    }
+                    const size_t l_fail = new_label();
+                    const size_t l_done = new_label();
+                    emit_jump(IR_BRANCH_TRUE, R(d), l_fail);
+                    emit(make_inst(IR_STR_LIT, R(d), 0, 0,
+                                   static_cast<int64_t>(add_data_string("ok"))));
+                    emit_jump(IR_JUMP, 0, l_done);
+                    mark(l_fail);
+                    emit(make_inst(IR_STR_LIT, R(d), 0, 0,
+                                   static_cast<int64_t>(add_data_string("change failed"))));
+                    mark(l_done);
+                    next_temp_ = d + 1;
+                    return {d, JType::Str};
+                }
+            }
+            // `run_change()`: hand over to whatever the writable slot holds.
+            // The fallback (`Root$none`) is what makes "no child change" land
+            // back on the root itself, with __cerr set.
+            if (e.name == "run_change" && e.args.empty() && cur_class_) {
+                if (const JRootChange* rc = root_of(cur_class_->name)) {
+                    auto it = sigs_.find(rc->name + "$" + rc->main_name);
+                    if (it != sigs_.end()) {
+                        Val th = this_val(e.line);
+                        const uint32_t hs = spill_value(th.reg);
+                        // Arguments arrive in r0.. by the callee's convention.
+                        emit(make_inst(IR_RELOAD, R(0), 0, 0,
+                                       static_cast<int64_t>(hs)));
+                        const int d = base;
+                        emit(make_inst(IR_DISPATCH, R(d), 0, 0,
+                                       static_cast<int64_t>(it->second.index)));
+                        next_temp_ = d + 1;
+                        return {d, rc->ret};
+                    }
+                }
+            }
+            // `Damage(10)` where Damage is a @root::change object: build the
+            // object (slots = its fields) and run its @main dispatcher.
+            for (const auto& rc : m_.change_roots) {
+                if (rc.name != e.name) continue;
+                return eval_root_call(e, base, rc);
+            }
+            // `id(5)` where the library exports `id$int`: pick the instance by
+            // argument type instead of demanding the caller re-declare a template.
+            for (const auto& kv : sigs_) {
+                if (!kv.second.is_import) continue;
+                if (kv.first.rfind(e.name + "$", 0) == 0)
+                    return eval_generic_import(e, base, e.name);
+            }
+            if (cur_class_ && has_this_) {
+                const std::string fn = cur_class_->name + "$" + e.name;
+                if (sigs_.count(fn))
+                    return call_with_this(fn, this_val(e.line).reg, e.args,
+                                          e.line, base);
+            }
+            err({e.line, e.col}, ec::kCall, "unknown function '" + e.name + "'");
+        }
+        const FuncSig& sig = it->second;
+        if (e.args.size() != sig.params.size())
+            err({e.line, e.col}, ec::kDecl, "function '" + e.name + "' expects " +
+                        std::to_string(sig.params.size()) + " arguments, got " +
+                        std::to_string(e.args.size()));
+        // Arguments are evaluated one at a time into the SAME register window
+        // and parked in frame slots, then reloaded into r0..r(n-1). This keeps
+        // a nested call from clobbering live temporaries. A `full` argument is
+        // a register PAIR, so both widths and register numbers advance by 2.
+        uint32_t arg_regs = 0;
+        for (JType t : sig.params) arg_regs += (t == JType::Full ? 2u : 1u);
+        if (arg_regs > static_cast<uint32_t>(REG_BUDGET))
+            err({e.line, e.col}, ec::kBudget, "call to '" + e.name + "' needs " +
+                        std::to_string(arg_regs) + " argument registers, budget C=" +
+                        std::to_string(REG_BUDGET));
+        uint32_t parked = slots(arg_regs);
+        uint32_t off = 0;
+        for (size_t i = 0; i < e.args.size(); ++i) {
+            Val v = eval(*e.args[i], base);
+            // The ABI only sees 64-bit words, so an mpit may be handed to an
+            // extern that declares i64. It stays an error everywhere else.
+            if (!(sig.is_extern && v.type == JType::Mpit &&
+                  sig.params[i] == JType::Int))
+                v = coerce(v, sig.params[i], {e.args[i]->line, e.args[i]->col},
+                           "argument " + std::to_string(i + 1) + " of '" + e.name + "'");
+            else
+                v.type = JType::Int;
+            emit(make_inst(IR_SPILL, 0, R(v.reg), 0,
+                           static_cast<int64_t>(parked + off)));
+            if (sig.params[i] == JType::Full)
+                emit(make_inst(IR_SPILL, 0, R(v.reg + 1), 0,
+                               static_cast<int64_t>(parked + off + 1)));
+            off += (sig.params[i] == JType::Full ? 2u : 1u);
+        }
+        off = 0;
+        for (size_t i = 0; i < e.args.size(); ++i) {
+            emit(make_inst(IR_RELOAD, R(static_cast<int>(off)), 0, 0,
+                           static_cast<int64_t>(parked + off)));
+            if (sig.params[i] == JType::Full)
+                emit(make_inst(IR_RELOAD, R(static_cast<int>(off + 1)), 0, 0,
+                               static_cast<int64_t>(parked + off + 1)));
+            off += (sig.params[i] == JType::Full ? 2u : 1u);
+        }
+        int d = base;
+        if (e.dispatch_seq >= 0) {
+            // change 篇: f[tag](args) dispatches through the frozen main table.
+            auto root = root_by_name_.find(e.name);
+            if (root == root_by_name_.end() &&
+                (!sigs_.count(e.name) || sigs_[e.name].is_extern))
+                err({e.line, e.col}, ec::kDispatch, "dispatch target '" + e.name + "' has no @root");
+            const uint32_t owner = root != root_by_name_.end()
+                ? root->second : sigs_[e.name].index;
+            if (e.dispatch_seq > 255)
+                err({e.line, e.col}, ec::kDispatch, "dispatch tag(seq) must be in 0..255");
+            const ChangeImpl* chosen = nullptr;
+            auto group = change_impls_.find(e.name);
+            if (group != change_impls_.end())
+                for (const auto& impl : group->second)
+                    if (impl.seq == e.dispatch_seq) { chosen = &impl; break; }
+            if (chosen && chosen->kind == JChangeKind::Change) {
+                // Best performance for a compile-time binding: fold the
+                // constant tag into a direct call. The 4.6 slot is still
+                // registered, but the hot path needs no table lookup.
+                emit(make_inst(IR_CALL, R(d), 0, 0,
+                               static_cast<int64_t>(chosen->index)));
+            } else {
+                // @Lchange (or a future runtime extension) must go through
+                // the frozen slot page so rebinding remains observable.
+                emit(make_inst(IR_DISPATCH, R(d),
+                               static_cast<uint8_t>(e.dispatch_seq), 0,
+                               static_cast<int64_t>(owner)));
+            }
+        } else if (sig.is_extern) {
+            // 10.1: source-level call to a declared ABI symbol.
+            emit(make_inst(IR_FFI_CALL, R(d),
+                           static_cast<uint8_t>(e.args.size()), 0,
+                           static_cast<int64_t>(sig.ffi_sym_index)));
+        } else {
+            emit(make_inst(IR_CALL, R(d), 0, 0,
+                           static_cast<int64_t>(sig.index)));
+        }
+        next_temp_ = d + 1;
+        if (sig.ret == JType::Full) {
+            // No 128-bit return convention exists, so a `full` callee returns a
+            // handle to a 16-byte pool box (see the Return statement). Unpack
+            // the pair into (d, d+1) and free the box: ownership passes to the
+            // caller, so the box never outlives one call.
+            if (d + 2 >= REG_BUDGET)
+                err({e.line, e.col}, ec::kBudget, "no room to unpack the full result of '" + e.name +
+                            "': needs an adjacent register pair plus one "
+                            "scratch register (C=" +
+                            std::to_string(REG_BUDGET) + ")");
+            const uint32_t box = spill_value(d);
+            next_temp_ = d + 2;
+            const int t = temp(e.line);
+            emit(make_inst(IR_RELOAD, R(t), 0, 0, static_cast<int64_t>(box)));
+            emit(make_inst(IR_LOAD, R(d), R(t), 0, 0));
+            emit(make_inst(IR_LOAD, R(d + 1), R(t), 0, 8));
+            emit(make_inst(IR_POOL_FREE, 0, R(t), 0, 0));
+            next_temp_ = d + 2;
+        }
+        return {d, sig.ret};
+    }
+
+    // ---- statement generation ------------------------------------------
+    // A source-level scope. Every `{ ... }` is one (bare block, if/else
+    // branch, loop body) and so is the whole for-statement, so `for (int i...)`
+    // cannot leak `i`. Shadowing is resolved at COMPILE time: the outer binding
+    // is saved and restored, and each declaration gets its own frame slot, so
+    // scoping costs nothing at run time.
+    struct Scope {
+        Codegen& cg;
+        std::vector<std::pair<std::string, VarInfo>> saved;   // shadowed outer
+        std::vector<std::string> declared;                    // born here
+        uint32_t holder_mark;
+        explicit Scope(Codegen& g)
+            : cg(g), holder_mark(g.next_var_) { cg.scope_stack_.emplace_back(); }
+        ~Scope() {
+            // Drop everything this scope introduced, then put back whatever it
+            // shadowed. Without the first loop a block-local name would stay
+            // visible after the block (pre-existing leak).
+            for (const auto& n : declared) cg.vars_.erase(n);
+            for (auto& kv : saved) cg.vars_[kv.first] = kv.second;
+            cg.next_var_ = holder_mark;        // the holder is a stack
+            cg.scope_stack_.pop_back();
+        }
+        // Called before generating a statement: if it declares a name that is
+        // visible from an enclosing scope, park the outer binding.
+        void before_decl(const Stmt& st) {
+            if (st.kind != StmtKind::VarDecl) return;
+            declared.push_back(st.name);
+            auto it = cg.vars_.find(st.name);
+            if (it != cg.vars_.end()) {
+                saved.push_back(*it);
+                cg.vars_.erase(it);
+            }
+        }
+    };
+
+    void gen_stmts(const std::vector<StmtPtr>& body) {
+        for (const auto& s : body) gen_stmt(*s);
+    }
+
+    void gen_scoped(const std::vector<StmtPtr>& body) {
+        Scope sc(*this);
+        for (const auto& st : body) {
+            sc.before_decl(*st);
+            gen_stmt(*st);
+        }
+    }
+
+    void gen_stmt(const Stmt& s) {
+        switch (s.kind) {
+            case StmtKind::VarDecl: {
+                if (vars_.count(s.name))
+                    err({s.line, s.col}, ec::kScope, "duplicate variable '" + s.name +
+                                "' in this scope");
+                const JType decl = resolve_param(s.declared, s.type_name,
+                                                 fn_name_, s.line);
+                // `int[3] pos = {1,2,3};` -- one pool block plus one STORE per
+                // element; the variable itself is the block handle (mpit), so
+                // the existing `pos[i]` path works unchanged.
+                if (s.array_len > 0) {
+                    const int h = temp(s.line);
+                    emit(make_inst(IR_POOL_ALLOC, R(h), 4, 0,
+                                   s.array_len * 8));
+                    next_temp_ = h + 1;
+                    // Element expressions may reuse the register window, so the
+                    // handle lives in a frame slot while they are evaluated.
+                    const uint32_t hs = spill_value(h);
+                    for (size_t i = 0; i < static_cast<size_t>(s.array_len); ++i) {
+                        // Each element gets a fresh window: they are independent
+                        // statements, and the handle is already in a slot.
+                        next_temp_ = temp_base_;
+                        // Omitted elements are zero-filled: the pool block may
+                        // carry a previous lifetime's bytes.
+                        Val it;
+                        if (i < s.array_init.size()) {
+                            it = eval(*s.array_init[i], temp_base_);
+                        } else {
+                            const int z = temp(s.line);
+                            emit_mov_imm(z, 0, false);
+                            it = {z, JType::Int};
+                        }
+                        it = coerce(it, s.declared, {s.line, s.col},
+                                    "element " + std::to_string(i) + " of '" +
+                                    s.name + "'");
+                        const int hr = reload_value(hs, s.line);
+                        emit(make_inst(IR_STORE, 0, R(hr), R(it.reg),
+                                       static_cast<int64_t>(i) * 8));
+                    }
+                    VarInfo vi = alloc_var(JType::Mpit, s.line);
+                    vi.array_len = static_cast<size_t>(s.array_len);
+                    vars_[s.name] = vi;
+                    store_var(vi, {reload_value(hs, s.line), JType::Mpit}, s.line);
+                    break;
+                }
+                Val v = eval(*s.expr, temp_base_);
+                v = coerce(v, decl, {s.line, s.col},
+                           "initialiser of '" + s.name + "'");
+                VarInfo vi = alloc_var(decl, s.line);
+                vi.cls = (decl == JType::Obj) ? s.type_name : std::string();
+                vars_[s.name] = vi;
+                store_var(vi, v, s.line);
+                break;
+            }
+            case StmtKind::ChangeLoad: {
+                const JRootChange* rc = root_of(s.name);
+                if (!rc)
+                    err({s.line, s.col}, ec::kUndecl,
+                        "$load/$unload names an unknown change root '" + s.name + "'");
+                auto main_it = sigs_.find(rc->name + "$" + rc->main_name);
+                if (main_it == sigs_.end())
+                    err({s.line, s.col}, ec::kCall,
+                        "change root '" + s.name + "' has no dispatcher");
+                std::string target = rc->name + "$none";
+                const auto def = change_default_.find(rc->name);
+                if (def != change_default_.end()) target = def->second;
+                if (s.load_on && !s.type_name.empty())
+                    target = rc->name + "$impl$" + s.type_name;
+                auto t = sigs_.find(target);
+                if (t == sigs_.end())
+                    err({s.line, s.col}, ec::kCall,
+                        "no child change '" + s.type_name + "' on '" +
+                        s.name + "'");
+                const uint32_t si = static_cast<uint32_t>(out_.change_sets.size());
+                // `$load` writes the slot; `$unload` clears it so dispatch
+                // falls back to the @Lchange entry on the chain (or to $none).
+                out_.change_sets.push_back({main_it->second.index, 0,
+                                            t->second.index, false,
+                                            static_cast<uint8_t>(s.load_on ? 0 : 1)});
+                emit(make_inst(IR_CHANGE_SET, 0, 0, 0,
+                               static_cast<int64_t>(si)));
+                break;
+            }
+            case StmtKind::Assign: {
+                auto it = vars_.find(s.name);
+                // `x = v` inside a method, where `x` is a field: that is
+                // `this.x = v`, so it goes through the handle.
+                if (it == vars_.end() && cur_class_ && has_this_) {
+                    const int fi = field_index(cur_class_, s.name);
+                    if (fi >= 0) {
+                        Val th = this_val(s.line);
+                        const uint32_t hs = spill_value(th.reg);
+                        Val v = eval(*s.expr, temp_base_);
+                        v = coerce(v, cur_class_->fields[fi].type, {s.line, s.col},
+                                   "field '" + s.name + "'");
+                        const int hr = reload_value(hs, s.line);
+                        emit(make_inst(IR_STORE, 0, R(hr), R(v.reg),
+                                       static_cast<int64_t>(fi) * 8));
+                        break;
+                    }
+                }
+                if (it == vars_.end())
+                    err({s.line, s.col}, ec::kUndecl, "assignment to undeclared variable '" + s.name + "'");
+                // Self-assignment writes the result into the variable's own
+                // slot; `x = x + 1` then costs one LEA instead of LEA + MOV.
+                // Assign straight into the variable's own slot: `x = x + 1`
+                // then costs one LEA with no follow-up copy. Safe because the
+                // operands are read before the destination is written.
+                const int forced = it->second.frame
+                                       ? -1 : static_cast<int>(it->second.slot);
+                Val v = eval(*s.expr, temp_base_, forced);
+                v = coerce(v, it->second.type, {s.line, s.col},
+                           "assignment to '" + s.name + "'");
+                store_var(it->second, v, s.line);
+                break;
+            }
+            case StmtKind::IndexAssign: {
+                auto it = vars_.find(s.name);
+                if (it == vars_.end())
+                    err({s.line, s.col}, ec::kUndecl, "index assignment to undeclared '" + s.name + "'");
+                if (it->second.type != JType::Mpit)
+                    err({s.line, s.col}, ec::kType,
+                        "indexed assignment needs an mpit base; '" + s.name +
+                        "' is " + jtype_name(it->second.type));
+                int handle;
+                if (it->second.frame) {
+                    handle = temp(s.line);
+                    emit(make_inst(IR_RELOAD, R(handle), 0, 0,
+                                   static_cast<int64_t>(it->second.slot)));
+                } else {
+                    handle = static_cast<int>(it->second.slot);
+                }
+                uint32_t sh = spill_value(handle);
+                if (s.index->kind == ExprKind::IntLit && s.index->ival >= 0) {
+                    Val v = eval(*s.expr, temp_base_);
+                    require_type(v.type, JType::Int, {s.line, s.col}, "indexed assignment");
+                    int rh = reload_value(sh, s.line);
+                    emit(make_inst(IR_STORE, 0, R(rh), R(v.reg),
+                                   s.index->ival * 8));
+                } else {
+                    Val idx = eval(*s.index, temp_base_);
+                    require_type(idx.type, JType::Int, {s.line, s.col}, "subscript");
+                    uint32_t si = spill_value(idx.reg);
+                    Val v = eval(*s.expr, temp_base_);
+                    require_type(v.type, JType::Int, {s.line, s.col}, "indexed assignment");
+                    uint32_t sv = spill_value(v.reg);
+                    int rh = reload_value(sh, s.line);
+                    int ri = reload_value(si, s.line);
+                    int rv = reload_value(sv, s.line);
+                    int three = temp(s.line);
+                    emit_mov_imm(three, 3, false);
+                    int off = temp(s.line);
+                    emit(make_inst(IR_SHL, R(off), R(ri), R(three), 0));
+                    // imm=-1: value in dst, byte offset in src2.
+                    emit(make_inst(IR_STORE, R(rv), R(rh), R(off), -1));
+                }
+                break;
+            }
+            case StmtKind::Switch: {
+                // The subject is evaluated once; each case is a compare and a
+                // branch, so a switch costs the same as a chain of ifs with no
+                // hidden jump table (and works for strings via STR_CMP).
+                Val subj = eval(*s.expr, temp_base_);
+                // A case expression is evaluated from `temp_base_`, which may
+                // reuse the subject's register: park it first (a `switch` on a
+                // call result such as `switch(error())` hits this).
+                const uint32_t subj_park = spill_value(subj.reg);
+                const bool str_subject = (subj.type == JType::Str ||
+                                          subj.type == JType::Mpit);
+                if (!str_subject && subj.type != JType::Int &&
+                    subj.type != JType::Bool)
+                    err({s.line, s.col}, ec::kType,
+                        "switch subject must be int, bool or str, got " +
+                        std::string(jtype_name(subj.type)));
+                std::vector<size_t> bodies;
+                const size_t l_else = new_label();
+                for (const auto& c : s.body) {
+                    Val cv = eval(*c->expr, temp_base_);
+                    const size_t l_body = new_label();
+                    bodies.push_back(l_body);
+                    const int sr = reload_value(subj_park, c->line);
+                    int cond;
+                    if (str_subject) {
+                        require_type(cv.type, JType::Str, {c->line, 1}, "case value");
+                        cond = temp(c->line);
+                        emit(make_inst(IR_STR_CMP, R(cond), R(sr), R(cv.reg), 0));
+                        auto eq = make_inst(IR_ICMP, R(cond), R(cond), 0, 0);
+                        eq.flags = 0x08;            // equal, immediate 0
+                        emit(eq);
+                    } else {
+                        cond = temp(c->line);
+                        auto eq = make_inst(IR_ICMP, R(cond), R(sr),
+                                            R(cv.reg), 0);
+                        eq.flags = 0x00;            // equal, register
+                        emit(eq);
+                    }
+                    emit_jump(IR_BRANCH_TRUE, R(cond), l_body);
+                    next_temp_ = temp_base_;
+                }
+                const size_t l_done = new_label();
+                emit_jump(IR_JUMP, 0, l_else);
+                for (size_t i = 0; i < s.body.size(); ++i) {
+                    mark(bodies[i]);
+                    gen_scoped(s.body[i]->body);
+                    emit_jump(IR_JUMP, 0, l_done);
+                }
+                mark(l_else);
+                gen_scoped(s.else_body);
+                mark(l_done);
+                break;
+            }
+            case StmtKind::Read: {
+                // `cin >> x` / `T x << cin`: one IR_READ into the target slot.
+                uint8_t kind = 0;
+                VarInfo vi;
+                if (s.declared != JType::Error) {
+                    vi = alloc_var(s.declared, s.line);
+                    vars_[s.name] = vi;
+                } else {
+                    auto it = vars_.find(s.name);
+                    if (it == vars_.end())
+                        err({s.line, s.col}, ec::kUndecl,
+                            "cin >> undeclared variable '" + s.name + "'");
+                    vi = it->second;
+                }
+                switch (vi.type) {
+                    case JType::Int:     kind = 0; break;
+                    case JType::Bool:    kind = 1; break;
+                    case JType::Float32: kind = 2; break;
+                    case JType::Float:   kind = 3; break;
+                    case JType::Mpit:
+                    case JType::Str:     kind = 4; break;
+                    default:
+                        err({s.line, s.col}, ec::kType,
+                            "cin cannot read into " + std::string(jtype_name(vi.type)));
+                }
+                if (vi.frame) {
+                    const int d = temp(s.line);
+                    auto rd = make_inst(IR_READ, R(d), 0, 0, 0);
+                    rd.flags = kind;
+                    emit(rd);
+                    emit(make_inst(IR_SPILL, 0, R(d), 0, vi.slot));
+                } else {
+                    auto rd = make_inst(IR_READ, R(vi.slot), 0, 0, 0);
+                    rd.flags = kind;
+                    emit(rd);
+                }
+                break;
+            }
+            case StmtKind::MemberAssign: {
+                // `p.x = v`: the object handle is parked while the value is
+                // evaluated, so the value's temporaries cannot clobber it.
+                Val b = eval(*s.index->a, temp_base_);
+                const JClass* c = class_of(b.cls);
+                if (!c) err({s.line, s.col}, ec::kType,
+                            "field assignment needs an object");
+                const int fi = field_index(c, s.index->name);
+                if (fi < 0) err({s.line, s.col}, ec::kUndecl,
+                                "class '" + b.cls + "' has no field '" +
+                                s.index->name + "'");
+                const uint32_t hs = spill_value(b.reg);
+                Val v = eval(*s.expr, temp_base_);
+                v = coerce(v, c->fields[fi].type, {s.line, s.col},
+                           "field '" + s.index->name + "'");
+                const int hr = reload_value(hs, s.line);
+                emit(make_inst(IR_STORE, 0, R(hr), R(v.reg),
+                               static_cast<int64_t>(fi) * 8));
+                break;
+            }
+            case StmtKind::Cout: {
+                // `cout << e;` writes the value with no extra newline: the
+                // literal carries its own '\n'.
+                Val v = eval(*s.expr, temp_base_);
+                emit_print(v, false, s.line);
+                break;
+            }
+            case StmtKind::Block:
+                gen_scoped(s.body);
+                break;
+            case StmtKind::Return: {
+                if (ret_type_ == JType::Void) {
+                    if (s.expr) err({s.line, s.col}, ec::kReturn, "void function cannot return a value");
+                    emit(make_inst(IR_RET_VOID));
+                } else {
+                    if (!s.expr) err({s.line, s.col}, ec::kReturn, "non-void function must return a value");
+                    Val v = eval(*s.expr, temp_base_);
+                    v = coerce(v, ret_type_, {s.line, s.col}, "return");
+                    if (ret_type_ == JType::Full) {
+                        // Box the pair in a 16-byte pool block and return the
+                        // handle: the IR has a 64-bit result register, and
+                        // inventing a 128-bit return convention would change
+                        // CALL for every backend. The caller frees the box.
+                        const int h = temp(s.line);
+                        emit(make_inst(IR_POOL_ALLOC, R(h), 4, 0, 16));
+                        emit(make_inst(IR_STORE, 0, R(h), R(v.reg), 0));
+                        emit(make_inst(IR_STORE, 0, R(h), R(v.reg + 1), 8));
+                        emit(make_inst(IR_RET, 0, R(h), 0, 0));
+                    } else {
+                        emit(make_inst(IR_RET, 0, R(v.reg), 0, 0));
+                    }
+                }
+                break;
+            }
+            case StmtKind::ExprStmt:
+                (void)eval(*s.expr, temp_base_);
+                break;
+            case StmtKind::If: {
+                Val c = eval(*s.expr, temp_base_);
+                require_type(c.type, JType::Bool, {s.line, s.col}, "if condition");
+                size_t l_else = new_label();
+                size_t l_done = new_label();
+                emit_jump(IR_BRANCH_FALSE, R(c.reg), l_else);
+                gen_scoped(s.body);        // the two branches never collide
+                emit_jump(IR_JUMP, 0, l_done);
+                mark(l_else);
+                gen_scoped(s.else_body);
+                mark(l_done);
+                break;
+            }
+            case StmtKind::ForEach: {
+                // `for (auto x : arr)`: the array is a fixed-length one whose
+                // size was written at the declaration, so the loop unrolls at
+                // compile time -- no loop counter, no length lookup, and the
+                // element offset is a constant.
+                if (s.expr->kind != ExprKind::Var)
+                    err({s.line, s.col}, ec::kType,
+                        "range-for needs a named array");
+                auto arr = vars_.find(s.expr->name);
+                if (arr == vars_.end())
+                    err({s.line, s.col}, ec::kType,
+                        "range-for names an unknown variable '" +
+                        s.expr->name + "'");
+                if (arr->second.type == JType::Obj) {
+                    // Iterator protocol first: `begin`/`end` (function
+                    // operators) plus `!=`/`++`/`*` (symbol operators). Every
+                    // piece is a compile-time @logic binding, so the loop is a
+                    // sequence of direct CALLs.
+                    const JClass* cc0 = class_of(arr->second.cls);
+                    const auto cl_it = class_logic_.find(arr->second.cls);
+                    // The container supplies begin/end; the iterator it
+                    // returns supplies !=, ++ and *. Only the first pair is
+                    // knowable at this point.
+                    const bool has_iter =
+                        cc0 && cl_it != class_logic_.end() &&
+                        cl_it->second.count("begin") && cl_it->second.count("end");
+                    if (has_iter) {
+                        Val cont = eval(*s.expr, temp_base_);
+                        const uint32_t cont_park = spill_value(cont.reg);
+                        auto call1 = [&](const char* op, uint32_t park) {
+                            const int arg = reload_value(park, s.line);
+                            return emit_logic_call1(cl_it->second.at(op),
+                                                    {arg, JType::Obj}, s.line);
+                        };
+                        // The iterator type is whatever `begin` returns; the
+                        // remaining operators are bound on THAT class.
+                        std::string it_cls;
+                        for (const auto& mf : m_.funcs)
+                            if (mf.name == cl_it->second.at("begin")) {
+                                it_cls = mf.ret_type_name;
+                                break;
+                            }
+                        const auto it_tab = class_logic_.find(it_cls);
+                        if (it_cls.empty() || it_tab == class_logic_.end() ||
+                            !it_tab->second.count("!=") ||
+                            !it_tab->second.count("++") ||
+                            !it_tab->second.count("*"))
+                            err({s.line, s.col}, ec::kType,
+                                "range-for: iterator '" + it_cls +
+                                "' needs @logic bindings for '!=', '++' and '*'");
+                        Val iv0 = call1("begin", cont_park);
+                        const uint32_t it_slot = slots(1);
+                        emit(make_inst(IR_SPILL, 0, R(iv0.reg), 0, it_slot));
+                        Val ev = call1("end", cont_park);
+                        const uint32_t end_slot = slots(1);
+                        emit(make_inst(IR_SPILL, 0, R(ev.reg), 0, end_slot));
+
+                        VarInfo iv;
+                        iv.type = JType::Int;
+                        iv.frame = true;
+                        iv.slot = slots(1);
+                        vars_[s.name] = iv;
+
+                        const size_t l_loop = new_label(), l_end = new_label();
+                        mark(l_loop);
+                        const int il = reload_value(it_slot, s.line);
+                        const int el = reload_value(end_slot, s.line);
+                        Val ne = emit_logic_call(it_tab->second.at("!="),
+                                                 {il, JType::Obj},
+                                                 {el, JType::Obj}, s.line);
+                        emit_jump(IR_BRANCH_FALSE, R(ne.reg), l_end);
+                        const int il2 = reload_value(it_slot, s.line);
+                        Val dv = emit_logic_call1(it_tab->second.at("*"),
+                                                  {il2, JType::Obj}, s.line);
+                        store_var(iv, dv, s.line);
+                        gen_scoped(s.body);
+                        const int il3 = reload_value(it_slot, s.line);
+                        Val nv2 = emit_logic_call1(it_tab->second.at("++"),
+                                                   {il3, JType::Obj}, s.line);
+                        emit(make_inst(IR_SPILL, 0, R(nv2.reg), 0, it_slot));
+                        emit_jump(IR_JUMP, 0, l_loop);
+                        mark(l_end);
+                        break;
+                    }
+                    // Fallback: a class with `__len()` and `__get(int)`.
+                    const JClass* cc = class_of(arr->second.cls);
+                    if (!cc || !sigs_.count(cc->name + "$__len") ||
+                        !sigs_.count(cc->name + "$__get"))
+                        err({s.line, s.col}, ec::kType,
+                            "range-for needs a container: '" + arr->second.cls +
+                            "' has no __len()/__get(int) pair");
+                    Val obj = eval(*s.expr, temp_base_);
+                    const uint32_t obj_park = spill_value(obj.reg);
+                    Val nv = call_with_this(cc->name + "$__len",
+                                            reload_value(obj_park, s.line),
+                                            {}, s.line, temp_base_);
+                    const uint32_t n_park = spill_value(nv.reg);
+                    const std::string iname = "__idx@" + std::to_string(s.line);
+                    VarInfo ix;
+                    ix.type = JType::Int;
+                    ix.frame = true;
+                    ix.slot = slots(1);
+                    vars_[iname] = ix;
+                    const int z = temp(s.line);
+                    emit_mov_imm(z, 0, false);
+                    emit(make_inst(IR_SPILL, 0, R(z), 0, ix.slot));
+                    // The element type is whatever `__get` returns: for a map
+                    // that is an entry object, so the loop variable must keep
+                    // that class name.
+                    JType elem_ty = JType::Int;
+                    std::string elem_cls;
+                    // Method names are stored bare in the class; the
+                    // "Class$name" form only exists after codegen prefixes it.
+                    for (const auto& mf : cc->methods) {
+                        if (mf.name == "__get") {
+                            elem_ty = mf.ret;
+                            elem_cls = mf.ret_type_name;
+                            break;
+                        }
+                    }
+                    VarInfo iv;
+                    iv.type = elem_ty;
+                    iv.cls = (elem_ty == JType::Obj) ? elem_cls : std::string();
+                    iv.frame = true;
+                    iv.slot = slots(1);
+                    vars_[s.name] = iv;
+
+                    const size_t l_loop = new_label(), l_end = new_label();
+                    mark(l_loop);
+                    emit(make_inst(IR_RELOAD, R(0), 0, 0, ix.slot));
+                    emit(make_inst(IR_RELOAD, R(1), 0, 0, n_park));
+                    auto cmp = make_inst(IR_ICMP, R(2), R(0), R(1), 0);
+                    cmp.flags = cmp_flag("<");
+                    emit(cmp);
+                    emit_jump(IR_BRANCH_FALSE, R(2), l_end);
+                    auto idx = std::make_unique<Expr>();
+                    idx->kind = ExprKind::Var;
+                    idx->name = iname;
+                    idx->line = s.line;
+                    std::vector<ExprPtr> idx_args;
+                    idx_args.push_back(std::move(idx));
+                    Val gv = call_with_this(cc->name + "$__get",
+                                            reload_value(obj_park, s.line),
+                                            idx_args, s.line, temp_base_);
+                    store_var(iv, gv, s.line);
+                    gen_scoped(s.body);
+                    emit(make_inst(IR_RELOAD, R(0), 0, 0, ix.slot));
+                    auto inc = make_inst(IR_ADD, R(1), R(0), 0, 1);
+                    inc.flags = 1;
+                    emit(inc);
+                    emit(make_inst(IR_SPILL, 0, R(1), 0, ix.slot));
+                    emit_jump(IR_JUMP, 0, l_loop);
+                    mark(l_end);
+                    vars_.erase(iname);
+                    break;
+                }
+
+                if (arr->second.array_len == 0 &&
+                    arr->second.type != JType::Mpit)
+                    err({s.line, s.col}, ec::kType,
+                        "range-for needs an array: '" + s.expr->name +
+                        "' is neither fixed-length nor a pool block");
+                if (arr->second.array_len == 0) {
+                    // Run-time length: a real loop. Variables live in the holder
+                    // slots (r8/r9) while temporaries use r0..r7, so the skeleton
+                    // below pins exactly three registers and lets the body work
+                    // in the rest.
+                    Val arrv = eval(*s.expr, temp_base_);
+                    const uint32_t h_slot = spill_value(arrv.reg);
+                    emit(make_inst(IR_RELOAD, R(0), 0, 0, h_slot));
+                    emit(make_inst(IR_ALEN, R(1), R(0), 0, 0));
+                    const uint32_t n_slot = spill_value(1);
+                    VarInfo iv;
+                    iv.type = JType::Int;
+                    iv.frame = true;
+                    iv.slot = slots(1);
+                    vars_[s.name] = iv;
+                    const uint32_t i_slot = slots(1);
+                    const int z = temp(s.line);
+                    emit_mov_imm(z, 0, false);
+                    emit(make_inst(IR_SPILL, 0, R(z), 0, i_slot));
+
+                    const size_t l_loop = new_label(), l_end = new_label();
+                    mark(l_loop);
+                    emit(make_inst(IR_RELOAD, R(0), 0, 0, i_slot));
+                    emit(make_inst(IR_RELOAD, R(1), 0, 0, n_slot));
+                    // Both operands are registers: bit 3 means "right operand
+                    // is the immediate", so it must stay clear here.
+                    auto ci = make_inst(IR_ICMP, R(2), R(0), R(1), 0);
+                    ci.flags = cmp_flag("<");
+                    emit(ci);
+                    emit_jump(IR_BRANCH_FALSE, R(2), l_end);
+
+                    emit(make_inst(IR_RELOAD, R(0), 0, 0, i_slot));
+                    auto shl = make_inst(IR_SHL, R(1), R(0), 0, 3);   // i * 8
+                    shl.flags = 1;
+                    emit(shl);
+                    emit(make_inst(IR_RELOAD, R(0), 0, 0, h_slot));
+                    // imm = -1 marks "the offset lives in src2", matching the
+                    // dynamic-subscript form (); imm = 0 would read a[0].
+                    emit(make_inst(IR_LOAD, R(2), R(0), R(1), -1));
+                    store_var(iv, {2, JType::Int}, s.line);
+
+                    next_temp_ = 3;                  // the body owns r3..r7
+                    gen_scoped(s.body);
+
+                    emit(make_inst(IR_RELOAD, R(0), 0, 0, i_slot));
+                    auto inc = make_inst(IR_ADD, R(1), R(0), 0, 1);
+                    inc.flags = 1;
+                    emit(inc);
+                    emit(make_inst(IR_SPILL, 0, R(1), 0, i_slot));
+                    emit_jump(IR_JUMP, 0, l_loop);
+                    mark(l_end);
+                    next_temp_ = temp_base_;
+                    break;
+                }
+                const size_t n = arr->second.array_len;
+                VarInfo iv = alloc_var(JType::Int, s.line);
+                vars_[s.name] = iv;
+                // Read the handle through the normal variable path (it may live
+                // in a register or a frame slot), then park it: the body can
+                // reuse every temporary.
+                Val arrv = eval(*s.expr, temp_base_);
+                const uint32_t arr_park = spill_value(arrv.reg);
+                for (size_t k = 0; k < n; ++k) {
+                    // Each unrolled copy starts from a clean window; without
+                    // this the temporaries accumulate and hit the budget.
+                    next_temp_ = temp_base_;
+                    const int hh = reload_value(arr_park, s.line);
+                    const int el = temp(s.line);
+                    emit(make_inst(IR_LOAD, R(el), R(hh), 0,
+                                   static_cast<int64_t>(k) * 8));
+                    store_var(iv, {el, JType::Int}, s.line);
+                    gen_scoped(s.body);
+                }
+                break;
+            }
+            case StmtKind::While: {
+                size_t l_loop = new_label();
+                mark(l_loop);
+                Val c = eval(*s.expr, temp_base_);
+                require_type(c.type, JType::Bool, {s.line, s.col}, "while condition");
+                size_t l_done = new_label();
+                emit_jump(IR_BRANCH_FALSE, R(c.reg), l_done);
+                loops_.push_back({l_loop, l_done});
+                gen_scoped(s.body);
+                loops_.pop_back();
+                emit_jump(IR_JUMP, 0, l_loop);
+                mark(l_done);
+                break;
+            }
+            case StmtKind::For: {
+                // init/cond/body/update share one scope, so `for (int i = ...)`
+                // does not leak `i` after the loop.
+                Scope sc(*this);
+                if (s.init) {
+                    sc.before_decl(*s.init);
+                    gen_stmt(*s.init);
+                }
+                size_t l_loop = new_label();
+                mark(l_loop);
+                if (s.expr) {
+                    Val c = eval(*s.expr, temp_base_);
+                    require_type(c.type, JType::Bool, {s.line, s.col}, "for condition");
+                    size_t l_done = new_label();
+                    emit_jump(IR_BRANCH_FALSE, R(c.reg), l_done);
+                    size_t l_cont = new_label();
+                    loops_.push_back({l_cont, l_done});
+                    gen_scoped(s.body);
+                    loops_.pop_back();
+                    mark(l_cont);
+                    if (s.update) gen_stmt(*s.update);
+                    emit_jump(IR_JUMP, 0, l_loop);
+                    mark(l_done);
+                } else {
+                    size_t l_done = new_label();
+                    size_t l_cont = new_label();
+                    loops_.push_back({l_cont, l_done});
+                    gen_scoped(s.body);
+                    loops_.pop_back();
+                    mark(l_cont);
+                    if (s.update) gen_stmt(*s.update);
+                    emit_jump(IR_JUMP, 0, l_loop);
+                    mark(l_done);
+                }
+                break;
+            }
+            case StmtKind::Break: {
+                if (loops_.empty()) err({s.line, s.col}, ec::kControl, "break outside a loop");
+                emit_jump(IR_JUMP, 0, loops_.back().second);
+                break;
+            }
+            case StmtKind::Continue: {
+                if (loops_.empty()) err({s.line, s.col}, ec::kControl, "continue outside a loop");
+                emit_jump(IR_JUMP, 0, loops_.back().first);
+                break;
+            }
+        }
+    }
+
+    // Conservative reachability: does this statement GUARANTEE a return?
+    // Only `return` and an if/else whose both branches guarantee one count.
+    // Loops never count (they may not run, or may not exit), so this analysis
+    // can reject a function that falls off the end, but never accepts one.
+    static bool definitely_returns(const Stmt& s) {
+        switch (s.kind) {
+            case StmtKind::Return: return true;
+            case StmtKind::If: {
+                if (s.else_body.empty()) return false;
+                auto block_returns = [](const std::vector<StmtPtr>& b) {
+                    for (const auto& x : b)
+                        if (definitely_returns(*x)) return true;
+                    return false;
+                };
+                return block_returns(s.body) && block_returns(s.else_body);
+            }
+            default: return false;
+        }
+    }
+    static bool block_returns(const std::vector<StmtPtr>& body) {
+        for (const auto& x : body)
+            if (definitely_returns(*x)) return true;
+        return false;
+    }
+
+    void gen_func(const JFunc& f, const std::string& as_name = std::string()) {
+        fn_name_ = as_name.empty() ? f.name : as_name;
+        Function fn;
+        fn.name = fn_name_;
+        fn_ = &fn;
+        vars_.clear();
+        next_slot_ = 0;
+        next_temp_ = TEMP_BASE;
+        labels_.clear();
+        fixups_.clear();
+        ret_type_ = resolve_param(f.ret, f.ret_name, fn_name_, f.line);
+
+        // The calling convention already put the arguments in r0..r(n-1) (a
+        // `full` parameter consumes a pair), so a parameter IS its slot: no
+        // prologue copies at all. The expression window starts right above
+        // them and the variable holder grows down from LOCAL_TOP.
+        next_var_ = kHolderTop;
+        // A record method receives its object handle in r0 as `this`.
+        int arg_reg = 0;
+        has_this_ = false;
+        if (cur_class_) {
+            this_vi_ = alloc_var(JType::Mpit, f.line);
+            store_var(this_vi_, {0, JType::Mpit}, f.line);
+            has_this_ = true;
+            arg_reg = 1;
+        }
+        for (size_t i = 0; i < f.params.size(); ++i) {
+            // A monomorphised instance sees its parameter types bound.
+            const JType ptype = resolve_param(f.params[i].type,
+                                              f.params[i].type_name,
+                                              fn_name_, f.line);
+            const bool pair = (ptype == JType::Full);
+            if (arg_reg + (pair ? 2 : 1) > REG_BUDGET)
+                err({f.line, 1}, ec::kBudget, "parameters of '" + f.name +
+                            "' need more than C=" +
+                            std::to_string(REG_BUDGET) + " argument registers");
+            // A parameter is a variable like any other: it takes a holder slot
+            // when one is free (a MOV from its argument register) and falls
+            // back to a frame slot otherwise. Holder slots are above the call
+            // window, so these copies can never clobber a pending argument.
+            VarInfo vi = alloc_var(ptype, f.line);
+            // An object parameter carries its class name; without it the body
+            // cannot resolve `p.field`.
+            if (ptype == JType::Obj) vi.cls = f.params[i].type_name;
+            vars_[f.params[i].name] = vi;
+            store_var(vi, {arg_reg, ptype}, f.line);
+            arg_reg += pair ? 2 : 1;
+        }
+        temp_base_ = TEMP_BASE;
+        next_temp_ = TEMP_BASE;
+        gen_stmts(f.body);
+
+        // The translator appends an implicit "result 0" fall-through, which is
+        // right for void but silently wrong for a value-returning function.
+        // Checked AFTER codegen so statement-level diagnostics (break outside a
+        // loop, etc.) are reported first.
+        if (f.ret != JType::Void && !block_returns(f.body))
+            err({f.line, 1}, ec::kDecl, "function '" + f.name + "' can reach the end without "
+                        "returning a value; add a final return");
+
+        for (const auto& fx : fixups_) {
+            if (fx.label >= labels_.size() || labels_[fx.label].target < 0)
+                err({f.line, 1}, ec::kInternal, "internal: unresolved label");
+            fn.insts[fx.inst_index].imm = labels_[fx.label].target;
+        }
+        fn.reg_count = PUBLIC_REG_BUDGET;   // 2.7: C resident slots
+        fn.spill_count = std::max<uint32_t>(next_slot_, 8);
+        out_.functions.push_back(std::move(fn));
+        fn_ = nullptr;
+    }
+};
+
+} // namespace
+
+namespace {
+
+// `$include <path>`: an import library (.msh) holds declarations only, and a
+// module is a set of declarations, so the included text is appended AFTER the
+// main source. That keeps the main file's line numbers -- and therefore its
+// diagnostics -- exactly as written; an error inside a library reports a line
+// past the end of the main file rather than the library's own line, which is
+// the price of one diagnostic source. Cycles are rejected by path.
+void collect_include_text(const std::string& source, const std::string& file,
+                          int depth, std::vector<std::string>& out,
+                          std::vector<std::string>& seen);
+
+std::string resolve_include(const std::string& want, const std::string& file) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> roots;
+    const fs::path dir = fs::path(file).parent_path();
+    if (!dir.empty()) roots.push_back(dir);
+    if (!dir.empty()) roots.push_back(dir / "lib");
+    // `examples/x.jms` importing `lib/mstring.msh` is the normal layout, and
+    // the build must not depend on the process working directory.
+    if (!dir.empty()) roots.push_back(dir / "..");
+    if (!dir.empty()) roots.push_back(dir / ".." / "lib");
+    roots.push_back(fs::path("lib"));
+    // A library placed next to the program text (CI copies it into the work
+    // directory) is also acceptable.
+    roots.push_back(fs::path("."));
+    if (const char* env = std::getenv("JMS_LIB"))
+        roots.push_back(fs::path(env));
+    std::error_code ec;
+    for (const auto& r : roots) {
+        const fs::path cand = r / want;
+        if (fs::exists(cand, ec)) return fs::weakly_canonical(cand, ec).string();
+    }
+    throw JmsError("$include: cannot find '" + want + "' (searched next to " +
+                   (file.empty() ? std::string(".") : file) + " and lib/)");
+}
+
+std::vector<std::string> g_imports;      // paths collected by the last compile
+
+std::string blank_include_directives(const std::string& source,
+                                     const std::string& file, int depth,
+                                     std::vector<std::string>& out,
+                                     std::vector<std::string>& seen) {
+    std::string text = source;
+    // `$import <lib.msrt>`: a compiled module, not source. The path is recorded
+    // and the line blanked; the symbols are read from its signature table.
+    {
+        size_t ip = 0;
+        while ((ip = text.find("$import", ip)) != std::string::npos) {
+            size_t j = ip + 7;
+            while (j < text.size() && (text[j] == ' ' || text[j] == '\t')) ++j;
+            char close = 0;
+            if (j < text.size() && text[j] == '<') { close = '>'; ++j; }
+            else if (j < text.size() && text[j] == '"') { close = '"'; ++j; }
+            if (!close) { ip += 7; continue; }
+            const size_t start = j;
+            while (j < text.size() && text[j] != close && text[j] != '\n') ++j;
+            if (j >= text.size() || text[j] != close) { ip += 7; continue; }
+            g_imports.push_back(resolve_include(text.substr(start, j - start), file));
+            for (size_t k = ip; k <= j; ++k) text[k] = ' ';
+            ip = j + 1;
+        }
+    }
+    size_t pos = 0;
+    while ((pos = text.find("$include", pos)) != std::string::npos) {
+        size_t j = pos + 8;
+        while (j < text.size() && (text[j] == ' ' || text[j] == '\t')) ++j;
+        char close = 0;
+        if (j < text.size() && text[j] == '<') { close = '>'; ++j; }
+        else if (j < text.size() && text[j] == '"') { close = '"'; ++j; }
+        // A `$include` mention that is not a directive (inside a comment, or
+        // without a path) must be skipped, not abort the whole scan.
+        if (!close) { pos += 8; continue; }
+        const size_t start = j;
+        while (j < text.size() && text[j] != close && text[j] != '\n') ++j;
+        if (j >= text.size() || text[j] != close) { pos += 8; continue; }
+        const std::string want = text.substr(start, j - start);
+        const std::string path = resolve_include(want, file);
+        if (std::find(seen.begin(), seen.end(), path) == seen.end()) {
+            seen.push_back(path);
+            std::ifstream in(path, std::ios::binary);
+            std::ostringstream buf;
+            buf << in.rdbuf();
+            collect_include_text(buf.str(), path, depth + 1, out, seen);
+        }
+        // Keep the line break so the caller's numbering is unchanged.
+        for (size_t k = pos; k <= j; ++k) text[k] = ' ';
+        pos = j + 1;
+    }
+    return text;
+}
+
+void collect_include_text(const std::string& source, const std::string& file,
+                          int depth, std::vector<std::string>& out,
+                          std::vector<std::string>& seen) {
+    if (depth > 32) throw JmsError("$include nesting too deep at '" + file + "'");
+    const std::string blanked =
+        blank_include_directives(source, file, depth, out, seen);
+    out.push_back("\n// ---- " + file + " ----\n" + blanked);
+}
+
+} // namespace
+
+Program compile_jms(const std::string& source, const std::string& file,
+                    JEnv* env_out, std::string* class_out, bool library) {
+    // `$include <lib.msh>` is expanded before anything else; the libraries are
+    // appended after the program text (declaration order is irrelevant).
+    std::vector<std::string> libs;
+    std::vector<std::string> seen;
+    g_imports.clear();
+    const std::string main_text =
+        blank_include_directives(source, file, 0, libs, seen);
+    std::string merged = main_text;
+    for (const auto& t : libs) merged += t;
+
+    // Diagnostics show "<file>:<line>:<col>" plus the offending source line.
+    // Directives are blanked (not removed) so line numbers stay aligned.
+    diag_set_source(file, merged);
+    JDecls decls;
+    const std::string body = strip_jms_directives(merged, decls);
+    std::vector<Token> toks = lex_jms(body);
+    JModule module = parse_jms(toks);
+    // Library mode is known before code generation: it decides whether an entry
+    // point is required at all.
+    module.library_mode = library;
+    module.decls = std::move(decls);
+    // The environment list gates IO at build time, so it stays a compile-time
+    // fact and needs no home in the image.
+    // `$import`ed modules contribute symbols only: their IR stays in their own
+    // image, and the CALL keeps a virtual index a linker resolves.
+    std::vector<std::string> deps_out;
+    // Two libraries exporting the same name is a link error; detecting it here
+    // turns a mysterious "defined twice" into a compile error naming both.
+    std::map<std::string, std::pair<std::string, std::string>> imported_sig;
+    {
+        uint32_t next_virtual = 0x1000000u;
+        for (const auto& path : g_imports) {
+            // The module name goes into the dependency list, so a loader knows
+            // which .mdll to pull in without re-reading the source.
+            namespace fs = std::filesystem;
+            const std::string dep = fs::path(path).stem().string();
+            if (!dep.empty()) deps_out.push_back(dep);
+            for (const auto& g : read_image_signatures(path)) {
+                if (!(g.flags & SigDecl::kExported)) continue;
+                // A local definition wins: two modules that both $include the
+                // same .msh would otherwise collide on its @logic functions.
+                bool local = false;
+                for (const auto& f : module.funcs)
+                    if (f.name == g.name) { local = true; break; }
+                if (local) continue;
+                // Only functions with a body can be imported: a hole needs an
+                // instantiation first, which is the mdll work still open.
+                if (g.flags & SigDecl::kHoles) continue;
+                // An entry point belongs to its own image; importing it would
+                // collide with this module's entry.
+                if (g.flags & SigDecl::kEntry) continue;
+                ImportDecl im;
+                im.name = g.name;
+                im.ret = g.ret;
+                im.params = g.params;
+                im.sig = std::string(type_code_name(g.ret)) + "(";
+                for (size_t i = 0; i < g.params.size(); ++i) {
+                    if (i) im.sig += ",";
+                    im.sig += type_code_name(g.params[i]);
+                }
+                im.sig += ")";
+                im.virtual_index = next_virtual++;
+                auto prev = imported_sig.find(im.name);
+                if (prev != imported_sig.end()) {
+                    // The same module imported twice is harmless; two modules
+                    // offering the same name is ambiguous even when the
+                    // signatures match, so it is refused here.
+                    if (prev->second.first == dep) continue;
+                    throw JmsError("symbol '" + im.name + "' is provided by both '" +
+                                   prev->second.first + "' and '" + dep + "'" +
+                                   " (link would have to pick one)");
+                }
+                imported_sig[im.name] = {dep, im.sig};
+                module.imports.push_back(im);
+            }
+        }
+    }
+    if (env_out) *env_out = module.env;
+    if (class_out) *class_out = module.class_name;
+    Program prog = Codegen(module).run();
+    // v5: every image says what it is, so a linker can report versions and the
+    // loader can refuse a module built for a newer JMS.
+    {
+        namespace fs = std::filesystem;
+        prog.module.name = fs::path(file).stem().string();
+        if (prog.module.name.empty() || prog.module.name == "<source>")
+            prog.module.name = "main";
+        prog.module.requires_jms = MSRT_VERSION;
+        prog.imports = module.imports;
+        prog.module.deps = deps_out;
+    }
+    return prog;
+}
+
+} // namespace jms

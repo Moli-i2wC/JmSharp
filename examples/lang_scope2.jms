@@ -1,0 +1,56 @@
+// EXPECT 1
+// Block scoping for if / else-if / else / while / for bodies, not just bare
+// `{}`. Before this, only a standalone `{}` opened a scope: two branches
+// declaring the same name were a hard error, and `if (...) { int t = 1; }`
+// leaked `t` into the rest of the function.
+int main() {
+    int k = 2;
+
+    // 1) the three branches may each declare `x`
+    int r = 0;
+    if (k == 1) { int x = 10; r = x; }
+    else if (k == 2) { int x = 20; r = x; }
+    else { int x = 30; r = x; }
+    if (r != 20) { return 2; }
+
+    // 2) shadowing restores the outer binding: int, f32 and the Q64.64 PAIR
+    int n = 5;
+    float f = 1.5f;
+    full q = 2.25full;
+    {
+        int n = 7;
+        float f = 9.0f;
+        full q = 8.5full;
+        if (n != 7 || !(f == 9.0f) || !(q == 8.5full)) { return 3; }
+    }
+    if (n != 5 || !(f == 1.5f) || !(q == 2.25full)) { return 4; }
+
+    // 3) a loop body is re-entered each iteration with fresh bindings
+    int acc = 0;
+    int i = 0;
+    while (i < 3) {
+        int t = i * 2;
+        acc = acc + t;
+        i = i + 1;
+    }
+    if (acc != 6) { return 5; }
+
+    // 4) the for-init lives in the loop scope
+    int sum = 0;
+    for (int j = 0; j < 3; j = j + 1) {
+        sum = sum + j;
+    }
+    if (sum != 3) { return 6; }
+
+    // 5) the body may shadow the loop variable; the update still sees the
+    //    loop's own binding, so the loop runs exactly 3 times
+    int rounds = 0;
+    for (int m = 0; m < 3; m = m + 1) {
+        int m = 9;          // shadows the loop variable inside the body only
+        rounds = rounds + 1;
+        if (m != 9) { return 7; }
+    }
+    if (rounds != 3) { return 8; }
+
+    return 1;
+}

@@ -1,0 +1,77 @@
+JmSharp 名誉传染许可 v1.0
+JmSharp Attribution-Propagating License v1.0
+
+版权所有 (c) 2026 JmS 项目贡献者
+Copyright (c) 2026 JmS project contributors
+
+本许可同时提供中文与英文文本。两者若有冲突，以中文为准。
+This license is provided in Chinese and English. If they conflict, the Chinese text governs.
+
+============================================================
+一、授予的权利 / 1. Grant of rights
+============================================================
+
+任何人可以自由地使用、复制、修改、合并、发布、分发、再许可本软件及其衍生作品，
+包括商业用途，无需支付费用。
+
+Everyone is free to use, copy, modify, merge, publish, distribute, sublicense this
+software and its derivative works, including for commercial purposes, at no charge.
+
+============================================================
+二、名誉传染（核心条款） / 2. Attribution propagation (the core term)
+============================================================
+
+2.1 使用了本软件的**源代码**（不论修改与否）的项目，必须在以下位置之一显著注明：
+      "本项目的部分代码来自 JmS（https://github.com/<owner>/JmSharp）"
+
+2.2 使用了 **JmS 语法体系**（包括但不限于 `@` 注解、`$` 指令、`~>` 契约、
+      `@logic` 运算符绑定、change 热替换模型）的项目或语言实现，同样必须注明来源。
+
+2.3 该注明义务**随传播链传递**：衍生作品的分发者必须让下游使用者同样遵守本条。
+
+2.1 Projects using the **source code** of this software (modified or not) must state,
+in a prominent place:
+      "Portions of this project are derived from JmS (https://github.com/<owner>/JmSharp)"
+
+2.2 Projects or language implementations using the **JmS syntax system** (including but
+not limited to `@` annotations, `$` directives, `~>` contracts, `@logic` operator
+bindings, the change hot-replacement model) must also credit the origin.
+
+2.3 This obligation **propagates**: distributors of derivative works must pass this
+requirement to downstream users.
+
+============================================================
+三、完全开源与传播 / 3. Full openness and propagation
+============================================================
+
+3.1 本软件必须以其**完整源代码**形式分发；不得以仅二进制形式发布而拒绝提供源代码。
+
+3.2 衍生作品必须以**本许可**（或与之兼容的、同样包含第 2 条的许可）分发。
+
+3.1 This software must be distributed with its **complete source code**; publishing
+binaries only, while withholding source, is not permitted.
+
+3.2 Derivative works must be distributed under **this license** (or a compatible one
+that also carries Section 2).
+
+============================================================
+四、免责 / 4. Disclaimer
+============================================================
+
+本软件按"原样"提供，不附带任何明示或暗示的担保，包括但不限于适销性、
+特定用途适用性和非侵权性的担保。作者或版权持有人不对任何索赔、损害或其他责任负责。
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY.
+
+============================================================
+五、说明 / 5. Note
+============================================================
+
+本许可**不是** OSI 认可的标准许可，GitHub 会将其识别为 "Other"。
+如需与企业法务兼容，可考虑改用 GPL-3.0（含署名）或 CC BY-SA 4.0。
+
+This is **not** an OSI-approved license; GitHub will show it as "Other".
+For corporate legal compatibility, consider GPL-3.0 (with attribution) or CC BY-SA 4.0.

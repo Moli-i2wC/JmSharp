@@ -1,0 +1,120 @@
+; EXPECT 1
+; A REAL second bridge. "cpack" describes a packed (align 1) object whose
+; integer fields are big-endian; "c" describes native little-endian scalars.
+; The ABI-neutral kernel sees only (base address, width) in both cases:
+; field addressing and value conversion are owned exclusively by the bridge
+; (whitepaper 8.3 / 9.1 / 9.2). Reading the SAME bytes through two bridges
+; must therefore produce two different JMS values.
+.abi c ffi_sample
+.abi cpack ffi_sample
+.ffi cpack make_packed ptr(i32,i32)
+.ffi cpack packed_h_ptr ptr(ptr)
+.ffi cpack packed_read_h_be i64(ptr)
+.ffi cpack packed_read_w_be i64(ptr)
+.ffi cpack packed_read_area_be i64(ptr)
+.ffi cpack packed_check_layout i64(ptr)
+.field cpack tag 0 1 u8
+.field cpack w 1 4 i32
+.field cpack h 5 4 i32
+.field cpack area 9 8 i64
+.field c le_w 1 4 i32          ; same bytes, viewed through the c bridge
+
+.func main
+entry
+  MOV_IMM r0, 3
+  MOV_IMM r1, 4
+  FFI_CALL r2, 2, make_packed          ; raw pointer to the packed object
+
+  ; intrusive pointer starts at a MEMBER address (offset 5), so the object
+  ; base recovery is not the identity transform.
+  MOV_REG r0, r2
+  FFI_CALL r3, 1, packed_h_ptr
+  PTR_BIND r4, r3, h
+  PTR_QUERY r5, r4, 0
+  CMP r15, r5, r2
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; cpack bridge: big-endian decode
+  PTR_FIELD r6, r4, tag                 ; 0xA5 = 165
+  MOV_IMM r7, 165
+  CMP r15, r6, r7
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  PTR_FIELD r6, r4, w                   ; 3
+  MOV_REG r13, r6                       ; keep the cpack view of w
+  MOV_IMM r7, 3
+  CMP r15, r6, r7
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  PTR_FIELD r6, r4, h                   ; 4
+  MOV_IMM r7, 4
+  CMP r15, r6, r7
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  PTR_FIELD r6, r4, area                ; 3 * 4 = 12
+  MOV_IMM r7, 12
+  CMP r15, r6, r7
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; c bridge over the very same 4 bytes: little-endian misreading of 00 00 00 03
+  PTR_FIELD r8, r4, le_w                ; 0x03000000 = 50331648
+  MOV_IMM r9, 50331648
+  CMP r15, r8, r9
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  CMP r15, r13, r8                      ; the two bridges must disagree
+  TEST r15, r15
+  BRANCH_FALSE r15, fail
+
+  ; writing through the cpack bridge must re-encode as big-endian
+  MOV_IMM r9, 7
+  PTR_STORE r4, r9, h
+  MOV_REG r0, r2
+  FFI_CALL r10, 1, packed_read_h_be
+  MOV_IMM r11, 7
+  CMP r15, r10, r11
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  MOV_REG r0, r2
+  FFI_CALL r10, 1, packed_read_w_be      ; w is still 3
+  MOV_IMM r11, 3
+  CMP r15, r10, r11
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  MOV_REG r0, r2
+  FFI_CALL r10, 1, packed_read_area_be   ; area is still 12
+  MOV_IMM r11, 12
+  CMP r15, r10, r11
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; 2-ABI: the original C layout is byte-for-byte unchanged
+  MOV_REG r0, r2
+  FFI_CALL r10, 1, packed_check_layout
+  MOV_IMM r11, 1
+  CMP r15, r10, r11
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; JMS metadata stays in the side table and records the owning bridge
+  PTR_QUERY r12, r4, 4                  ; bridge id of cpack = 1
+  MOV_IMM r11, 1
+  CMP r15, r12, r11
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  PTR_QUERY r12, r4, 2                  ; access_count > 0
+  TEST r15, r12
+  BRANCH_FALSE r15, fail
+
+  PTR_RELEASE r4
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

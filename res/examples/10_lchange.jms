@@ -1,0 +1,34 @@
+// EXPECT 116
+// `@Lchange` 与 `@change` 的区别：前者在**加载期**自动装上，不需要 `$load`。
+// 这样库只要被链接进来，扩展就生效；`@change` 仍要显式开关。
+@root::change
+class Score {
+    slot:
+    int base;
+
+    @main
+    int result() { return run_change(); }
+};
+
+@Lchange
+int boost(int b) { return b + 16; } ~> [Score, {b: base}, "auto"];
+
+@change
+int manual(int b) { return b + 100; } ~> [Score, {b: base}, "manual"];
+
+@entry
+class LChangeMain {
+    @main
+    int main() {
+        int a = Score(100);        // @Lchange 已自动装上 → 116
+
+        $load(Score, "manual");
+        int b = Score(0);          // 显式切换到 @change → 100
+
+        $unload(Score, "manual");
+        int c = Score(0);          // 卸载回落到 @Lchange 的自动实现 → 16
+
+        if (b != 100 || c != 16) { return 1; }
+        return a;
+    }
+}

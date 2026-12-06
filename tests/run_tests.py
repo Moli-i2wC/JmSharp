@@ -1,0 +1,1307 @@
+#!/usr/bin/env python3
+"""End-to-end tests for the minimal JMS interpreting runtime.
+
+Builds (if needed), then verifies: assemble -> serialize -> load -> interpret,
+dump output, trace output, and rejection of a corrupted .msrt image.
+"""
+import argparse
+import pathlib
+import re
+import shutil
+import os
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build"
+EXAMPLES = ROOT / "examples"
+BIN = None
+
+# Negative cases: (name, source, expected error text, phase).
+# Covers both the core interpreter and the FFI boundary.
+# phase "build" means the assembler/loader must reject the source itself;
+# phase "run" means the failure must happen at the ABI boundary.
+FFI_GUARDS = [
+    ("bridge mandatory", """
+.abi c ffi_sample
+.abi rust
+.ffi c make_rect ptr(i32,i32)
+.ffi c rect_h_ptr ptr(ptr)
+.field c h 4 4 i32
+.field rust x 0 8 i64
+.func main
+entry
+  MOV_IMM r0, 3
+  MOV_IMM r1, 4
+  FFI_CALL r2, 2, make_rect
+  MOV_REG r0, r2
+  FFI_CALL r3, 1, rect_h_ptr
+  PTR_BIND r4, r3, h
+  PTR_FIELD r5, r4, x
+  RET r5
+.end
+""", "no bridge registered", "run"),
+    ("invalid ffi handle", """
+.abi c ffi_sample
+.field c w 0 4 i32
+.func main
+entry
+  MOV_IMM r0, 12345
+  PTR_FIELD r1, r0, w
+  RET r1
+.end
+""", "invalid or released ffi handle", "run"),
+    ("missing native library", """
+.abi c jms_no_such_lib_xyz
+.ffi c foo i64()
+.func main
+entry
+  FFI_CALL r0, 0, foo
+  RET r0
+.end
+""", "cannot open abi library", "run"),
+    ("abi exception translation", """
+.abi c ffi_sample
+.ffi c raise_abi_error i64(i64)
+.func main
+entry
+  MOV_IMM r0, 7
+  FFI_CALL r1, 1, raise_abi_error
+  RET r1
+.end
+""", "abi c reported error 7", "run"),
+    ("unknown struct in signature", """
+.abi c ffi_sample
+.ffi c foo i64($NoSuchStruct)
+.func main
+entry
+  MOV_IMM r0, 0
+  RET r0
+.end
+""", "unknown struct", "build"),
+    ("invalid struct box", """
+.abi c ffi_sample
+.struct c S natural i32:x
+.func main
+entry
+  MOV_IMM r0, 12345
+  FFI_BOX_GET r1, r0, 0
+  RET r1
+.end
+""", "invalid or freed ffi struct box", "run"),
+    ("double closure free", """
+.abi c ffi_sample
+.callback c cb i64(i32)
+.func impl
+  RET r0
+.end
+.func main
+entry
+  FFI_CLOSURE r1, impl, cb
+  FFI_CB_FREE r1
+  FFI_CB_FREE r1
+  RET r0
+.end
+""", "invalid or freed ffi closure", "run"),
+    ("div int64_min overflow", """
+.func main
+entry
+  MOV_IMM64 r0, -9223372036854775808
+  MOV_IMM r1, -1
+  DIV r2, r0, r1
+  RET r2
+.end
+""", "integer overflow in division", "run"),
+    ("mod int64_min overflow", """
+.func main
+entry
+  MOV_IMM64 r0, -9223372036854775808
+  MOV_IMM r1, -1
+  MOD r2, r0, r1
+  RET r2
+.end
+""", "integer overflow in modulo", "run"),
+    ("bare struct type", """
+.abi c ffi_sample
+.ffi c foo i64(struct)
+.func main
+entry
+  MOV_IMM r0, 0
+  RET r0
+.end
+""", "bare 'struct'", "build"),
+    ("negative ptr argument", """
+.abi c ffi_sample
+.ffi c rect_area i64(ptr)
+.func main
+entry
+  MOV_IMM r0, -1
+  FFI_CALL r1, 1, rect_area
+  RET r1
+.end
+""", "negative value that is neither a handle nor a box", "run"),
+]
+
+# Stage-2 .jms front-end diagnostics: (name, source, expected error text).
+# All of these must be rejected by the compiler, never by the interpreter.
+JMS_GUARDS = [
+    ("type mismatch", """
+int main() {
+    bool b = 1;
+    return 0;
+}
+""", "expects bool, got int"),
+    ("undeclared variable", """
+int main() { return missing; }
+""", "undeclared variable 'missing'"),
+    ("wrong argument count", """
+int f(int a) { return a; }
+int main() { return f(1, 2); }
+""", "expects 1 arguments, got 2"),
+    ("non-bool condition", """
+int main() { if (1) { return 0; } return 1; }
+""", "if condition expects bool"),
+    ("missing main", """
+int helper() { return 1; }
+""", "no @entry or 'main' function defined"),
+    ("missing semicolon", """
+int main() { int x = 1 return x; }
+""", "expected ';'"),
+    ("too many parameters", """
+int f(int a, int b, int c, int d, int e, int f2, int g, int h, int i) { return a; }
+int main() { return 0; }
+""", "more than 8 parameters"),
+    ("void return value", """
+void f() { return 1; }
+int main() { return 0; }
+""", "void function cannot return a value"),
+    ("undeclared ABI", """
+#extern c sum7 i64(i32)
+int main() { return 0; }
+""", "is not declared by #useffi"),
+    ("unknown directive", """
+#bogus c foo i64(i32)
+int main() { return 0; }
+""", "unknown # directive"),
+    ("change without root", """
+@change
+int f(int x) { return x; } ~> [tag(0), {x = input[0]}]
+int main() { return 0; }
+""", "have no @root or base function"),
+    ("unterminated interpolation", """
+int main() { int s = `Sum: ${1`; return 0; }
+""", "unterminated"),
+
+    ("dynamic subscript out of range", """
+int main() { mpit a = alloc(1); int i = 5; return a[i]; }
+""", "out of bounds", "run"),
+    ("break outside loop", """
+int main() { break; }
+""", "break outside a loop"),
+    ("continue outside loop", """
+int main() { continue; }
+""", "continue outside a loop"),
+    ("int is not implicitly float", """
+int main() { float x = 1; return 0; }
+""", "expects f32, got int"),
+    ("full is not narrowed implicitly", """
+int main() { float x = 1.5full; return 0; }
+""", "expects f32, got full"),
+    ("block variable does not leak", """
+int main() { bool c = true; if (c) { int t = 1; } return t; }
+""", "undeclared variable 't'"),
+    ("for variable does not leak", """
+int main() { for (int i = 0; i < 3; i = i + 1) { } return i; }
+""", "undeclared variable 'i'"),
+    ("diagnostic position and code", """
+int main() { int x = 1; int x = 2; return x; }
+""", ":2:25: error[E0103]"),
+    ("duplicate in same scope", """
+int main() { int x = 1; int x = 2; return x; }
+""", "duplicate variable 'x' in this scope"),
+    ("edit of unknown member", """
+@edit
+void nope() { }
+~> [$Core::SystemMainWindow::not_a_member, #ifdef(___windows___)];
+int main() { return 0; }
+""".replace("}", "}", 2), "$Core::SystemMainWindow has no member"),
+    ("window entry needs JDK", """
+@entry
+class App : $Core::SystemMainWindow {
+    @main
+    int main() { return 0; }
+}
+""", "platform window entries need the JDK binding"),
+    ("field on unknown class", """
+class P { int x; }
+int main() { P p = new P(1); return p.nope; }
+""", "has no field"),
+    ("template type disagreement", """
+@templete
+class box {
+    T pick(T a, T b) { return a; }
+} ~> [typename T];
+int main() { return pick(1, 2.5); }
+""", "argument types disagree"),
+    ("io disabled by env", """
+@entry
+class T {
+    @main
+    int main() { cout << `x`; return 0; }
+} ~> [false, "UTF-8", null];
+""", "IO is disabled by the entry environment"),
+    ("entry needs int name()", """
+@entry
+int bad(int x) { return x; }
+""", "@entry must be 'int name()'"),
+    ("division by zero", """
+int main() { int z = 0; return 7 / z; }
+""", "division by zero", "run"),
+    ("modulo by zero", """
+int main() { int z = 0; return 7 % z; }
+""", "modulo by zero", "run"),
+    ("divide overflow", """
+int main() { int m = 0 - 9223372036854775807 - 1; int b = 0 - 1; return m / b; }
+""", "integer overflow in division", "run"),
+    ("mpit is not an int", """
+int main() { int a = alloc(2); return 0; }
+""", "expects int, got mpit"),
+    ("mpit has no arithmetic", """
+int main() { mpit p = alloc(2); return p + p; }
+""", "operator + is not defined for mpit"),
+    ("mpit does not mix with int", """
+int main() { mpit p = alloc(2); return p + 1; }
+""", "cannot combine mpit with int"),
+    ("mpit has no ordering", """
+int main() { mpit p = alloc(2); if (p < p) { return 1; } return 0; }
+""", "operator < is not defined for mpit"),
+    ("index base must be mpit", """
+int main() { int n = 5; return n[0]; }
+""", "index base expects mpit, got int"),
+    ("missing return", """
+int f(int x) { if (x > 0) { return 1; } }
+int main() { return f(1); }
+""", "can reach the end without returning a value"),
+    ("conversion arity", """
+int main() { int x = to_int(1, 2); return x; }
+""", "expects 1 argument, got 2"),
+    ("conversion rejects bool", """
+int main() { double d = to_f64(true); return 0; }
+""", "cannot take bool"),
+    ("to_int range check", """
+int main() { double d = 100000000000000000000.0; return to_int(d); }
+""", "out of int64 range", "run"),
+    ("shift needs integers", """
+int main() { return 1.5 << 2; }
+""", "operator << expects int"),
+    ("missing callback target", """
+#useFFI({ { abi: "c", lib: "ffi_sample" } })
+#callback c cb_add i64(i32,i32) -> missing_impl
+int main() { return 0; }
+""", "is not a jms function"),
+]
+
+
+def find_binary():
+    # Prefer the most recently built executable so both the direct g++ path
+    # and the CMake/MSVC path stay usable without an explicit --bin.
+    names = ("jms.exe", "jms", "Debug/jms.exe", "Release/jms.exe",
+             "msvc2026/jms.exe")
+    found = [BUILD / n for n in names if (BUILD / n).is_file()]
+    return max(found, key=lambda p: p.stat().st_mtime) if found else None
+
+
+def ffi_lib_name():
+    return "ffi_sample" + platform_suffix()
+
+
+def platform_suffix():
+    if sys.platform == "win32":
+        return ".dll"
+    if sys.platform == "darwin":
+        return ".dylib"
+    return ".so"
+
+
+def ensure_libffi_dll():
+    """The vendored Windows libffi is a DLL; put it next to the executable."""
+    src = ROOT / "third_party" / "mingw64" / "bin" / "libffi-8.dll"
+    if not src.is_file():
+        return True                     # system libffi, no DLL to copy
+    dst = BIN.parent / src.name
+    if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+        shutil.copy2(src, dst)
+    return True
+
+
+def ensure_ffi_library():
+    """The .abi declaration is platform independent; put the matching native
+    library next to whichever executable is under test."""
+    out = BIN.parent / ffi_lib_name()
+    native_src = ROOT / "native" / "ffi_sample.cpp"
+    if out.is_file() and out.stat().st_mtime >= native_src.stat().st_mtime:
+        print("ffi library: %s (prebuilt)\n" % out)
+        return True
+    cc = shutil.which("g++") or shutil.which("clang++")
+    if not cc:
+        # CI images may ship only the CMake-built DLL. Reuse it rather than
+        # failing outright; the versions may differ, so say so explicitly.
+        if out.is_file():
+            print("ffi library: %s (prebuilt; no C++ compiler to rebuild)\n" % out)
+            return True
+        print("no C++ compiler available to build the FFI sample library",
+              file=sys.stderr)
+        return False
+    cmd = [cc, "-std=c++17", "-O2", "-shared"]
+    if sys.platform != "win32":
+        cmd.append("-fPIC")
+    cmd += [str(ROOT / "native" / "ffi_sample.cpp"), "-o", str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout, r.stderr, sep="\n", file=sys.stderr)
+        return False
+    print("ffi library: %s (built with %s)\n" % (out, cc))
+    return True
+
+
+def build_with_compiler():
+    cc = shutil.which("g++") or shutil.which("clang++")
+    if not cc:
+        print("no C++17 compiler found (g++ / clang++)", file=sys.stderr)
+        return None
+    BUILD.mkdir(exist_ok=True)
+    out = BUILD / ("jms.exe" if sys.platform == "win32" else "jms")
+    sources = ["jdk/assembler.cpp", "jdk/lexer.cpp", "jdk/parser.cpp",
+               "jdk/codegen.cpp", "jer/runtime.cpp", "jer/ffi.cpp",
+               "jer/native.cpp", "cli/main.cpp"]
+    libffi_root = ROOT / "third_party" / "mingw64"
+    vendored = (libffi_root / "include" / "ffi.h").is_file()
+    cmd = [cc, "-std=c++17", "-O2", "-Wall", "-Wextra", "-I", str(ROOT)]
+    if vendored:
+        cmd += ["-I", str(libffi_root / "include")]
+    cmd += [str(ROOT / s) for s in sources]
+    if sys.platform == "win32" and (libffi_root / "lib" / "libffi.dll.a").is_file():
+        cmd.append(str(libffi_root / "lib" / "libffi.dll.a"))
+    else:
+        cmd.append("-lffi")
+    cmd += ["-o", str(out)]
+    if sys.platform != "win32":
+        cmd.append("-ldl")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout, r.stderr, sep="\n", file=sys.stderr)
+        return None
+    print("built with: " + cc)
+    return out
+
+
+def run_ffi_guards():
+    for name, src, needle, phase in FFI_GUARDS:
+        tag = name.replace(" ", "_")
+        msa = BUILD / ("_guard_%s.msa" % tag)
+        msrt = BUILD / ("_guard_%s.msrt" % tag)
+        msa.write_text(src, encoding="utf-8")
+        needle = needle.lower()          # haystack is lowercased below
+        if phase == "build":
+            r = invoke(["build", str(msa), str(msrt)], expect_ok=False)
+            text = (r.stdout + r.stderr).lower()
+            if r.returncode == 0 or needle not in text:
+                raise AssertionError("%s build guard did not trigger:\n%s" % (name, text))
+            print("  %-24s OK  (%s, at build)" % (name, needle))
+            continue
+        invoke(["build", str(msa), str(msrt)])
+        r = invoke(["run", str(msrt)], expect_ok=False)
+        text = (r.stdout + r.stderr).lower()
+        if r.returncode == 0 or needle not in text:
+            raise AssertionError("%s guard did not trigger:\n%s" % (name, text))
+        print("  %-24s OK  (%s)" % (name, needle))
+    return len(FFI_GUARDS)
+
+
+def run_jms_guards():
+    for entry in JMS_GUARDS:
+        name, src, needle = entry[:3]
+        stage = entry[3] if len(entry) > 3 else "build"
+        needle = needle.lower()          # haystack is lowercased below
+        tag = name.replace(" ", "_")
+        path = BUILD / ("_jguard_%s.jms" % tag)
+        msrt = BUILD / ("_jguard_%s.msrt" % tag)
+        path.write_text(src, encoding="utf-8")
+        if stage == "run":
+            built = invoke(["build", str(path), str(msrt)], expect_ok=False)
+            if built.returncode != 0:
+                raise AssertionError("%s should compile://n%s" %
+                                     (name, built.stdout + built.stderr))
+        r = invoke(["run", str(msrt)] if stage == "run"
+                   else ["build", str(path), str(msrt)], expect_ok=False)
+        text = (r.stdout + r.stderr).lower()
+        if r.returncode == 0 or needle not in text:
+            raise AssertionError("%s .jms guard did not trigger://n%s" % (name, text))
+        print("  %-24s OK  (%s, at %s)" % (name, needle, stage))
+    return len(JMS_GUARDS)
+
+
+
+def run_inline_emitter_check():
+    """The JER translator inlines IDIV/MOD and CMP; if either falls back to the
+    3.3 service stub, the native track's step counter shows it. A straight-line
+    program with a division and a comparison must therefore report steps = 0."""
+    src = BUILD / "_inline_emitter.jms"
+    msrt = BUILD / "_inline_emitter.msrt"
+    src.write_text("int main() { int a = 7 / 3; int b = 7 % 3; "
+                   "if (a < b) { return 1; } return a + b; }\n",
+                   encoding="utf-8")
+    invoke(["build", str(src), str(msrt)])
+    out = invoke(["run", str(msrt), "--engine=native"]).stdout
+    steps = [ln for ln in out.splitlines() if ln.startswith("steps =")]
+    if not steps or steps[0].strip() != "steps = 0":
+        raise AssertionError("IDIV/MOD/CMP still call the service stub: %s"
+                             % (steps[0] if steps else out))
+    print("  inline DIV/MOD/CMP       OK  (0 service steps)")
+    return 1
+
+
+def run_inline_emitter_check():
+    """The JER translator inlines IDIV/MOD and CMP; if either falls back to the
+    3.3 service stub, the native track's step counter shows it. A straight-line
+    program with a division and a comparison must therefore report steps = 0."""
+    src = BUILD / "_inline_emitter.jms"
+    msrt = BUILD / "_inline_emitter.msrt"
+    src.write_text("int main() { int a = 7 / 3; int b = 7 % 3; "
+                   "if (a < b) { return 1; } return a + b; }\n",
+                   encoding="utf-8")
+    invoke(["build", str(src), str(msrt)])
+    out = invoke(["run", str(msrt), "--engine=native"]).stdout
+    steps = [ln for ln in out.splitlines() if ln.startswith("steps =")]
+    if not steps or steps[0].strip() != "steps = 0":
+        raise AssertionError("IDIV/MOD/CMP still call the service stub: %s"
+                             % (steps[0] if steps else out))
+    print("  inline DIV/MOD/CMP       OK  (0 service steps)")
+    return 1
+
+
+def run_entry_check():
+    """Symbol reference 3.2: several @entry methods, @main(priority=N) orders
+    them, and `--entry=<name>` selects one at run time."""
+    msrt = BUILD / "lang_entries.msrt"
+    want = {"low": 1, "high": 7, "third": 42}
+    for name, expect in want.items():
+        out = invoke(["run", str(msrt), "--entry=" + name]).stdout
+        got = re.search(r"result\s*=\s*(-?\d+)", out)
+        if not got or int(got.group(1)) != expect:
+            raise AssertionError("@entry %s: expected %d, got %s"
+                                 % (name, expect, out.strip()))
+    bad = invoke(["run", str(msrt), "--entry=missing"], expect_ok=False)
+    if bad.returncode == 0:
+        raise AssertionError("--entry=missing should fail")
+    print("  @entry selection         OK  (low=1 high=7 third=42)")
+    return 1
+
+
+def skip_examples():
+    """Examples that need a build artifact (a linked module): their own stage
+    drives them, the plain compile-and-run sweep must not touch them."""
+    return {"lang_mdll_main.jms", "lang_mdll_generic_main.jms"}
+
+
+def run_typename_check():
+    """$typename aliases (including chains) and the unknown-label warning."""
+    src = BUILD / "_typename.jms"
+    img = BUILD / "_typename.msrt"
+    src.write_text(
+        "$typename number = int;\n"
+        "$typename counter = number;\n"
+        "counter plus1(counter a) { return a + 1; }\n"
+        "@entry class T { @main int main() { return plus1(41); } };\n",
+        encoding="utf-8")
+    invoke(["build", str(src), str(img)])
+    got = invoke(["run", str(img)]).stdout
+    if "result = 42" not in got:
+        raise AssertionError("$typename chain failed: %s" % got)
+
+    bad = BUILD / "_unknown_label.jms"
+    bad.write_text("@entri\nclass X { @main int main() { return 3; } };\n",
+                   encoding="utf-8")
+    r = invoke(["build", str(bad), str(BUILD / "_unknown_label.msrt")])
+    if "unknown logic label" not in (r.stdout + r.stderr):
+        raise AssertionError("a misspelt label must warn: %s"
+                             % (r.stdout + r.stderr))
+    src.unlink(missing_ok=True)
+    bad.unlink(missing_ok=True)
+    print("  $typename aliases        OK  (chain resolves, label warning)")
+    return 1
+
+
+def run_change_v2_check():
+    """change v2: a root object dispatches to a child change through a writable
+    slot; $load installs it, $unload falls back to the root's own behaviour.
+    Both example files also run in the plain sweep, so this only adds the
+    cross-engine comparison."""
+    for name, expect in (("lang_change_v2", "result = 110"),
+                         ("lang_change_error", "result = 20110")):
+        img = BUILD / (name + ".msrt")
+        invoke(["build", str(EXAMPLES / (name + ".jms")), str(img)])
+        got = invoke(["run", str(img)]).stdout
+        if expect not in got:
+            raise AssertionError("%s: %s" % (name, got))
+        nat = invoke(["run", str(img), "--engine=native"]).stdout
+        tpl = invoke(["run", str(img), "--engine=template"]).stdout
+        if expect not in nat or expect not in tpl:
+            raise AssertionError("%s differs across engines: %s / %s"
+                                 % (name, nat, tpl))
+    # Second layer of the two-layer check: a slot bound to a parameter of a
+    # different type must be rejected at compile time.
+    bad = BUILD / "_change_bind_type.jms"
+    bad.write_text(
+        "@root::change\nclass D {\n  slot:\n  int amount;\n  @main\n"
+        "  int result() { return run_change(); }\n};\n"
+        "@change\nint hit(str s) { return 1; } ~> [D, {s: amount}, \"v2\"];\n"
+        "@entry class M { @main int main() { $load(D, \"v2\"); return D(1); } };\n",
+        encoding="utf-8")
+    r = invoke(["build", str(bad), str(BUILD / "_change_bind_type.msrt")],
+               expect_ok=False)
+    if "binds 'amount' (int) to parameter 's' (str)" not in (r.stdout + r.stderr):
+        raise AssertionError("slot/parameter type mismatch not rejected: %s"
+                             % (r.stdout + r.stderr))
+    bad.unlink(missing_ok=True)
+    print("  change v2 dispatch       OK  (slot + load/unload, both engines)")
+    print("  slot/param type check    OK  (second layer enforced)")
+    print("  error() fallback         OK  (zero-slot lands on the root body)")
+    return 2
+
+
+def run_libformat_check():
+    """Library format rules: no entry required, version requirement enforced,
+    and a library's @edit hook still applies once linked into a program."""
+    d = BUILD / "libfmt"
+    d.mkdir(exist_ok=True)
+
+    # 1. A library needs no `main` at all.
+    (d / "plain.jms").write_text("int twice(int x) { return x * 2; }\n",
+                                 encoding="utf-8")
+    invoke(["build", str(d / "plain.jms"), str(d / "plain.mdll"), "--lib"])
+    (d / "use.jms").write_text(
+        "$import <plain.mdll>\n"
+        "@entry class P { @main int main() { return twice(21); } }\n",
+        encoding="utf-8")
+    invoke(["build", str(d / "use.jms"), str(d / "use.msrt")])
+    got = invoke(["run", str(d / "use.msrt")]).stdout
+    if "result = 42" not in got:
+        raise AssertionError("a library without main did not work: %s" % got)
+
+    # 2. A module that asks for a newer image is refused at load time.
+    invoke(["build", str(d / "plain.jms"), str(d / "future.mdll"), "--lib",
+            "--requires-jms=99"])
+    r = invoke(["dump", str(d / "future.mdll")], expect_ok=False)
+    if "requires JMS image v99" not in (r.stdout + r.stderr):
+        raise AssertionError("a too-new module was accepted: %s"
+                             % (r.stdout + r.stderr))
+
+    # 3. A hook declared inside a library applies after linking.
+    (d / "hk.jms").write_text(
+        "@edit\nvoid init_program() { } ~> [$Core::SystemMainWindow::init_program,"
+        " #ifdef(___windows___)];\n", encoding="utf-8")
+    invoke(["build", str(d / "hk.jms"), str(d / "hk.mdll"), "--lib"])
+    (d / "usehk.jms").write_text(
+        "$import <hk.mdll>\n"
+        "@entry class H { @main int main() { return 5; } }\n", encoding="utf-8")
+    invoke(["build", str(d / "usehk.jms"), str(d / "usehk.msrt")])
+    out = invoke(["run", str(d / "usehk.msrt"), "--hooks"]).stdout
+    if "init_program: applied" not in out:
+        raise AssertionError("a library hook did not apply: %s" % out)
+    print("  library format rules     OK  (no entry, version gate, hook applies)")
+    return 1
+
+
+def run_depgraph_check():
+    """Dependency graphs: transitive deps, recursion inside a library, generic
+    across two levels, and a name provided by two modules (refused at build)."""
+    d = BUILD / "depgraph"
+    d.mkdir(exist_ok=True)
+
+    def w(name, text):
+        (d / name).write_text(text, encoding="utf-8")
+
+    def b(src, out, lib=False):
+        args = ["build", str(d / src), str(d / out)]
+        if lib:
+            args.append("--lib")
+        invoke(args)
+
+    w("base.jms", "@entry class B0 { @main int main() { return 0; } }\n"
+                 "int base_val() { return 10; }\n")
+    w("mid.jms", "$import <base.mdll>\n"
+                "@entry class M0 { @main int main() { return 0; } }\n"
+                "int mid_val() { return base_val() + 5; }\n")
+    w("top.jms", "$import <mid.mdll>\n"
+                "@entry class T0 { @main int main() { return mid_val() * 2; } }\n")
+    b("base.jms", "base.mdll", True)
+    b("mid.jms", "mid.mdll", True)
+    b("top.jms", "top.msrt")
+    got = invoke(["run", str(d / "top.msrt")]).stdout
+    if "result = 30" not in got:
+        raise AssertionError("transitive dependency failed: %s" % got)
+
+    # A library calling itself recursively.
+    w("rec.jms", "@entry class R0 { @main int main() { return 0; } }\n"
+                "int fact(int n) { if (n <= 1) { return 1; } return n * fact(n - 1); }\n")
+    w("userec.jms", "$import <rec.mdll>\n"
+                   "@entry class U0 { @main int main() { return fact(5); } }\n")
+    b("rec.jms", "rec.mdll", True)
+    b("userec.jms", "userec.msrt")
+    got = invoke(["run", str(d / "userec.msrt")]).stdout
+    if "result = 120" not in got:
+        raise AssertionError("cross-module recursion failed: %s" % got)
+
+    # Generic used one level down (program -> mid -> base).
+    w("gbase.jms", "@instantiate(int)\n@templete class GB0 { T id(T a) { return a; } }"
+                   " ~> [typename T];\n@entry class GB1 { @main int main() { return 0; } }\n")
+    w("gmid.jms", "$import <gbase.mdll>\n"
+                 "@entry class GM0 { @main int main() { return 0; } }\n"
+                 "int use_id() { return id(7) + 1; }\n")
+    w("gtop.jms", "$import <gmid.mdll>\n"
+                 "@entry class GT0 { @main int main() { return use_id() * 3; } }\n")
+    b("gbase.jms", "gbase.mdll", True)
+    b("gmid.jms", "gmid.mdll", True)
+    b("gtop.jms", "gtop.msrt")
+    got = invoke(["run", str(d / "gtop.msrt")]).stdout
+    if "result = 24" not in got:
+        raise AssertionError("generic across two levels failed: %s" % got)
+
+    # The same name from two different modules must be refused when building.
+    w("dup1.jms", "@entry class D1 { @main int main() { return 0; } }\n"
+                 "int helper(int x) { return x + 1; }\n")
+    w("dup2.jms", "@entry class D2 { @main int main() { return 0; } }\n"
+                 "int helper(int x) { return x + 2; }\n")
+    w("usedup.jms", "$import <dup1.mdll>\n$import <dup2.mdll>\n"
+                   "@entry class DU { @main int main() { return helper(1); } }\n")
+    b("dup1.jms", "dup1.mdll", True)
+    b("dup2.jms", "dup2.mdll", True)
+    r = invoke(["build", str(d / "usedup.jms"), str(d / "usedup.msrt")], expect_ok=False)
+    if r.returncode == 0 or "is provided by both" not in (r.stdout + r.stderr):
+        raise AssertionError("a name from two modules must be refused: %s"
+                             % (r.stdout + r.stderr))
+    print("  dependency graph         OK  (transitive, recursion, generic, dup refused)")
+    return 1
+
+
+def run_autolink_check():
+    """`jms run` links a program's $import modules itself; no explicit link."""
+    lib = BUILD / "autolink_lib.mdll"
+    client = BUILD / "autolink_app.msrt"
+    lib_src = BUILD / "autolink_lib.jms"
+    lib_src.write_text(
+        "@entry class L { @main int main() { return 0; } }\n"
+        "int twice2(int x) { return x * 2; }\n", encoding="utf-8")
+    invoke(["build", str(lib_src), str(lib), "--lib"])
+    cli_src = BUILD / "_autolink_client.jms"   # next to the library
+    cli_src.write_text(
+        "$import <autolink_lib.mdll>\n"
+        "@entry class A { @main int main() { return twice2(21); } }\n",
+        encoding="utf-8")
+    invoke(["build", str(cli_src), str(client)])
+    cli_src.unlink(missing_ok=True)
+
+    got = invoke(["run", str(client)]).stdout
+    if "result = 42" not in got:
+        raise AssertionError("autolink did not resolve the module: %s" % got)
+    off = invoke(["run", str(client)], expect_ok=False,
+                 env={"JMS_NO_AUTOLINK": "1"})
+    if off.returncode == 0:
+        raise AssertionError("JMS_NO_AUTOLINK did not disable autolink")
+    lib.rename(lib.with_suffix(".hidden"))
+    try:
+        miss = invoke(["run", str(client)], expect_ok=False)
+        if "cannot find module" not in (miss.stdout + miss.stderr):
+            raise AssertionError("a missing module must be reported: %s"
+                                 % (miss.stdout + miss.stderr))
+    finally:
+        lib.with_suffix(".hidden").rename(lib)
+    print("  autolink                 OK  (module pulled in at run time)")
+    return 1
+
+
+def run_mdll_generic_check():
+    """A generic library ships the bindings it declares; the client picks one by
+    argument type, and a missing binding is a compile error, not a link crash."""
+    lib = EXAMPLES / "lang_mdll_generic_lib.mdll"
+    client = BUILD / "lang_mdll_generic_main.msrt"
+    app = BUILD / "lang_mdll_generic_app.msrt"
+    invoke(["build", str(EXAMPLES / "lang_mdll_generic_lib.jms"), str(lib), "--lib"])
+    dump = invoke(["dump", str(lib)]).stdout
+    if "id$int" not in dump or "id$str" not in dump:
+        raise AssertionError("@instantiate did not emit both bindings: %s" % dump)
+    invoke(["build", str(EXAMPLES / "lang_mdll_generic_main.jms"), str(client)])
+    invoke(["link", str(client), str(lib), "-o", str(app)])
+    got = invoke(["run", str(app)]).stdout
+    if "result = 12" not in got:
+        raise AssertionError("generic call across modules gave %s" % got)
+    bad = BUILD / "lang_mdll_generic_bad.msrt"
+    # The negative case must sit next to the library so `$import` resolves.
+    bad_src = EXAMPLES / "_bad_generic.jms"
+    bad_src.write_text(
+        "$import <lang_mdll_generic_lib.mdll>\n"
+        "@entry class X { @main int main() { return id(2.5); } }\n",
+        encoding="utf-8")
+    r = invoke(["build", str(bad_src), str(bad)], expect_ok=False)
+    bad_src.unlink(missing_ok=True)
+    if r.returncode == 0 or "no instance 'id$f64'" not in (r.stdout + r.stderr):
+        raise AssertionError("a missing binding must be reported at compile time")
+    lib.unlink(missing_ok=True)
+    print("  mdll generic bindings    OK  (id$int/id$str shipped, f64 refused)")
+    return 1
+
+
+def run_mdll_check():
+    """mdll: build a library, compile a client against its signature table,
+    link the two, and run the result. Also: a signature mismatch must fail."""
+    # The library sits next to the client so `$import <name>` resolves the same
+    # way `$include` does; it is a build artifact, removed at the end.
+    lib = EXAMPLES / "lang_mdll_lib.msrt"
+    app = BUILD / "lang_mdll_app.msrt"
+    invoke(["build", str(EXAMPLES / "lang_mdll_lib.jms"), str(lib)])
+    invoke(["build", str(EXAMPLES / "lang_mdll_main.jms"), str(BUILD / "lang_mdll_main.msrt")])
+    out = invoke(["link", str(BUILD / "lang_mdll_main.msrt"), str(lib), "-o", str(app)]).stdout
+    if "linked 2 module(s)" not in out:
+        raise AssertionError("link did not report two modules: %s" % out)
+    got = invoke(["run", str(app)])
+    if "result = 63" not in got.stdout:
+        raise AssertionError("linked program gave %s" % got.stdout)
+    # Same name, wrong signature: the linker must refuse.
+    bad = BUILD / "lang_mdll_bad.msrt"
+    (BUILD / "bad_sig.jms").write_text(
+        "$import <lang_mdll_lib.msrt>\n"
+        "@entry class B { @main int main() { return triple(1, 2); } }\n",
+        encoding="utf-8")
+    r = invoke(["build", str(BUILD / "bad_sig.jms"), str(bad)], expect_ok=False)
+    if r.returncode == 0 or "expects 1 arguments" not in (r.stdout + r.stderr):
+        raise AssertionError("a wrong arity against an import must be rejected")
+    lib.unlink(missing_ok=True)
+    print("  mdll import/link         OK  (virtual index resolved, sig checked)")
+    return 1
+
+
+def run_abi_check():
+    """v4 image: every symbol carries a signature, template bodies appear as
+    holes, and @logic bindings travel with the module (link-time dictionary)."""
+    img = BUILD / "lang_template.msrt"
+    out = invoke(["dump", str(img)]).stdout
+    if "holes=" not in out or "@tmpl:box::pick" not in out:
+        raise AssertionError("template body is not recorded as a hole: %s" % out)
+    if "exported=" not in out:
+        raise AssertionError("no export information in the image")
+    logic = invoke(["dump", str(BUILD / "lang_str_logic.msrt")]).stdout
+    for op in ("+", "==", "<", ">"):
+        if ("%s@str->" % op) not in logic:
+            raise AssertionError("logic binding %s missing from the image" % op)
+    # Identical code folding: two names, one body.
+    fold = invoke(["dump", str(BUILD / "lang_fold.msrt")]).stdout
+    if "same$int@1" not in fold or "id$int@1" not in fold:
+        raise AssertionError("identical instances were not folded: %s" % fold)
+    if "funcs=2" not in fold:
+        raise AssertionError("folding did not shrink the function table: %s" % fold)
+    # v6: string literals live in the data section, referenced by offset.
+    io_img = invoke(["dump", str(BUILD / "lang_io.msrt")]).stdout
+    if "STR_LIT" not in io_img:
+        raise AssertionError("string literals are not using the data section: %s" % io_img)
+    if "flags=0xd80" not in io_img:
+        raise AssertionError("data/export sections missing from the header: %s" % io_img)
+    # v6: string literals live in the data section, referenced by offset.
+    io_img = invoke(["dump", str(BUILD / "lang_io.msrt")]).stdout
+    if "STR_LIT" not in io_img:
+        raise AssertionError("string literals are not using the data section: %s" % io_img)
+    if "flags=0xd80" not in io_img:
+        raise AssertionError("data/export sections missing from the header: %s" % io_img)
+    print("  v4 sigs/exports/holes    OK  (holes + logic dictionary in image)")
+    print("  v6 data section          OK  (STR_LIT offsets, no inline bytes)")
+    print("  folded instance          OK  (same$int and id$int share body 1)")
+    return 1
+
+
+def run_hook_check():
+    """@edit/@add conditions are a RUNTIME decision: the same image applies or
+    skips a patch depending on the symbols the host defines."""
+    msrt = BUILD / "lang_hooks.msrt"
+    out = invoke(["run", str(msrt), "--hooks"]).stdout
+    if "init_program: applied" not in out:
+        raise AssertionError("@edit was not applied: %s" % out)
+    if "@add" not in out or "applied" not in out.split("@add")[1]:
+        raise AssertionError("@add was not applied on this host: %s" % out)
+    low = invoke(["run", str(msrt), "--hooks",
+                  "--define=___windows___=6"]).stdout
+    if "skipped" not in low.split("@add")[1]:
+        raise AssertionError("--define did not skip the versioned @add: %s" % low)
+    print("  @edit/@add conditions    OK  (applied on host, skipped at 6)")
+    return 1
+
+
+def run_args_check():
+    """argc()/argv(i) come from the runner, and --exit-with-result turns main's
+    value into the process exit code."""
+    msrt = BUILD / "lang_argv.msrt"
+    out = invoke(["run", str(msrt), "--", "alpha", "beta"]).stdout
+    if "argc=2" not in out or "alpha" not in out or "beta" not in out:
+        raise AssertionError("argv not passed through: %s" % out)
+    rc = subprocess.run([str(BIN), "run", str(msrt), "--exit-with-result",
+                         "--", "alpha", "beta"], capture_output=True)
+    if rc.returncode != 2:
+        raise AssertionError("--exit-with-result gave %d, want 2" % rc.returncode)
+    print("  argc/argv + exit code    OK  (alpha beta, exit=2)")
+    return 1
+
+
+def run_multicore_check():
+    """Concurrent engines: N threads, one JER each, same image. Proves the
+    runtime stays fully multicore (per-instance register file/frames/pool) and
+    that nothing in the engine depends on thread affinity."""
+    for name in ("core_calls", "lang_mpit"):
+        msrt = BUILD / (name + ".msrt")
+        out = invoke(["stress", str(msrt), "--threads=6", "--iters=5"]).stdout
+        if "failures=0" not in out:
+            raise AssertionError("multicore run of %s diverged: %s" % (name, out))
+    print("  multicore (6 threads)    OK  (one engine per thread, results equal)")
+    return 1
+
+
+
+
+def run_diag_catalogue_check():
+    """jdk/diag.h is the authority; docs/ERRORS.md must match it both ways and
+    every declared code must actually be thrown somewhere."""
+    import re as _re
+    root = ROOT
+    header = (root / "jdk" / "diag.h").read_text(encoding="utf-8")
+    doc = (root / "docs" / "ERRORS.md").read_text(encoding="utf-8")
+    declared = dict(_re.findall(
+        r'inline constexpr const char\* (k\w+)\s*=\s*"(E\d{4})"', header))
+    documented = set(_re.findall(r'`(E\d{4})`', doc))
+    if set(declared.values()) != documented:
+        missing = sorted(set(declared.values()) - documented)
+        extra = sorted(documented - set(declared.values()))
+        raise AssertionError("docs/ERRORS.md mismatch: undocumented=%s unknown=%s"
+                             % (missing, extra))
+    sources = "".join((root / "jdk" / f).read_text(encoding="utf-8")
+                      for f in ("lexer.cpp", "parser.cpp", "codegen.cpp"))
+    unused = [name for name in declared if ("ec::" + name) not in sources]
+    if unused:
+        raise AssertionError("error codes declared but never thrown: %s" % unused)
+    print("  diagnostics catalogue    OK  (%d codes, header == docs)"
+          % len(declared))
+    return 1
+
+
+def run_stage2_ir_checks():
+    """Assert that the .jms front end really emits the mechanisms claimed by
+    the whitepaper: explicit spills (2.7) and short-circuit folding (6.5)."""
+    checks = [
+        ("core_spill.msrt", ["SPILL", "RELOAD"]),
+        ("core_logic.msrt", ["CMP", "BRANCH_FALSE", "BRANCH_TRUE", "XOR"]),
+        ("core_calls.msrt", ["CALL", "SPILL", "RELOAD"]),
+    ]
+    for name, needles in checks:
+        dumped = invoke(["dump", str(BUILD / name)]).stdout
+        missing = [n for n in needles if n not in dumped]
+        if missing:
+            raise AssertionError("%s is missing IR opcodes %s" % (name, missing))
+        print("  %-24s OK  (%s)" % ("IR shape " + name.split(".")[0],
+                                    ",".join(needles)))
+    return len(checks)
+
+
+def run_c8_allocator_check():
+    """Whitepaper 2.7: C=8 with a compile-time linear-scan allocator. A deeply
+    nested expression must succeed by emitting EXPLICIT SPILL/RELOAD, use no
+    slot >= C, and produce the same result on both execution tracks."""
+    src = ("int main() {\n"
+           "    return 1 + (2 + (3 + (4 + (5 + (6 + (7 + (8 + (9 + (10 + 11)))))))));\n"
+           "}\n")
+    path = BUILD / "_c8_deep.jms"
+    msrt = BUILD / "_c8_deep.msrt"
+    path.write_text(src, encoding="utf-8")
+    invoke(["build", str(path), str(msrt)])
+    for eng in ("native", "template"):
+        out = invoke(["run", str(msrt), "--engine=" + eng]).stdout
+        if "result = 66" not in out:
+            raise AssertionError("deep expression on %s track: %s" % (eng, out))
+    dumped = invoke(["dump", str(msrt)]).stdout
+    if "regs=8" not in dumped:
+        raise AssertionError("reg_count is not the public budget C=8")
+    if not re.search(r"\bSPILL\b", dumped) or not re.search(r"\bRELOAD\b", dumped):
+        raise AssertionError("allocator did not emit explicit spills")
+    high = re.findall(r"\br(?:[89]|1[0-5])\b", dumped)
+    if high:
+        raise AssertionError("IR uses slots >= C: %s" % sorted(set(high)))
+    print("  %-24s OK  (C=8, explicit spill, slots < 8)" % "2.7 allocator")
+    return 1
+
+
+def run_dual_track_checks():
+    """Whitespaper 3.5/3.7/INV-1: translated machine code and the template
+    stub must return the same value for every function the translator can
+    emit; the machine-code hash must be stable across repeated loads."""
+    native_runs = 0
+    hash_pairs = []
+    # Examples that need a build artifact (a linked module) are driven by their
+    # own stage, not by the plain compile-and-run sweep.
+    skip = {"lang_mdll_main.jms", "lang_mdll_generic_main.jms"}
+    for src in sorted(list(EXAMPLES.glob("*.msa")) + list(EXAMPLES.glob("*.jms"))):
+        if src.name in skip:
+            continue
+        msrt = BUILD / (src.stem + ".msrt")
+        # A successful --engine=native run means the entry function is on
+        # TRACK_TRANSLATED; otherwise it must report TRACK_UNRESOLVED.
+        text = src.read_text(encoding="utf-8")
+        feeds = re.findall(r"^(?:;|//)\s*EXPECT_STDIN[:\s]+(.*)$", text, re.M)
+        native = invoke(["run", str(msrt), "--engine=native"], expect_ok=False,
+                        stdin="".join(l + "\n" for l in feeds))
+        if native.returncode != 0:
+            # TRACK_UNRESOLVED: the template stub is the only valid track.
+            if "TRACK_UNRESOLVED" not in (native.stdout + native.stderr):
+                raise AssertionError("%s: unexpected native failure:\n%s" %
+                                     (src.name, native.stdout + native.stderr))
+            continue
+        if "engine = native" not in native.stdout:
+            raise AssertionError("%s: native engine not reported" % src.name)
+        template = invoke(["run", str(msrt), "--engine=template"],
+                          stdin="".join(l + "\n" for l in feeds))
+        n = re.search(r"result\s*=\s*(-?\d+)", native.stdout)
+        t = re.search(r"result\s*=\s*(-?\d+)", template.stdout)
+        if not n or not t or n.group(1) != t.group(1):
+            raise AssertionError("%s: dual-track mismatch native=%s template=%s" %
+                                 (src.name, n.group(1) if n else "?",
+                                  t.group(1) if t else "?"))
+        h = re.search(r"code_hash\s*=\s*(0x[0-9a-fA-F]+)", native.stdout)
+        if not h:
+            raise AssertionError("%s: native code hash missing" % src.name)
+        again = invoke(["run", str(msrt), "--engine=native"])
+        if h.group(1) not in again.stdout:
+            raise AssertionError("%s: INV-1 code hash changed" % src.name)
+        hash_pairs.append((src.name, h.group(1)))
+        native_runs += 1
+    if native_runs == 0:
+        raise AssertionError("no function was translated; framework regression")
+    print("  %-24s OK  (%d/%d examples on the native track)" %
+          ("dual-track equivalence", native_runs,
+           len([x for x in (list(EXAMPLES.glob("*.msa")) + list(EXAMPLES.glob("*.jms")))
+                if x.name not in skip_examples()])))
+    for name, h in hash_pairs:
+        print("      %-22s %s" % (name, h))
+    return 1
+
+
+def run_ump_integrity_check():
+    """3.6 / appendix B.2: a corrupted cache entry must be discarded and
+    regenerated, never executed (checksum is one of the five hit conditions)."""
+    ump_dir = BIN.parent / "ump"
+    ump_dir.mkdir(parents=True, exist_ok=True)
+    for stale in ump_dir.glob("*.ump"):
+        stale.unlink()                     # make the arith entry unambiguous
+    invoke(["native", str(BUILD / "arith.msrt")])
+    files = sorted(ump_dir.glob("*.ump"))
+    if not files:
+        raise AssertionError("no .ump cache was produced")
+    path = files[0]
+    original = path.read_bytes()
+    if len(original) <= 40:
+        raise AssertionError(".ump file is shorter than its 40-byte header")
+    corrupted = bytearray(original)
+    corrupted[40] ^= 0xFF          # flip a byte in code[] (checksum mismatch)
+    path.write_bytes(corrupted)
+    try:
+        r = invoke(["run", str(BUILD / "arith.msrt"), "--engine=native"],
+                   expect_ok=False)
+        rewritten = path.read_bytes()
+    finally:
+        path.write_bytes(original)
+    if r.returncode != 0:
+        raise AssertionError("corrupted .ump was not discarded:\n%s" %
+                             (r.stdout + r.stderr))
+    if rewritten == bytes(corrupted):
+        raise AssertionError("corrupted .ump was not regenerated")
+    print("  %-24s OK  (checksum miss -> deterministic retranslate)" %
+          ".ump integrity")
+    return 1
+
+
+def run_inv1_platform_check():
+    """3.4 / appendix B.3: the platform descriptor is deterministic and the
+    common register budget is C=8 (whitepaper 2.7)."""
+    info = invoke(["native", str(BUILD / "arith.msrt")]).stdout
+    for token in ("budget=8", "platform=x86-64/win64", "fp=", "code_hash=0x"):
+        if token not in info:
+            raise AssertionError("platform descriptor missing %s:\n%s" % (token, info))
+    again = invoke(["native", str(BUILD / "arith.msrt")]).stdout
+    if info != again:
+        raise AssertionError("INV-1: two translations produced different output")
+    print("  %-24s OK  (C=8, deterministic descriptor)" % "INV-1 platform")
+    return 1
+
+
+def run_inline_call_check():
+    """3.3: cross-function CALL must be real machine code (rel32 in one code
+    page), not a service-stub transition. Recursion exercises frame layers."""
+    msrt = BUILD / "core_calls.msrt"
+    info = invoke(["native", str(msrt)]).stdout
+    if "inline_calls=0" in info or "calls=" not in info:
+        raise AssertionError("CALL was not emitted inline://n" + info)
+    out = invoke(["run", str(msrt), "--engine=native"]).stdout
+    if "result = 120" not in out:
+        raise AssertionError("recursive inline CALL returned wrongly: " + out)
+    print("  %-24s OK  (rel32 calls + frame layers)" % "3.3 inline CALL")
+    return 1
+
+
+def run_useffi_conformance_check():
+    """Whitepaper 10.1 / 10.4: #useFFI source declarations must reach the
+    .msrt tables, and a callback with a target must be materialised as a
+    STATIC thunk at load time (not on first IR_FFI_CLOSURE)."""
+    msrt = BUILD / "ffi_source.msrt"
+    built = invoke(["build", str(EXAMPLES / "ffi_source.jms"),
+                    str(BUILD / "_useffi_check.msrt")]).stdout
+    for token in ("ffi_syms=2", "ffi_fields=1", "ffi_structs=1", "ffi_callbacks=1"):
+        if token not in built:
+            raise AssertionError("#useFFI declaration missing from image: " + token)
+    info = invoke(["native", str(msrt)]).stdout
+    if "static_thunks=1" not in info:
+        raise AssertionError("10.4 load-time static thunk was not prepared:\n" + info)
+    print("  %-24s OK  (declarations + load-time thunk)" % "10.1/10.4 #useFFI")
+    return 1
+
+
+def run_platform_rejection_check():
+    """Whitepaper 3.4: descriptors exist for x86-64/Win64, x86-64/SysV,
+    ARM64 and RISC-V, but only the first has an instruction selector. A
+    backend without an emitter must stay explicitly TRACK_UNRESOLVED (3.7)
+    instead of silently running x86-64 code under a different fingerprint."""
+    msrt = BUILD / "arith.msrt"
+    # SysV now HAS an emitter: it must translate, but can only be EXECUTED on
+    # a real SysV host (remote Linux CI via JMS_PLATFORM=sysv). Here we only
+    # assert the translation side so Windows stays host-agnostic.
+    sysv = invoke(["native", str(msrt), "--platform=sysv"]).stdout
+    if "unresolved=0" not in sysv or "code_hash=0x" not in sysv:
+        raise AssertionError("sysv descriptor has no emitter:\n" + sysv)
+    for name in ("arm64", "riscv"):
+        info = invoke(["native", str(msrt), "--platform=" + name]).stdout
+        if "unresolved=" not in info or "unresolved=0" in info:
+            raise AssertionError("%s descriptor did not keep functions UNRESOLVED:\n%s"
+                                 % (name, info))
+        forced = invoke(["run", str(msrt), "--engine=native",
+                         "--platform=" + name], expect_ok=False)
+        text = forced.stdout + forced.stderr
+        if forced.returncode == 0 or "TRACK_UNRESOLVED" not in text:
+            raise AssertionError("%s: native engine must refuse TRACK_UNRESOLVED" % name)
+        template = invoke(["run", str(msrt), "--engine=template",
+                           "--platform=" + name]).stdout
+        if "result = 42" not in template:
+            raise AssertionError("%s: template stub broken: %s" % (name, template))
+    print("  %-24s OK  (SysV emit + 2 explicit UNRESOLVED)" % "3.4 backends")
+    return 1
+
+
+def run_spec_conformance_checks():
+    """Whitepaper 2.8 / 4.6 / INV-2 must be observable, not just asserted in
+    prose: RS_RUNTIME tags stay out of the IR, and selftest exercises the
+    dispatch-slot, six-level-pool and image-immutability guards."""
+    dumped = invoke(["dump", str(BUILD / "spec_slot.msrt")]).stdout
+    needles = ["runtime_slots=1", "stage=RUNTIME", "never patched into IR"]
+    missing = [n for n in needles if n not in dumped]
+    if missing:
+        raise AssertionError("4.6 slot binding not visible in dump: %s" % missing)
+    if not re.search(r"DISPATCH[^\n]*imm=0\b", dumped):
+        raise AssertionError("an RS_RUNTIME placeholder was patched into the IR")
+    print("  %-24s OK  (no IR patch, slot bound)" % "2.8/4.6 RS_RUNTIME")
+
+    smoke = invoke(["selftest"]).stdout
+    for token in ("4.6 slots", "5.1 pool", "INV-2 image guard"):
+        if token not in smoke:
+            raise AssertionError("selftest no longer asserts %s" % token)
+    print("  %-24s OK  (C++ protocol assertions)" % "4.6/5.1/INV-2 selftest")
+    return 2
+
+
+def run_dlopen_candidate_check():
+    """A library name that already carries its platform extension must not
+    gain a second one (foo.dll -> foo.dll.dll). os_dlopen now reports every
+    attempted path, so the candidate list is observable."""
+    suffix = platform_suffix()
+    src = """.abi c jms_ghost_lib%s
+.ffi c foo i64()
+.func main
+entry
+  FFI_CALL r0, 0, foo
+  RET r0
+.end
+""" % suffix
+    msa = BUILD / "_check_dlopen.msa"
+    msrt = BUILD / "_check_dlopen.msrt"
+    msa.write_text(src, encoding="utf-8")
+    invoke(["build", str(msa), str(msrt)])
+    r = invoke(["run", str(msrt)], expect_ok=False)
+    text = r.stdout + r.stderr
+    if r.returncode == 0 or "cannot open abi library" not in text.lower():
+        raise AssertionError("missing-library diagnostic changed:\n%s" % text)
+    if "tried:" not in text.lower():
+        raise AssertionError("os_dlopen did not report its candidates:\n%s" % text)
+    if (suffix + suffix) in text.lower():
+        raise AssertionError("os_dlopen appended a duplicate suffix:\n%s" % text)
+    print("  %-24s OK  (no duplicated library suffix)" % "dlopen candidates")
+    return 1
+
+
+def run_explicit_extension_check():
+    """A .abi library name WITH its platform extension must load normally."""
+    src = """.abi c %s
+.ffi c jms_live_count i64()
+.func main
+entry
+  FFI_CALL r0, 0, jms_live_count
+  MOV_IMM r1, 0
+  CMP r15, r0, r1
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end
+""" % ffi_lib_name()
+    msa = BUILD / "_check_explicit_ext.msa"
+    msrt = BUILD / "_check_explicit_ext.msrt"
+    msa.write_text(src, encoding="utf-8")
+    invoke(["build", str(msa), str(msrt)])
+    r = invoke(["run", str(msrt)])
+    if not re.search(r"result\s*=\s*1\b", r.stdout):
+        raise AssertionError("explicit-extension library did not load:\n%s" % r.stdout)
+    print("  %-24s OK  (library name with extension)" % "explicit extension")
+    return 1
+
+
+def invoke(args, expect_ok=True, stdin=None, env=None):
+    e = None
+    if env:
+        e = dict(os.environ)
+        e.update(env)
+    r = subprocess.run([str(BIN)] + args, capture_output=True, text=True,
+                       input=stdin, env=e)
+    if expect_ok and r.returncode != 0:
+        raise AssertionError(
+            "command failed: %s\n%s\n%s" % (args, r.stdout, r.stderr))
+    return r
+
+
+def main():
+    global BIN
+    ap = argparse.ArgumentParser(description="JMS end-to-end regression tests")
+    ap.add_argument("--bin", type=pathlib.Path, default=None,
+                    help="use this jms executable instead of auto-detection "
+                         "(e.g. the MSVC/CMake build output)")
+    args = ap.parse_args()
+
+    BIN = args.bin or find_binary() or build_with_compiler()
+    if not BIN:
+        return 1
+    if not BIN.is_file():
+        print("binary not found: %s" % BIN, file=sys.stderr)
+        return 1
+    print("binary: %s" % BIN)
+    BUILD.mkdir(exist_ok=True)
+    if not ensure_libffi_dll() or not ensure_ffi_library():
+        return 1
+
+    smoke = invoke(["selftest"])
+    print("  selftest                  OK  (%s)" % smoke.stdout.strip())
+
+    count = 0
+    sources = sorted(list(EXAMPLES.glob("*.msa")) + list(EXAMPLES.glob("*.jms")))
+    sources = [x for x in sources if x.name not in skip_examples()]
+    for src in sources:
+        text = src.read_text(encoding="utf-8")
+        # .msa uses ';' comments, .jms uses '//'.
+        m = re.search(r"^(?:;|//)\s*EXPECT\s+(-?\d+)", text, re.M)
+        if not m:
+            raise AssertionError("%s: missing EXPECT <n> comment" % src.name)
+        expect = int(m.group(1))
+        msrt = BUILD / (src.stem + ".msrt")
+
+        invoke(["build", str(src), str(msrt)])
+        dumped = invoke(["dump", str(msrt)])
+        if "verified" not in dumped.stdout:
+            raise AssertionError("%s: dump did not verify the image" % src.name)
+
+        # `EXPECT_STDIN <line>` lines feed the program's stdin in order.
+        feeds = re.findall(r"^(?:;|//)\s*EXPECT_STDIN[:\s]+(.*)$", text, re.M)
+        out = invoke(["run", str(msrt)], stdin="".join(l + "\n" for l in feeds))
+        # Optional output assertions: every `EXPECT_STDOUT <text>` must appear,
+        # in order, in what the program printed.
+        wants = re.findall(r"^(?:;|//)\s*EXPECT_STDOUT[:\s]+(.*)$", text, re.M)
+        pos = 0
+        for w in wants:
+            idx = out.stdout.find(w, pos)
+            if idx < 0:
+                raise AssertionError("%s: output lacks %r\n%s" %
+                                     (src.name, w, out.stdout))
+            pos = idx + len(w)
+        got = re.search(r"result\s*=\s*(-?\d+)", out.stdout)
+        if not got:
+            raise AssertionError("%s: no result line\n%s" % (src.name, out.stdout))
+        value = int(got.group(1))
+        if value != expect:
+            raise AssertionError("%s: expected %d, got %d" % (src.name, expect, value))
+        print("  %-24s result=%-8d OK" % (src.name, value))
+        count += 1
+
+    # --trace is a capability of the TRACK_UNRESOLVED template stub (3.7);
+    # translated code emits no instruction log by design.
+    traced = invoke(["run", str(BUILD / "loop.msrt"), "--trace",
+                     "--engine=template"])
+    if "MOV_IMM" not in traced.stdout or "ADD" not in traced.stdout:
+        raise AssertionError("--trace did not emit an instruction log")
+    print("  --trace                    OK  (template stub)")
+
+    raw = bytearray((BUILD / "arith.msrt").read_bytes())
+    raw[-1] ^= 0xFF
+    bad = BUILD / "corrupt.msrt"
+    bad.write_bytes(raw)
+    rejected = invoke(["run", str(bad)], expect_ok=False)
+    if rejected.returncode == 0 or "hash" not in (rejected.stdout + rejected.stderr).lower():
+        raise AssertionError("corrupted image was not rejected by the hash guard")
+    print("  corrupted image rejected   OK")
+
+    nguards = (3 + run_ffi_guards()
+               + run_dlopen_candidate_check()
+               + run_explicit_extension_check()
+               + run_jms_guards()
+               + run_diag_catalogue_check()
+               + run_entry_check()
+               + run_typename_check()
+               + run_change_v2_check()
+               + run_libformat_check()
+               + run_depgraph_check()
+               + run_autolink_check()
+               + run_mdll_generic_check()
+               + run_mdll_check()
+               + run_abi_check()
+               + run_hook_check()
+               + run_args_check()
+               + run_multicore_check()
+               + run_inline_emitter_check()
+               + run_stage2_ir_checks()
+               + run_c8_allocator_check()
+               + run_spec_conformance_checks()
+               + run_dual_track_checks()
+               + run_ump_integrity_check()
+               + run_inv1_platform_check()
+               + run_platform_rejection_check()
+               + run_useffi_conformance_check()
+               + run_inline_call_check())
+    print("\n%d examples + %d guards passed." % (count, nguards))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except AssertionError as e:
+        print("FAILED: %s" % e, file=sys.stderr)
+        sys.exit(1)

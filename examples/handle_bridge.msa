@@ -1,0 +1,56 @@
+; EXPECT 1
+; Whitepaper 7.3: the foreign ABI sees ONLY an opaque JMS handle ID.
+; The new FFI type `handle` crosses the bridge as a plain integer, so the C
+; side can retain it indefinitely; pool migration rewrites the handle table
+; entry while this ID stays valid. No raw object address ever crosses.
+
+.abi c ffi_sample
+.ffi c make_rect ptr(i32,i32)
+.ffi c rect_h_ptr ptr(ptr)
+.ffi c handle_retain handle(handle)
+.ffi c handle_retained handle()
+.field c w 0 4 i32
+.field c h 4 4 i32
+
+.func main
+entry
+  MOV_IMM r0, 6
+  MOV_IMM r1, 7
+  FFI_CALL r2, 2, make_rect        ; Rect* (used only to create the member ptr)
+  MOV_REG r0, r2
+  FFI_CALL r3, 1, rect_h_ptr       ; &rect->h
+  PTR_BIND r4, r3, h               ; r4 = OPAQUE handle id, object base reconstructed
+
+  ; Pass the ID, not the address. The bridge passes the integer unchanged.
+  MOV_REG r0, r4
+  FFI_CALL r5, 1, handle_retain
+  CMP r6, r5, r4
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  ; The C side kept the ID in a static slot. Fetch it back and access fields
+  ; through the JMS handle table: no foreign-side raw address exists.
+  FFI_CALL r7, 0, handle_retained
+  CMP r6, r7, r4
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  PTR_FIELD r8, r7, w
+  MOV_IMM r0, 6
+  CMP r6, r8, r0
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  PTR_FIELD r8, r7, h
+  MOV_IMM r0, 7
+  CMP r6, r8, r0
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  PTR_RELEASE r4
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

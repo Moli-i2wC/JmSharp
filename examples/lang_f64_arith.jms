@@ -1,0 +1,15 @@
+// EXPECT 1
+// Native f64 arithmetic: FADD/FSUB/FMUL/FDIV operate on IEEE-754 bit
+// patterns directly in int64 registers, no FFI round trip needed.
+int main() {
+    double a = 6.0;
+    double b = 4.0;
+    double sum = a + b;        // 10
+    double dif = a - b;        // 2
+    double prod = a * b;       // 24
+    double quot = a / b;       // 1.5
+    if (sum == 10.0 && dif == 2.0 && prod == 24.0 && quot == 1.5) {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,21 @@
+//...
+
+
+@edit
+//表示修改，要求type一致
+void init_program() {
+//具体操作
+} ~> [$Core::SystemMainWindow::init_program, #ifdef(___windows___)];
+//意思：修改具体对象$Core::SystemMainWindow::init_program，当运行环境中定义了___windows___。（由于jms是跨平台的，#符号作为编译期判定没有过大意义，所以往后所有#都表示运行期（JER）运行期时）
+
+@add
+//表示添加，无太多要求，但是这个必须要在程序启动前可以正常使用
+void other_s() {
+//具体操作
+} ~> [$Core::SystemMainWindow, #ifdef(___windows___) && #if(___windows___ >= 7)];
+//意思：添加对象到对象$Core::SystemMainWindow中，当运行环境中定义了___windows___以及，它必须>=7。
+
+//这类文件通常被编译为mdll，同时会调用到特定系统的dll。同时，这里用到的@edit和@add，不是专门用于$Core::SystemMainWindow的，而是具有普适性的。
+
+//Q:为什么需要@edit，而不是直接用@change替代？
+//A:因为这里的场景是运行前，为了快速启动，@change并没有完整地被拉起，只是在检查映射表，所以@change无法被完整使用，此时的@edit则已经完整启动，因为他没有@change那么复杂，只是一个替换（遮蔽），并不会重载。

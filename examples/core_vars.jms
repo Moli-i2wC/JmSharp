@@ -1,0 +1,14 @@
+// EXPECT 42
+// Stage 2: variables, arithmetic, bool literals and if/else.
+int main() {
+    int a = 10;
+    int b = 32;
+    int c = a + b;
+    bool ok = true;
+    if (ok) {
+        c = c * 1;
+    } else {
+        c = 0;
+    }
+    return c;
+}

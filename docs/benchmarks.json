@@ -1,0 +1,112 @@
+[
+  {
+    "case": "arith",
+    "engine": "template",
+    "result": 42,
+    "steps": 4,
+    "total_ms": 0.5381,
+    "p50_us": 2.6,
+    "p95_us": 3.1,
+    "ns_per_step": 650,
+    "pool_growth": 0
+  },
+  {
+    "case": "arith",
+    "engine": "native",
+    "result": 42,
+    "steps": 0,
+    "total_ms": 8.4064,
+    "p50_us": 28.9,
+    "p95_us": 53.2,
+    "ns_per_step": 0,
+    "pool_growth": 0
+  },
+  {
+    "case": "loop",
+    "engine": "template",
+    "result": 45,
+    "steps": 68,
+    "total_ms": 1.0411,
+    "p50_us": 4.8,
+    "p95_us": 5.2,
+    "ns_per_step": 70.5882,
+    "pool_growth": 0
+  },
+  {
+    "case": "loop",
+    "engine": "native",
+    "result": 45,
+    "steps": 21,
+    "total_ms": 8.2383,
+    "p50_us": 32.1,
+    "p95_us": 67.6,
+    "ns_per_step": 1528.57,
+    "pool_growth": 0
+  },
+  {
+    "case": "core_calls",
+    "engine": "template",
+    "result": 120,
+    "steps": 65,
+    "total_ms": 1.4468,
+    "p50_us": 14.4,
+    "p95_us": 15.6,
+    "ns_per_step": 221.538,
+    "pool_growth": 0
+  },
+  {
+    "case": "core_calls",
+    "engine": "native",
+    "result": 120,
+    "steps": 0,
+    "total_ms": 8.5768,
+    "p50_us": 33.2,
+    "p95_us": 131.2,
+    "ns_per_step": 0,
+    "pool_growth": 0
+  },
+  {
+    "case": "lang_f32",
+    "engine": "template",
+    "result": 1,
+    "steps": 88,
+    "total_ms": 3.9579,
+    "p50_us": 13.4,
+    "p95_us": 69.4,
+    "ns_per_step": 152.273,
+    "pool_growth": 0
+  },
+  {
+    "case": "lang_f32",
+    "engine": "native",
+    "result": 1,
+    "steps": 16,
+    "total_ms": 13.1796,
+    "p50_us": 45.1,
+    "p95_us": 204.6,
+    "ns_per_step": 2818.75,
+    "pool_growth": 0
+  },
+  {
+    "case": "hot_int",
+    "engine": "template",
+    "result": 3571378571,
+    "steps": 550007,
+    "total_ms": 100.444,
+    "p50_us": 19241.8,
+    "p95_us": 22154.4,
+    "ns_per_step": 34.9846,
+    "pool_growth": 0
+  },
+  {
+    "case": "hot_int",
+    "engine": "native",
+    "result": 3571378571,
+    "steps": 50000,
+    "total_ms": 7.8581,
+    "p50_us": 1289.9,
+    "p95_us": 1426.8,
+    "ns_per_step": 25.798,
+    "pool_growth": 0
+  }
+]

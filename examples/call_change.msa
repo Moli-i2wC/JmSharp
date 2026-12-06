@@ -1,0 +1,22 @@
+; EXPECT 20
+; Static CALL plus Change DISPATCH through a dispatch slot (whitepaper 4.6)
+.func main
+entry
+  MOV_IMM r0, 7
+  CALL r1, double_it     ; r1 = 14
+  DISPATCH r2, service, 0 ; owner=service, di=0 -> impl
+  ADD r3, r1, r2
+  RET r3
+.end
+.func double_it
+  ADD r1, r0, r0
+  RET r1
+.end
+.func service
+  RET_VOID
+.end
+.func impl
+  MOV_IMM r2, 6
+  RET r2
+.end
+.change service 0 impl

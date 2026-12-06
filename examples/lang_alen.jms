@@ -1,0 +1,15 @@
+// EXPECT 100
+// 容器协议 v0：任何池块都能迭代。
+//  - 定长数组 `int a[3]`：编译期展开，零开销；
+//  - 运行期长度的 `mpit`：用块自己的元素数（alen）驱动一个真循环。
+int main() {
+    mpit a = alloc(5);
+    int k = 0;
+    while (k < 5) { a[k] = k * 10; k = k + 1; }
+
+    int sum = 0;
+    for (auto x : a) {          // length only known at run time
+        sum = sum + x;
+    }
+    return sum;                  // 0+10+20+30+40
+}

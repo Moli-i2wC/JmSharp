@@ -1,0 +1,10 @@
+; EXPECT 99
+; RS_LOAD placeholder resolution plus explicit spill / reload frame slots
+.func main
+entry
+  MOV_IMM r0, ?PH_IMM(99) ; imm is 0 on disk, patched at load time
+  SPILL r0, 0
+  RELOAD r1, 0
+  MOV_REG r0, r1
+  RET r0
+.end

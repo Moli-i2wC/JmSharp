@@ -1,0 +1,402 @@
+#pragma once
+#include "common/jms_core.h"
+#include "jer/ffi.h"
+#include "jer/native.h"
+
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <map>
+
+namespace jms {
+
+class ReadOnlyImage;   // 3.2: OS-level read-only mapping, defined in runtime.cpp
+struct FunctionObject { uint32_t index = 0; };   // 3.1 dispatch handle
+
+// ---------------------------------------------------------------------------
+// Loaded image. The OS-mapped image is read-only and is never written to.
+// Placeholder resolution writes only into `functions[].insts` (the work copy),
+// which is the interpreter-side realization of INV-2.
+// ---------------------------------------------------------------------------
+struct LoadedFunction {
+    std::string         name;
+    std::vector<IRInst> insts;
+    std::vector<Scope>  scopes;
+    uint32_t reg_count      = PUBLIC_REG_BUDGET;
+    uint32_t spill_count    = 0;
+    uint32_t file_inst_base = 0;   // absolute byte offset of insts[0] in the file
+};
+struct LoadedPlaceholder {
+    uint32_t offset;
+    uint8_t  kind;
+    uint8_t  stage;
+    int64_t  value;
+    uint32_t func_index;
+    uint32_t inst_index;
+};
+// 2.8 / 4.6: an RS_RUNTIME placeholder is NEVER patched into the IR. It is
+// instead bound to a writable dispatch slot at load time.
+struct ExportEntry {
+    std::string name;
+    uint32_t    index = 0;
+};
+
+struct LoadedMsrt {
+    MsrtHeader header{};
+    std::vector<LoadedFunction>    functions;
+    std::vector<LoadedPlaceholder> placeholders;
+    std::vector<AbiDecl>           abis;
+    std::vector<ChangeSpec>        changes;
+    std::vector<RuntimeSlotSpec>   runtime_slots;
+    std::vector<FfiSymDecl>        ffi_syms;
+    std::vector<FfiFieldDecl>      ffi_fields;
+    std::vector<FfiStructDecl>     ffi_structs;
+    std::vector<FfiCallbackDecl>   ffi_callbacks;
+    std::vector<HookDecl>          hooks;      // @edit / @add, v3+
+    std::vector<SigDecl>           sigs;       // v4
+    std::vector<LogicDecl>         logic;      // v4
+    ModuleDecl                     module;     // v5
+    std::vector<ExportEntry>       exports;    // v6 export directory
+    std::vector<ChangeSetSpec>     change_sets; // v6 $load/$unload
+    uint32_t                       meta_init = 0xFFFFFFFF;  // v6 label hook
+    std::vector<uint8_t>           data;       // v6 read-only data section
+    std::vector<ImportDecl>        imports;    // v5
+    // 3.2 / INV-2: the file is mapped read-only by the OS. `image_bytes` is
+    // a view into that mapping; no writable copy of the image exists.
+    std::shared_ptr<ReadOnlyImage> image;
+    mutable const uint8_t*         image_bytes = nullptr;
+    size_t                         image_size = 0;
+    // Selftest-only writable shadow used to inject an image mutation while
+    // the real view stays OS-read-only. Empty during normal execution.
+    mutable std::shared_ptr<std::vector<uint8_t>> shadow;
+    std::string                    path;
+};
+
+LoadedMsrt  load_msrt(const std::string& path);   // throws JmsError
+// Same parse, from bytes the caller owns: no filesystem round trip.
+LoadedMsrt  load_msrt_bytes(std::vector<uint8_t> bytes, const std::string& name);
+std::string dump_msrt(const LoadedMsrt& m);
+// Selftest-only helpers for the INV-2 guard: temporarily toggle the
+// protection of the OS-mapped read-only image. Never used during execution.
+uint8_t debug_flip_image_byte(const LoadedMsrt& m, size_t off);
+void    debug_restore_image_byte(const LoadedMsrt& m, size_t off, uint8_t old);
+
+// C++-level assertions for the 4.6 dispatch-slot protocol and the 5.1
+// six-level pool. Exposed through `jms selftest` so the regression suite can
+// check protocols that have no dedicated IR opcode.
+bool spec_protocol_selftest();
+
+// ---------------------------------------------------------------------------
+// Minimal runtime pieces
+// ---------------------------------------------------------------------------
+class LogicStack {
+public:
+    void    push(int64_t v);
+    int64_t pop();
+    void    logic_and();
+    void    logic_or();
+    void    logic_not();
+    void    scope_push();
+    void    scope_pop();
+    void    set_short_circuit(bool v) { sc_ = v; }
+    bool    short_circuit() const { return sc_; }
+    void    clear();
+private:
+    std::vector<int64_t> data_;
+    std::vector<bool>    sc_frames_;
+    bool                 sc_ = false;
+};
+
+// Whitepaper 5.1–5.7: six residency/locality levels plus the stage-3
+// mechanisms. A level hint is a suggestion; the runtime degrades when needed.
+// 5.2 eval is a SINK tendency (0 hot -> 100 cold); 5.3 2-Base decides whether
+// a full IntrusiveToken is worth keeping; 5.7 migration happens only inside a
+// safepoint critical section, and external ABI references are always handle
+// IDs (7.3), so on_migrate is the only external rewrite needed.
+class HandleTable;   // 7.3, defined in ffi.h
+
+class MemoryPool {
+public:
+    static constexpr uint8_t LEVEL_MIN = 1;
+    static constexpr uint8_t LEVEL_MAX = 6;
+    struct Token {
+        std::vector<void**>         back_refs;        // 5.4 pointer slots
+        std::unordered_set<void**>  ref_set;          // de-duplication
+        std::vector<uint32_t>       internal_offsets; // 5.5 self/internal refs
+        bool                        full = false;     // IntrusiveToken vs LightToken
+        void**                      light = nullptr;
+    };
+    struct Block {
+        std::vector<uint8_t> bytes;
+        uint8_t   level = 4;
+        uint32_t  access_count = 0;
+        uint32_t  ref_count = 0;
+        uint64_t  last_access_ms = 0;
+        double    eval_value = 0.0;
+        Token     token;
+    };
+    struct LevelStat {
+        uint64_t capacity = 0;         // 0 => this level cannot serve blocks
+        uint64_t used     = 0;
+        bool     exposes_raw_ptr = true;
+    };
+    // 5.2 / 5.6 strategy parameters (初始估计，须按 11.4 标定).
+    struct Hint { double k_access = 1000.0, k_idle = 3600000.0,
+                         k_size = 4096.0, k_refcount = 100.0;
+                  double w[4] = {0.4, 0.3, 0.2, 0.1}; };
+    MemoryPool();
+    int64_t alloc(uint8_t level, uint32_t size);
+    void    free(int64_t handle);
+    Block*  get(int64_t handle);
+    const Block* get_const(int64_t handle) const;
+    uint8_t level_of(int64_t handle) const;      // ACTUAL level after degradation
+    bool    exposes_raw_ptr(int64_t handle) const;
+    const LevelStat& level_stat(uint8_t level) const;
+    size_t  live_count() const;
+
+    // ---- 5.2–5.7 stage-3 protocol ----
+    void    touch(int64_t handle);                 // access_count++ / idle reset
+    double  eval_value(int64_t handle) const;      // 下沉倾向 0..100
+    static uint8_t eval_to_level(double eval);      // 5.2 thresholds
+    void    register_back_ref(int64_t handle, void** slot);        // 5.4
+    void    register_internal_ref(int64_t handle, uint32_t offset); // 5.5 step 3
+    bool    verify_back_ref(int64_t handle, void** slot) const;    // 5.7 debug
+    void    set_migration_enabled(bool on) { migration_enabled_ = on; }
+    bool    migration_enabled() const { return migration_enabled_; }
+    // 5.5: safepoint-only; rewrites registered slots, internal refs and the
+    // 7.3 handle table; NEVER touches IR or generated code (INV-4).
+    bool    migrate(int64_t handle, uint8_t target_level, HandleTable* handles);
+    uint64_t safepoint_count() const { return safepoint_count_; }
+    uint64_t migration_count() const { return migration_count_; }
+    void    set_hint(const Hint& h) { hint_ = h; }
+
+private:
+    bool try_alloc(uint8_t level, uint32_t size, int64_t& out_handle);
+    double calculate_eval(const Block& b) const;
+    bool should_store_token(const Block& b, uint8_t target_level) const;  // 5.3
+    static uint64_t now_ms();
+    std::array<LevelStat, LEVEL_MAX + 1>        levels_{};  // 1-indexed
+    std::vector<std::unique_ptr<Block>>          blocks_;   // handle = index + 1
+    Hint    hint_;
+    bool    migration_enabled_ = false;   // optional feature (5.7)
+    uint64_t safepoint_count_ = 0;
+    uint64_t migration_count_ = 0;
+    std::mutex safepoint_mu_;
+};
+
+// Whitepaper 4.6 dispatch-slot protocol:
+//   * main_table is allocated ONCE at load time from compile-time declarations,
+//     copied into the writable slot page, then frozen and never resized.
+//   * registration / unregistration writes ONLY the slot page or the extension
+//     chain; the main table, the IR and the code page stay untouched.
+class ChangeTable {
+public:
+    ChangeTable(const std::vector<ChangeSpec>& specs, size_t func_count,
+                const std::vector<RuntimeSlotSpec>& runtime_slots = {});
+    uint32_t dispatch(uint32_t owner, uint32_t di) const;   // reads slots only
+    bool     has(uint32_t owner, uint32_t di) const;
+    void     register_ext(uint32_t owner, uint32_t di, uint32_t impl,
+                          uint32_t lib_id = 0);
+    // Drop every entry contributed by one library (dynamic unload).
+    void     unregister_lib(uint32_t lib_id);
+    // Overwrite a writable slot in place (change v2 `$load` / `$unload`).
+    void     set(uint32_t owner, uint32_t di, uint32_t impl);
+    // Drop an explicit override so dispatch falls back to the extension chain
+    // (or the root's default). `$unload` uses this instead of installing `$none`.
+    void     clear(uint32_t owner, uint32_t di);
+    void     unregister_ext(uint32_t owner, uint32_t di);
+    size_t   main_size(uint32_t owner) const;   // invariant across runtime
+    size_t   ext_count(uint32_t owner) const;
+    size_t   runtime_slot_count() const { return runtime_slot_count_; }
+    bool     frozen() const { return frozen_; }
+private:
+    struct ExtEntry {
+        uint32_t lib_id;   // 0 = the image itself; >0 = a loaded library
+        uint32_t di;
+        uint32_t impl;
+    };
+    struct Owner {
+        std::vector<int32_t> main;      // frozen, load-time declarations
+        std::vector<int32_t> slots;     // writable dispatch slot page
+        // Extension chain, in registration order. Later entries win, and a
+        // whole library can be dropped by lib_id without touching anything else
+        // -- that is what a dynamically loaded library needs.
+        std::vector<ExtEntry> ext;
+        int32_t default_impl = -1;
+    };
+    std::vector<Owner> owners_;         // fixed size, never resized after load
+    size_t runtime_slot_count_ = 0;
+    bool   frozen_ = false;
+};
+
+// Whitepaper 3.1 component surface. JER owns the components; every
+// Interpreter shares them (the thread-local logic stack stays on the
+// Interpreter, following 6.1). `change` also serves as the 4.6 slot table.
+struct JerComponents {
+    std::unique_ptr<MemoryPool>  pools;
+    std::unique_ptr<ChangeTable> change;
+    FfiRuntime*                  abi_registry = nullptr;
+};
+
+// Whitepaper 3.7: AUTO lets the loader translate when it can and otherwise
+// keep the function in TRACK_UNRESOLVED; NATIVE/TEMPLATE force one track and
+// are used by the conformance tests to compare both engines.
+enum class Engine : uint8_t { AUTO, NATIVE, TEMPLATE };
+struct RunOptions {
+    bool    trace     = false;
+    uint64_t max_steps = 10000000;
+    Engine  engine    = Engine::AUTO;
+    // Run a specific @entry instead of the image default (empty = default).
+    std::string entry;
+    // Print the @edit/@add decision list (which patch applied, which was
+    // skipped and why).
+    bool    show_hooks = false;
+    // Arguments for argc() / argv(i); supplied by the runner.
+    std::vector<std::string> args;
+};
+struct RunResult {
+    // One line per hook: applied/skipped plus the condition that decided it.
+    std::vector<std::string> hooks;
+    int64_t     value     = 0;
+    uint64_t    steps     = 0;
+    std::string trace_log;
+    std::string engine_used;      // "native" or "template"
+    uint64_t    native_hash = 0;  // deterministic machine-code hash (3.3)
+};
+
+
+// ---------------------------------------------------------------------------
+// TRACK_UNRESOLVED template stub (whitepaper 3.7). It is the deterministic
+// fallback for functions whose IR is not in the translator's emitted subset,
+// and the reference oracle used to verify translated code. It never profiles,
+// specialises or deoptimises (INV-1).
+// ---------------------------------------------------------------------------
+class Interpreter {
+public:
+    Interpreter(const LoadedMsrt& m, FfiRuntime& ffi, JerComponents& comps,
+                RunOptions opt = {});
+    RunResult run();
+    RunResult run_entry(uint32_t entry_index) { return run_loop(entry_index, nullptr, 0); }
+    // Entry point used by the reverse bridge: a fresh invocation context for
+    // a JMS function called from foreign C through an libffi closure.
+    int64_t  run_function(uint32_t func_index, const int64_t* args, uint32_t argc);
+    MemoryPool&  pool()   { return pool_; }
+    ChangeTable& change() { return change_; }
+
+    // 3.3 runtime service stub. Executes exactly ONE IR instruction (plus any
+    // frames a CALL/DISPATCH needs) against the register/frame arrays owned by
+    // the translated code. Uses the SAME step_once() as the template stub, so
+    // both tracks have identical semantics. Returns 0 / an error code and
+    // never throws across the machine-code boundary.
+    int32_t  service_step(uint32_t func_index, uint32_t pc, int64_t* slots,
+                          int64_t* frame, uint32_t frame_count);
+    const char* last_error() const { return last_error_.c_str(); }
+    uint64_t steps_consumed() const { return service_steps_total_; }
+private:
+    enum class StepOutcome : uint8_t { CONTINUE, DONE };
+    StepOutcome step_once();
+    RunResult run_loop(uint32_t start_func, const int64_t* args, uint32_t argc);
+    struct Frame {
+        uint32_t func_index = 0;
+        uint32_t pc = 0;
+        int64_t  regs[SLOT_COUNT]{};
+        std::vector<int64_t> slots;
+        uint8_t  ret_dst = 0;
+        bool     has_ret = false;
+    };
+
+    const LoadedMsrt& m_;
+    FfiRuntime&       ffi_;
+    RunOptions        opt_;
+    std::deque<Frame> frames_;      // deque keeps references stable across push
+    LogicStack        logic_;       // thread-local / per-invocation (6.1)
+    MemoryPool&       pool_;        // JER-owned component (3.1)
+    ChangeTable&      change_;      // JER-owned component (3.1 / 4.6)
+    RunResult         result_;
+    std::string       last_error_;  // service-stub error text (3.3)
+    uint64_t          service_steps_total_ = 0;
+
+    static int64_t& slot_ref(Frame& f, uint8_t reg);
+    static int64_t  slot_val(const Frame& f, uint8_t reg);
+    // Right operand of an integer ALU instruction: `flags != 0` selects the
+    // immediate field instead of a register (front-end constant folding).
+    static int64_t  alu_rhs(const Frame& f, const IRInst& in) {
+        return in.flags ? in.imm : slot_val(f, in.src2);
+    }
+    void  push_frame(uint32_t target, const Frame& caller, uint8_t ret_dst);
+    void  finish_frame(int64_t value);
+    void  trace(const Frame& f, const IRInst& in);
+};
+
+// Whitepaper 3.1 JER facade: load -> translate -> execute, plus the runtime
+// maintenance surface and the component registry. The interpreting framework
+// remains available as the 3.7 TRACK_UNRESOLVED template stub.
+class JER {
+public:
+    bool       init(const std::string& path);
+    bool       setup();
+    // Load an image produced by the in-memory linker.
+    bool       init_from_bytes(std::vector<uint8_t> bytes, const std::string& name);
+    void       shutdown();
+    LoadedMsrt* load(const std::string& path);
+    NativeFunction* translate(uint32_t func_index, bool is_entry = true);
+    RunResult  execute(RunOptions opt = {});
+    const LoadedMsrt& program() const { return *msrt_; }
+    void       verify_image_immutable() const;
+
+    // Runtime maintenance (3.1). The signature follows the specification;
+    // the returned void* is an OPAQUE HANDLE, not a dereferenceable address
+    // (7.3 forbids exposing a long-lived raw pointer). The integer form is
+    // kept for the IR / template-stub path.
+    void*      alloc(uint8_t level, uint32_t size);
+    void       free(void* ptr);
+    int64_t    alloc_handle(uint8_t level, uint32_t size);
+    void       free_block(int64_t handle);
+    // 5.5 / 5.7 / 7.3: safepoint-only migration, wired to the ABI handle table.
+    bool       migrate_block(int64_t handle, uint8_t target_level);
+    void       set_migration_enabled(bool on) { comps_->pools->set_migration_enabled(on); }
+    uint32_t   dispatch(uint32_t owner, uint32_t di);
+    void*      dispatch(FunctionObject* func, uint64_t tag);
+
+    // Component registry (3.1).
+    MemoryPool&  pools()         { return *comps_->pools; }
+    ChangeTable& change()        { return *comps_->change; }
+    ChangeTable& slots()         { return *comps_->change; }   // 4.6 slot table
+    FfiRuntime&  abi_registry()  { return *ffi_; }
+    size_t       handle_count() const { return ffi_->live_handles(); }
+    size_t       side_entry_count() const { return ffi_->side_entries(); }
+
+    const std::vector<FunctionState>& states() const { return states_; }
+    const PlatformDesc& platform() const { return platform_; }
+    // 3.4: select a different platform descriptor (for conformance tests of
+    // backends without an emitter). Resets translation state and cache key.
+    void set_platform(const PlatformDesc& p);
+    // Runtime symbols a hook condition may test (`___windows___ = 10`).
+    void set_env(const std::string& sym, int64_t value);
+    // Directory for the translation cache ("" disables it).
+    static std::string ump_root();
+    // True when the loaded image is a library (MDLL) rather than a program.
+    bool is_library() const;
+    size_t       translated_count() const;
+    size_t       unresolved_count() const;
+private:
+    int64_t invoke_function(uint32_t func_index, const int64_t* args, uint32_t argc);
+    std::unique_ptr<LoadedMsrt>    msrt_;
+    std::unique_ptr<FfiRuntime>    ffi_;
+    std::unique_ptr<JerComponents> comps_;
+    std::vector<FunctionState>     states_;
+    std::unique_ptr<UmpCache>      cache_;
+    PlatformDesc                   platform_ = current_platform();
+    // Runtime symbols a hook condition may test. The defaults describe the
+    // host this process runs on; `set_env` overrides them (tests, CI).
+    std::map<std::string, int64_t> env_;
+    std::vector<std::string>       hooks_decision_;
+};
+
+} // namespace jms

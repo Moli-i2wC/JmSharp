@@ -1,0 +1,62 @@
+; EXPECT 1
+; Numeric edge cases: INT64_MIN division/modulo and an explicitly arithmetic
+; right shift. These lock in behaviour that was previously undefined or
+; implementation-defined in the interpreter.
+.func main
+entry
+  ; -8 >> 1 must be -4 on every compiler (arithmetic shift, not logical)
+  MOV_IMM r0, -8
+  MOV_IMM r1, 1
+  SHR r2, r0, r1
+  MOV_IMM r3, -4
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; -1 >> 1 stays -1 (sign extension)
+  MOV_IMM r0, -1
+  MOV_IMM r1, 1
+  SHR r2, r0, r1
+  MOV_IMM r3, -1
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; out-of-range shift counts (64 and -1) yield 0
+  MOV_IMM r0, -8
+  MOV_IMM r1, 64
+  SHR r2, r0, r1
+  MOV_IMM r3, 0
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  MOV_IMM r1, -1
+  SHR r2, r0, r1
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; INT64_MIN / 2 is well defined
+  MOV_IMM64 r0, -9223372036854775808
+  MOV_IMM r1, 2
+  DIV r2, r0, r1
+  MOV_IMM64 r3, -4611686018427387904
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  ; INT64_MIN % 3 == -2 (C++ truncation toward zero)
+  MOV_IMM64 r0, -9223372036854775808
+  MOV_IMM r1, 3
+  MOD r2, r0, r1
+  MOV_IMM r3, -2
+  CMP r15, r2, r3
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

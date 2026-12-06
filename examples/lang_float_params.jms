@@ -1,0 +1,32 @@
+// EXPECT 1
+// 浮点作为参数与返回值：f32/f64 各自一位寄存器，`full` 参数占寄存器对
+// （(r, r+1) 传参，callee 序言成对 SPILL 到帧槽）。混合 f32/f64 实参按
+// C 式通常算术转换加宽。`full` 目前**不能**作返回类型：128 位结果还没有
+// 跨 CALL 的返回约定，编译期会明确拒绝。
+int is_half(full v) {
+    if (!(v == 4.5full)) { return 0; }
+    return 1;
+}
+
+float scale(float v, float k) { return v * k; }
+
+double mix(float narrow, double wide, int n) { return narrow + wide + 1.0; }
+
+int sum3(float a, float b, float c) {
+    if (!(a + b + c == 6.0f)) { return 0; }
+    return 1;
+}
+
+int main() {
+    if (is_half(9.0full / 2.0full) != 1) { return 2; }
+
+    float s = scale(1.5f, 2.0f);
+    if (!(s == 3.0f)) { return 3; }
+
+    // 0.5f 在实参位置加宽为 f64，再与 f64 相加
+    double m = mix(0.5f, 1.0, 7);
+    if (!(m == 2.5)) { return 4; }
+
+    if (sum3(1.0f, 2.0f, 3.0f) != 1) { return 5; }
+    return 1;
+}

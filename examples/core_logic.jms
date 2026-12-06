@@ -1,0 +1,27 @@
+// EXPECT 4
+// Stage 2: three-way comparison (appendix A), all six relations, logical not
+// and short-circuit folding (whitepaper 6.5). The (10 / 0) operands are
+// deliberate: if && / || stopped short-circuiting, the program would fail
+// with a division-by-zero error instead of returning 4.
+int main() {
+    int ok = 0;
+    int cmp = 3 <=> 5;
+    if (cmp < 0) {
+        ok = ok + 1;
+    }
+    bool no = false;
+    if (no && (10 / 0) == 0) {
+        ok = 999;
+    }
+    bool yes = true;
+    if (yes || (10 / 0) == 0) {
+        ok = ok + 1;
+    }
+    if (3 >= 3 && 2 != 3) {
+        ok = ok + 1;
+    }
+    if (!(1 > 2)) {
+        ok = ok + 1;
+    }
+    return ok;
+}

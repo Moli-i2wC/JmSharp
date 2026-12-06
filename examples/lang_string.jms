@@ -1,0 +1,9 @@
+// EXPECT 1
+// 符号篇 5: backquoted text is a string literal. Its value is a pool-backed
+// handle (an int64), so `s[0]` reads the first eight bytes. No interpolation.
+int main() {
+    mpit s = `hi`;
+    int first = s[0];
+    if (first == 26984) { return 1; }   // 'h' | 'i' << 8
+    return 0;
+}

@@ -1,0 +1,14 @@
+; EXPECT 1
+; Logic stack with a sub-expression scope: 1 || 0
+.func main
+entry
+  MOV_IMM r0, 1
+  MOV_IMM r1, 0
+  LOGIC_SCOPE_PUSH
+  LOGIC_PUSH r0
+  LOGIC_PUSH r1
+  LOGIC_OR
+  LOGIC_POP r2
+  LOGIC_SCOPE_POP
+  RET r2
+.end

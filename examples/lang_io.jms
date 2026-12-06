@@ -1,0 +1,37 @@
+// EXPECT 3
+// EXPECT_STDOUT name=JMS
+// EXPECT_STDOUT score=90
+// EXPECT_STDOUT doubled=42
+// EXPECT_STDOUT class=A
+// 输入：`int n << cin;`（声明并读入）与 `cin >> n;`（读入已有变量）两种写法。
+// 流的方向由 << / >> 决定：cin 是流，数据流向变量。
+// 分支：switch 的 case 用逗号分隔，else 是默认分支；字符串 case 走 STR_CMP。
+// `grade == `A`` 用的是导入库里的 @logic 绑定，所以要先 $include。
+$include <mstring.msh>
+
+// 输入（每行一个值，按读取顺序）：
+// EXPECT_STDIN JMS
+// EXPECT_STDIN 90
+// EXPECT_STDIN 42
+int main() {
+    str name << cin;                 // 声明 + 读入
+    int score << cin;
+
+    cout << `name=` << name << `\n`;
+    cout << `score=` << score << `\n`;
+
+    int doubled = 0;
+    cin >> doubled;                  // 读入已有变量
+    cout << `doubled=` << doubled << `\n`;
+
+    str grade = `?`;
+    switch (score) {
+        case 100: { grade = `S`; },
+        case 90:  { grade = `A`; },
+        else:     { grade = `C`; }
+    }
+    cout << `class=` << grade << `\n`;
+
+    if (grade == `A`) { return 3; }
+    return 0;
+}

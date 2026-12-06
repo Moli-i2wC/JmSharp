@@ -1,0 +1,26 @@
+// EXPECT 3
+// EXPECT_STDOUT Hello JMS!
+// EXPECT_STDOUT n=3
+// 入口与环境（示例文件.jms.txt）：`@entry class` 提供入口，`@main` 标方法，
+// 类末尾的 `~> [null]` 是环境列表；null 表示全部取默认值，文档给等价形式
+// [true, "UTF-8", null]——允许输入输出、UTF-8、不对 main 的返回做转换。
+// 这里用显式形式写一遍，两者等价。
+@entry
+class TestMain {
+    int helper(int v) { return v * 2; }
+
+    @main
+    int main() {
+        cout << "Hello JMS!\n";
+
+        int n = 3;
+        cout << `n=${n}` << `\n`;
+
+        for (int i = 0; i < n; i = i + 1) {
+            if (i == 1) { cout << `one\n`; } else { cout << `.`; }
+        }
+        cout << `\n`;
+
+        return helper(1) + 1;
+    }
+} ~> [true, "UTF-8", null];

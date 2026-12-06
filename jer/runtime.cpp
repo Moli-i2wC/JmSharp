@@ -1,0 +1,2646 @@
+#include <iostream>
+#include "jer/runtime.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iterator>
+#include <limits>
+#include <sstream>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX            // windows.h's min/max macros clash with std::min
+#define NOMINMAX            // (MinGW already defines it as 1)
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace jms {
+
+// ---------------------------------------------------------------------------
+// 128-bit fixed point ("full"): one int64 integer part plus one uint64
+// fractional part with unit 2^-64. Value = hi + lo * 2^-64. Splitting the
+// precision into TWO registers keeps the VM integer-only and gives 64 bits
+// before AND after the radix point (vs f64's 53-bit significand).
+// ---------------------------------------------------------------------------
+struct Full {
+    int64_t  hi = 0;
+    uint64_t lo = 0;
+    static Full from_bits(int64_t h, int64_t l) { return Full{h, static_cast<uint64_t>(l)}; }
+    static Full from_f64_bits(int64_t bits) {
+        double d = 0;
+        std::memcpy(&d, &bits, sizeof(d));
+        if (!std::isfinite(d))
+            throw JmsError("full conversion needs a finite f64");
+        double ip = 0;
+        double frac = std::modf(d, &ip);
+        // int64 part is exact for values representable in the full domain.
+        if (ip > static_cast<double>(INT64_MAX) ||
+            ip < static_cast<double>(INT64_MIN))
+            throw JmsError("full conversion: integer part out of range");
+        Full r;
+        r.hi = static_cast<int64_t>(ip);
+        // Scale [0,1) to [0,2^64). long double keeps enough bits (64-bit
+        // mantissa on x86-64 / MSVC) to round the fractional part correctly.
+        long double f = static_cast<long double>(frac);
+        if (f < 0) f = -f;                 // hi carries the sign of d
+        long double scaled = f * 18446744073709551616.0L;
+        if (scaled >= 18446744073709551616.0L) scaled = 18446744073709551615.0L;
+        r.lo = static_cast<uint64_t>(scaled);
+        if (frac < 0 && r.lo != 0) {       // negative non-integer: borrow one
+            --r.hi;
+            r.lo = (~r.lo) + 1u;           // two's complement of the fraction
+        }
+        return r;
+    }
+    int64_t to_f64_bits() const {
+        long double v = static_cast<long double>(hi) +
+                        static_cast<long double>(lo) / 18446744073709551616.0L;
+        double d = static_cast<double>(v);
+        int64_t bits = 0;
+        std::memcpy(&bits, &d, sizeof(bits));
+        return bits;
+    }
+    static int cmp(const Full& a, const Full& b) {
+        if (a.hi != b.hi) return a.hi < b.hi ? -1 : 1;
+        if (a.lo != b.lo) return a.lo < b.lo ? -1 : 1;
+        return 0;
+    }
+    static Full add(const Full& a, const Full& b) {
+        Full r;
+        r.lo = a.lo + b.lo;
+        uint64_t carry = (r.lo < a.lo) ? 1u : 0u;
+        r.hi = static_cast<int64_t>(static_cast<uint64_t>(a.hi) +
+                                    static_cast<uint64_t>(b.hi) + carry);
+        return r;
+    }
+    static Full sub(const Full& a, const Full& b) {
+        Full r;
+        r.lo = a.lo - b.lo;
+        uint64_t borrow = (r.lo > a.lo) ? 1u : 0u;
+        r.hi = static_cast<int64_t>(static_cast<uint64_t>(a.hi) -
+                                    static_cast<uint64_t>(b.hi) - borrow);
+        return r;
+    }
+    // (a.hi + a.lo/2^64) * (b.hi + b.lo/2^64).
+    // Split into 32-bit limbs and accumulate the 128-bit product explicitly.
+    // A 128-bit result is {P3,P2,P1,P0} of 32-bit words; our Q64.64 result
+    // takes the top 64 bits of that product (shift right by 64).
+    static Full mul(const Full& a, const Full& b) {
+        auto mul64 = [](uint64_t x, uint64_t y, uint64_t& h, uint64_t& l) {
+            const uint64_t x0 = x & 0xFFFFFFFFu, x1 = x >> 32;
+            const uint64_t y0 = y & 0xFFFFFFFFu, y1 = y >> 32;
+            const uint64_t q0 = x0 * y0, q1 = x0 * y1;
+            const uint64_t q2 = x1 * y0, q3 = x1 * y1;
+            const uint64_t mid = (q0 >> 32) + (q1 & 0xFFFFFFFFu) +
+                                 (q2 & 0xFFFFFFFFu);
+            l = (q0 & 0xFFFFFFFFu) | (mid << 32);
+            h = q3 + (q1 >> 32) + (q2 >> 32) + (mid >> 32);
+        };
+        uint64_t hh, hl, c1h, c1l, c2h, c2l, llh, lll;
+        mul64(static_cast<uint64_t>(a.hi), static_cast<uint64_t>(b.hi), hh, hl);
+        mul64(static_cast<uint64_t>(a.hi), b.lo, c1h, c1l);
+        mul64(static_cast<uint64_t>(b.hi), a.lo, c2h, c2l);
+        mul64(a.lo, b.lo, llh, lll);
+        (void)hh; (void)lll;
+        Full r;
+        const uint64_t frac = c1l + c2l + llh;
+        const uint64_t into = c1h + c2h + (frac < c1l ? 1u : 0u);
+        r.hi = static_cast<int64_t>(hl + into);
+        r.lo = frac;
+        return r;
+    }
+    static Full div(const Full& a, const Full& b) {
+        if (b.hi == 0 && b.lo == 0) throw JmsError("full division by zero");
+        // Convert to long double for the reciprocal; full's extra precision
+        // is preserved on the operands, the quotient is then re-normalised.
+        const long double x = static_cast<long double>(hi_of(a)) +
+                              static_cast<long double>(a.lo) / 18446744073709551616.0L;
+        const long double y = static_cast<long double>(hi_of(b)) +
+                              static_cast<long double>(b.lo) / 18446744073709551616.0L;
+        const long double q = x / y;
+        Full r = from_long_double(q);
+        return r;
+    }
+    static int64_t hi_of(const Full& f) { return f.hi; }
+    static Full from_long_double(long double v) {
+        if (!std::isfinite(static_cast<double>(v)) ||
+            v > static_cast<long double>(INT64_MAX) ||
+            v < static_cast<long double>(INT64_MIN))
+            throw JmsError("full division: quotient out of range");
+        Full r;
+        bool neg = v < 0;
+        long double av = neg ? -v : v;
+        r.hi = static_cast<int64_t>(av);
+        long double frac = av - static_cast<long double>(r.hi);
+        long double scaled = frac * 18446744073709551616.0L;
+        if (scaled >= 18446744073709551616.0L) scaled = 18446744073709551615.0L;
+        r.lo = static_cast<uint64_t>(scaled);
+        if (neg && r.lo != 0) { --r.hi; r.lo = (~r.lo) + 1u; }
+        return r;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Whitepaper 3.2 / INV-2: the loader maps the WHOLE .msrt file read-only at
+// OS level. There is no writable copy to drift from, and any runtime write to
+// the view is a protection fault. `debug_flip` exists only for the selftest
+// that proves verify_image_immutable() actually detects a write.
+// ---------------------------------------------------------------------------
+class ReadOnlyImage {
+public:
+    static std::shared_ptr<ReadOnlyImage> map(const std::string& path) {
+        auto img = std::shared_ptr<ReadOnlyImage>(new ReadOnlyImage);
+#ifdef _WIN32
+        const std::wstring w = std::filesystem::path(path).wstring();
+        // FILE_SHARE_WRITE lets the selftest rewrite a separate on-disk copy
+        // while this mapping is alive; the COW view itself is never written.
+        img->file_ = CreateFileW(w.c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (img->file_ == INVALID_HANDLE_VALUE)
+            throw JmsError("cannot open: " + path);
+        LARGE_INTEGER sz{};
+        if (!GetFileSizeEx(img->file_, &sz))
+            throw JmsError("cannot stat: " + path);
+        img->size_ = static_cast<size_t>(sz.QuadPart);
+        // A copy-on-write mapping is used so the selftest can temporarily
+        // raise the protection to prove the INV-2 guard, while the on-disk
+        // file is never modified. The view is immediately demoted to a
+        // strictly read-only page for the whole normal execution path.
+        img->map_ = CreateFileMappingW(img->file_, nullptr, PAGE_WRITECOPY, 0, 0, nullptr);
+        if (!img->map_) throw JmsError("cannot create read-only mapping: " + path);
+        img->view_ = MapViewOfFile(img->map_, FILE_MAP_COPY, 0, 0, 0);
+        if (!img->view_) throw JmsError("cannot map read-only view: " + path);
+        if (img->size_) {
+            DWORD oldProt = 0;
+            if (!VirtualProtect(img->view_, img->size_, PAGE_READONLY, &oldProt))
+                throw JmsError("cannot protect the .msrt view as read-only");
+        }
+#else
+        img->fd_ = ::open(path.c_str(), O_RDONLY);
+        if (img->fd_ < 0) throw JmsError("cannot open: " + path);
+        struct stat st{};
+        if (::fstat(img->fd_, &st) != 0) throw JmsError("cannot stat: " + path);
+        img->size_ = static_cast<size_t>(st.st_size);
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        img->mapped_ = ((img->size_ + ps - 1) / ps) * ps;
+        void* p = ::mmap(nullptr, img->mapped_, PROT_READ, MAP_PRIVATE, img->fd_, 0);
+        if (p == MAP_FAILED) throw JmsError("cannot map read-only view: " + path);
+        img->view_ = p;
+#endif
+        return img;
+    }
+    // In-memory image: the bytes are owned here, so there is no mapping to
+    // tear down. Used when the loader links modules itself.
+    static std::shared_ptr<ReadOnlyImage> from_bytes(std::vector<uint8_t> bytes) {
+        auto img = std::shared_ptr<ReadOnlyImage>(new ReadOnlyImage);
+        img->owned_ = std::move(bytes);
+        img->view_ = img->owned_.data();
+        img->size_ = img->owned_.size();
+        img->in_memory_ = true;
+        return img;
+    }
+    ~ReadOnlyImage() {
+        if (in_memory_) return;
+#ifdef _WIN32
+        if (view_) UnmapViewOfFile(view_);
+        if (map_) CloseHandle(map_);
+        if (file_ != INVALID_HANDLE_VALUE && file_) CloseHandle(file_);
+#else
+        if (view_) ::munmap(view_, mapped_);
+        if (fd_ >= 0) ::close(fd_);
+#endif
+    }
+    ReadOnlyImage(const ReadOnlyImage&) = delete;
+    ReadOnlyImage& operator=(const ReadOnlyImage&) = delete;
+    const uint8_t* data() const { return static_cast<const uint8_t*>(view_); }
+    size_t size() const { return size_; }
+
+private:
+    ReadOnlyImage() = default;
+    void*  view_ = nullptr;
+    std::vector<uint8_t> owned_;
+    bool   in_memory_ = false;
+    size_t size_ = 0;
+    size_t mapped_ = 0;
+#ifdef _WIN32
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+    HANDLE map_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
+uint8_t debug_flip_image_byte(const LoadedMsrt& m, size_t off) {
+    // The real view is OS-read-only and is never written. To prove the INV-2
+    // hash guard, the selftest swaps in a writable SHADOW copy for the hash
+    // computation, flips one byte there, and restores the view afterwards.
+    if (!m.image || !m.image_bytes) throw JmsError("no read-only image mapped");
+    if (off >= m.image_size) throw JmsError("INV-2 selftest offset out of range");
+    m.shadow = std::make_shared<std::vector<uint8_t>>(
+        m.image->data(), m.image->data() + m.image_size);
+    const uint8_t old = (*m.shadow)[off];
+    (*m.shadow)[off] = static_cast<uint8_t>(old ^ 0xFF);
+    m.image_bytes = m.shadow->data();
+    return old;
+}
+void debug_restore_image_byte(const LoadedMsrt& m, size_t off, uint8_t old) {
+    if (m.shadow && off < m.shadow->size()) (*m.shadow)[off] = old;
+    if (m.image) m.image_bytes = m.image->data();
+    m.shadow.reset();
+}
+
+namespace {
+
+constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+
+std::string reg_str(uint8_t r) {
+    if (r == 0) return "-";
+    char c = (reg_class(r) == REG_LOGIC) ? 'l' : 'r';
+    return std::string(1, c) + std::to_string(reg_index(r));
+}
+
+std::string stage_str(uint8_t s) {
+    switch (s) {
+        case RS_LOAD: return "LOAD";
+        case RS_FIRST_CALL: return "FIRST_CALL";
+        case RS_RUNTIME: return "RUNTIME";
+        default: return "UNKNOWN";
+    }
+}
+
+void check_jump(int64_t target, size_t inst_count) {
+    if (target < 0 || static_cast<uint64_t>(target) >= inst_count)
+        throw JmsError("jump target out of range: " + std::to_string(target));
+}
+
+void check_signature_structs(const std::string& text,
+                             const std::vector<FfiStructDecl>& structs,
+                             const std::string& where) {
+    FfiSignature sig = parse_ffi_signature(text);
+    auto one = [&](const FfiTypeRef& r) {
+        if (r.type != FFI_STRUCT) return;
+        bool found = false;
+        for (const auto& s : structs) if (s.name == r.struct_name) { found = true; break; }
+        if (!found)
+            throw JmsError("unknown struct '" + r.struct_name + "' in " + where);
+    };
+    one(sig.ret);
+    for (uint8_t i = 0; i < sig.argc; ++i) one(sig.params[i]);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Loader
+// ---------------------------------------------------------------------------
+static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
+                                 const std::string& path) {
+    if (!is_little_endian()) throw JmsError("host is not little endian");
+
+    LoadedMsrt m;
+    m.image = std::move(image);
+    m.image_bytes = m.image->data();
+    m.image_size = m.image->size();
+    m.path = path;
+    if (m.image_size < sizeof(MsrtHeader)) throw JmsError("file too small for header");
+    const uint8_t* base = m.image_bytes;
+
+    MsrtHeader h{};
+    std::memcpy(&h, base, sizeof(h));
+    const bool is_mdll = std::memcmp(h.magic, "MDLL", 4) == 0;
+    if (!is_mdll && std::memcmp(h.magic, "MSRT", 4) != 0)
+        throw JmsError("bad magic: expected MSRT (program) or MDLL (library)");
+    // v2 images predate the hook table and stay loadable; v3 is current.
+    if (h.version != 2 && h.version != MSRT_VERSION)
+        throw JmsError("unsupported version: " + std::to_string(h.version));
+    if (h.header_size != MSRT_HEADER_SIZE) throw JmsError("bad header_size");
+    if (hash_msrt(base, m.image_size) != h.content_hash)
+        throw JmsError("content hash mismatch (corrupt or externally modified .msrt)");
+    if (h.flags & ~(FLAG_PLATFORM_FP | FLAG_DEBUG | FLAG_CHANGE_TABLE |
+                    FLAG_FFI_TABLE | FLAG_STRUCT_TABLE | FLAG_CALLBACK_TABLE |
+                    FLAG_HOOK_TABLE | FLAG_SIG_TABLE | FLAG_MODULE_TABLE |
+                    FLAG_IMPORT_TABLE | FLAG_EXPORT_TABLE | FLAG_DATA_SECTION |
+                    FLAG_CHANGE_SETS | FLAG_RUNTIME_SLOTS | FLAG_META_INIT))
+        throw JmsError("unknown header flags");
+    if (h.func_count > 4096 || h.placeholder_count > 65536 || h.abi_count > 1024)
+        throw JmsError("implausible section count");
+    m.header = h;
+
+    size_t cursor = sizeof(MsrtHeader);
+    auto need = [&](size_t n, const char* what) {
+        if (cursor > m.image_size || n > m.image_size - cursor)
+            throw JmsError(std::string("truncated .msrt while reading ") + what);
+    };
+    auto take = [&](void* dst, size_t n, const char* what) {
+        need(n, what);
+        if (n) std::memcpy(dst, base + cursor, n);
+        cursor += n;
+    };
+    auto take_string = [&](uint32_t len, const char* what) {
+        need(len, what);
+        std::string s(reinterpret_cast<const char*>(base + cursor), len);
+        cursor += len;
+        return s;
+    };
+    auto take_u32 = [&](const char* what) {
+        uint32_t v = 0;
+        take(&v, sizeof(v), what);
+        return v;
+    };
+
+    // [1] FunctionTable
+    for (uint32_t i = 0; i < h.func_count; ++i) {
+        MsrtFunctionRecord r{};
+        take(&r, sizeof(r), "function record");
+        if (r.inst_count > (1u << 20) || r.scope_count > (1u << 16))
+            throw JmsError("implausible function size");
+        LoadedFunction f;
+        f.name           = take_string(r.name_len, "function name");
+        f.reg_count      = r.reg_count;
+        f.spill_count    = r.spill_count;
+        f.file_inst_base = static_cast<uint32_t>(cursor);
+        f.insts.resize(r.inst_count);
+        if (r.inst_count) take(f.insts.data(), r.inst_count * sizeof(IRInst), "instruction table");
+        f.scopes.resize(r.scope_count);
+        if (r.scope_count) take(f.scopes.data(), r.scope_count * sizeof(Scope), "scope table");
+        m.functions.push_back(std::move(f));
+    }
+
+    // [2] PlaceholderTable (file level, not inside function records)
+    for (uint32_t i = 0; i < h.placeholder_count; ++i) {
+        MsrtPlaceholderRecord r{};
+        take(&r, sizeof(r), "placeholder record");
+        need(r.data_size, "placeholder data");
+        int64_t value = 0;
+        if (r.data_size >= 8) std::memcpy(&value, base + cursor, 8);
+        else if (r.data_size == 4) {
+            uint32_t v = 0; std::memcpy(&v, base + cursor, 4); value = v;
+        }
+        cursor += r.data_size;
+
+        bool found = false;
+        uint32_t fi = 0, ii = 0;
+        for (uint32_t k = 0; k < m.functions.size(); ++k) {
+            const auto& f = m.functions[k];
+            uint64_t begin = f.file_inst_base;
+            uint64_t end   = begin + static_cast<uint64_t>(f.insts.size()) * sizeof(IRInst);
+            if (r.offset >= begin && r.offset < end) {
+                uint64_t rel = r.offset - begin;
+                if (rel % sizeof(IRInst) != 8)
+                    throw JmsError("placeholder offset must target an IRInst.imm field");
+                fi = k;
+                ii = static_cast<uint32_t>(rel / sizeof(IRInst));
+                found = true;
+                break;
+            }
+        }
+        if (!found) throw JmsError("placeholder offset outside instruction tables");
+        m.placeholders.push_back({r.offset, r.kind, r.resolve_stage, value, fi, ii});
+    }
+
+    // [3] AbiDeclTable
+    for (uint32_t i = 0; i < h.abi_count; ++i) {
+        uint32_t nl = take_u32("abi name length");
+        uint32_t ll = take_u32("abi lib length");
+        AbiDecl a;
+        a.abi_name = take_string(nl, "abi name");
+        a.lib_name = take_string(ll, "abi lib");
+        m.abis.push_back(std::move(a));
+    }
+
+    // [4] optional platform fingerprint
+    if (h.flags & FLAG_PLATFORM_FP) {
+        need(16, "platform fingerprint");
+        cursor += 16;
+    }
+    // [5] debug symbols: not supported by the minimal runtime
+    if (h.flags & FLAG_DEBUG)
+        throw JmsError("debug symbol section is not supported by the minimal JER");
+
+    // [6] ChangeDeclTable (implementation extension, appended last)
+    if (h.flags & FLAG_CHANGE_TABLE) {
+        uint32_t n = take_u32("change table count");
+        if (n > 4096) throw JmsError("implausible change table size");
+        for (uint32_t i = 0; i < n; ++i) {
+            ChangeDecl d{};
+            take(&d, sizeof(d), "change decl");
+            m.changes.push_back({d.owner_func, d.dispatch_index, d.impl_func});
+        }
+    }
+    // [7] FfiDeclTable: compile-time symbol/field declarations. Function
+    // addresses are platform facts and are resolved by FfiRuntime at load time.
+    if (h.flags & FLAG_FFI_TABLE) {
+        uint32_t nsym = take_u32("ffi symbol count");
+        if (nsym > 4096) throw JmsError("implausible FFI symbol count");
+        for (uint32_t i = 0; i < nsym; ++i) {
+            MsrtFfiSymRecord r{};
+            take(&r, sizeof(r), "ffi symbol record");
+            FfiSymDecl d;
+            d.abi_index = r.abi_index;
+            d.name      = take_string(r.name_len, "ffi symbol name");
+            d.signature = take_string(r.sig_len, "ffi signature");
+            (void)parse_ffi_signature(d.signature);   // validate at load time
+            if (d.abi_index >= m.abis.size())
+                throw JmsError("ffi symbol references an unknown ABI index");
+            m.ffi_syms.push_back(std::move(d));
+        }
+        uint32_t nfield = take_u32("ffi field count");
+        if (nfield > 4096) throw JmsError("implausible FFI field count");
+        for (uint32_t i = 0; i < nfield; ++i) {
+            MsrtFfiFieldRecord r{};
+            take(&r, sizeof(r), "ffi field record");
+            FfiFieldDecl d;
+            d.abi_index = r.abi_index;
+            d.offset    = r.offset;
+            d.width     = r.width;
+            d.type      = r.type;
+            d.name      = take_string(r.name_len, "ffi field name");
+            if (d.abi_index >= m.abis.size())
+                throw JmsError("ffi field references an unknown ABI index");
+            if (d.width == 0 || d.width > sizeof(int64_t))
+                throw JmsError("ffi field has an invalid width: " + d.name);
+            m.ffi_fields.push_back(std::move(d));
+        }
+    }
+    // [8] appended sections. Their presence is flag-driven so an older image
+    // (which simply ends after the FFI section) stays loadable.
+    if (!(h.flags & FLAG_FFI_TABLE) &&
+        (h.flags & (FLAG_STRUCT_TABLE | FLAG_CALLBACK_TABLE)))
+        throw JmsError("struct/callback table present without an FFI table");
+    if (h.flags & FLAG_STRUCT_TABLE) {
+        uint32_t ns = take_u32("ffi struct count");
+        if (ns > 1024) throw JmsError("implausible FFI struct count");
+        for (uint32_t i = 0; i < ns; ++i) {
+            MsrtFfiStructRecord r{};
+            take(&r, sizeof(r), "ffi struct record");
+            FfiStructDecl d;
+            d.abi_index = r.abi_index;
+            d.name      = take_string(r.name_len, "ffi struct name");
+            d.size      = r.size;
+            d.align     = r.align;
+            if (d.abi_index >= m.abis.size())
+                throw JmsError("ffi struct references an unknown ABI index");
+            // Keep this bound tied to the FfiRuntime::call return buffer.
+            if (r.field_count == 0 || r.field_count > 64 || d.size == 0 ||
+                d.size > FFI_MAX_STRUCT_SIZE)
+                throw JmsError("implausible ffi struct layout: " + d.name);
+            for (uint32_t k = 0; k < r.field_count; ++k) {
+                MsrtFfiStructFieldRecord fr{};
+                take(&fr, sizeof(fr), "ffi struct field record");
+                FfiStructField f;
+                f.name   = take_string(fr.name_len, "ffi struct field name");
+                f.offset = fr.offset;
+                f.type   = fr.type;
+                if (f.type == FFI_VOID || f.type == FFI_STRUCT || f.type > FFI_TYPE_MAX ||
+                    fr.offset + ffi_type_size(f.type) > d.size)
+                    throw JmsError("invalid ffi struct field: " + f.name);
+                d.fields.push_back(std::move(f));
+            }
+            m.ffi_structs.push_back(std::move(d));
+        }
+    }
+    if (h.flags & FLAG_CALLBACK_TABLE) {
+        uint32_t nc = take_u32("ffi callback count");
+        if (nc > 1024) throw JmsError("implausible FFI callback count");
+        for (uint32_t i = 0; i < nc; ++i) {
+            MsrtFfiCallbackRecord r{};
+            take(&r, sizeof(r), "ffi callback record");
+            FfiCallbackDecl d;
+            d.abi_index = r.abi_index;
+            d.name      = take_string(r.name_len, "ffi callback name");
+            d.signature = take_string(r.sig_len, "ffi callback signature");
+            d.target_func = r.target_func;
+            if (d.abi_index >= m.abis.size())
+                throw JmsError("ffi callback references an unknown ABI index");
+            check_signature_structs(d.signature, m.ffi_structs, "callback " + d.name);
+            m.ffi_callbacks.push_back(std::move(d));
+        }
+    }
+    if (h.flags & FLAG_SIG_TABLE) {
+        const uint32_t n = take_u32("signature count");
+        if (n > 65536) throw JmsError("implausible signature table size");
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t nlen = take_u32("signature name length");
+            if (nlen > 4096) throw JmsError("implausible signature name");
+            SigDecl g;
+            g.index = take_u32("signature function index");
+            take(&g.ret, 1, "signature return type");
+            const uint32_t pn = take_u32("signature parameter count");
+            if (pn > 64) throw JmsError("implausible parameter count");
+            take(&g.flags, 1, "signature flags");
+            const uint32_t names = take_u32("signature parameter name count");
+            if (names > 64) throw JmsError("implausible parameter name count");
+            g.name = take_string(nlen, "signature name");
+            g.params.resize(pn);
+            if (pn) take(g.params.data(), pn, "signature parameter types");
+            for (uint32_t k = 0; k < names; ++k) {
+                const uint32_t l = take_u32("parameter name length");
+                if (l > 256) throw JmsError("implausible parameter name");
+                g.param_names.push_back(take_string(l, "parameter name"));
+            }
+            m.sigs.push_back(std::move(g));
+        }
+        const uint32_t ln = take_u32("logic binding count");
+        if (ln > 4096) throw JmsError("implausible logic table size");
+        for (uint32_t i = 0; i < ln; ++i) {
+            const uint32_t olen = take_u32("logic operator length");
+            const uint32_t flen = take_u32("logic function length");
+            const uint32_t wlen = take_u32("logic owner length");
+            if (olen > 32 || flen > 4096 || wlen > 4096)
+                throw JmsError("implausible logic string length");
+            LogicDecl l;
+            take(&l.type, 1, "logic type code");
+            l.op    = take_string(olen, "logic operator");
+            l.func  = take_string(flen, "logic function");
+            l.owner = take_string(wlen, "logic owner");
+            m.logic.push_back(std::move(l));
+        }
+    }
+
+    if (h.flags & FLAG_META_INIT) {
+        m.meta_init = take_u32("meta init function");
+        if (m.meta_init >= m.functions.size())
+            throw JmsError("meta init refers to a function outside the image");
+    }
+    if (h.flags & FLAG_RUNTIME_SLOTS) {
+        const uint32_t n = take_u32("runtime slot count");
+        if (n > 65536) throw JmsError("implausible runtime slot table");
+        for (uint32_t i = 0; i < n; ++i) {
+            RuntimeSlotSpec rs;
+            rs.owner_func     = take_u32("slot owner");
+            rs.dispatch_index = take_u32("slot index");
+            rs.default_impl   = take_u32("slot default");
+            m.runtime_slots.push_back(rs);
+        }
+    }
+    if (h.flags & FLAG_CHANGE_SETS) {
+        const uint32_t n = take_u32("change set count");
+        if (n > 65536) throw JmsError("implausible change set table");
+        for (uint32_t i = 0; i < n; ++i) {
+            ChangeSetSpec cs;
+            cs.owner = take_u32("change set owner");
+            cs.di    = take_u32("change set slot");
+            cs.impl  = take_u32("change set impl");
+            take(&cs.at_load, 1, "change set timing");
+            take(&cs.kind, 1, "change set kind");
+            if (cs.owner >= m.functions.size() || cs.impl >= m.functions.size())
+                throw JmsError("change set refers to a function outside the image");
+            m.change_sets.push_back(cs);
+        }
+    }
+    if (h.flags & FLAG_DATA_SECTION) {
+        const uint32_t n = take_u32("data section size");
+        if (n > (64u << 20)) throw JmsError("implausible data section");
+        m.data.resize(n);
+        if (n) take(m.data.data(), n, "data section");
+    }
+    if (h.flags & FLAG_EXPORT_TABLE) {
+        const uint32_t n = take_u32("export count");
+        if (n > 65536) throw JmsError("implausible export directory");
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t len = take_u32("export name length");
+            if (len > 4096) throw JmsError("implausible export name");
+            const uint32_t idx = take_u32("export function index");
+            ExportEntry e;
+            e.name = take_string(len, "export name");
+            e.index = idx;
+            m.exports.push_back(std::move(e));
+        }
+    }
+    if (h.flags & FLAG_MODULE_TABLE) {
+        const uint32_t nlen = take_u32("module name length");
+        m.module.version_major = take_u32("module major");
+        m.module.version_minor = take_u32("module minor");
+        m.module.requires_jms  = take_u32("module jms requirement");
+        const uint32_t plen = take_u32("module platform length");
+        const uint32_t dn   = take_u32("module dependency count");
+        if (nlen > 256 || plen > 64 || dn > 64)
+            throw JmsError("implausible module descriptor");
+        m.module.name     = take_string(nlen, "module name");
+        m.module.platform = take_string(plen, "module platform");
+        for (uint32_t i = 0; i < dn; ++i) {
+            const uint32_t l = take_u32("dependency name length");
+            if (l > 256) throw JmsError("implausible dependency name");
+            m.module.deps.push_back(take_string(l, "dependency"));
+        }
+    }
+    if (h.flags & FLAG_IMPORT_TABLE) {
+        const uint32_t n = take_u32("import count");
+        if (n > 65536) throw JmsError("implausible import table");
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t nlen = take_u32("import name length");
+            const uint32_t slen = take_u32("import signature length");
+            ImportDecl im;
+            im.virtual_index = take_u32("import virtual index");
+            const uint32_t pn = take_u32("import parameter count");
+            if (nlen > 4096 || slen > 256 || pn > 64)
+                throw JmsError("implausible import record");
+            take(&im.ret, 1, "import return type");
+            im.name = take_string(nlen, "import name");
+            im.sig  = take_string(slen, "import signature");
+            im.params.resize(pn);
+            if (pn) take(im.params.data(), pn, "import parameter types");
+            m.imports.push_back(std::move(im));
+        }
+    }
+
+    if ((h.flags & FLAG_HOOK_TABLE) && h.version >= 3) {
+        uint32_t n = take_u32("hook table count");
+        if (n > 4096) throw JmsError("implausible hook table size");
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t olen = take_u32("hook object length");
+            const uint32_t mlen = take_u32("hook member length");
+            const uint32_t clen = take_u32("hook condition length");
+            if (olen > 256 || mlen > 256 || clen > 512)
+                throw JmsError("implausible hook string length");
+            uint8_t is_edit = 0;
+            take(&is_edit, sizeof(is_edit), "hook kind");
+            HookDecl k;
+            k.is_edit = is_edit;
+            k.object  = take_string(olen, "hook object");
+            k.member  = take_string(mlen, "hook member");
+            k.cond    = take_string(clen, "hook condition");
+            m.hooks.push_back(std::move(k));
+        }
+    }
+
+    // Every symbol signature is also checked against the struct table here.
+    for (const auto& s : m.ffi_syms)
+        check_signature_structs(s.signature, m.ffi_structs, "symbol " + s.name);
+
+    // A module says what it needs; refusing here is the only chance, because
+    // the IR below may use instructions this runtime does not have.
+    if (!m.module.name.empty()) {
+        if (m.module.requires_jms > MSRT_VERSION)
+            throw JmsError("module '" + m.module.name +
+                           "' requires JMS image v" +
+                           std::to_string(m.module.requires_jms) +
+                           ", this runtime is v" + std::to_string(MSRT_VERSION));
+        if (!m.module.platform.empty() &&
+            m.module.platform != current_platform().name)
+            throw JmsError("module '" + m.module.name + "' is built for platform '" +
+                           m.module.platform + "', this host is '" +
+                           current_platform().name + "'");
+    }
+
+    if (h.entry_index >= m.functions.size())
+        throw JmsError("entry_index out of range");
+
+    // Resolve placeholders into the WORK COPY only. The OS-mapped image stays untouched (INV-2).
+    for (const auto& ph : m.placeholders) {
+        if (ph.stage == RS_RUNTIME) {
+            // 2.8 / 4.6: RS_RUNTIME never reaches the IR. It creates a
+            // writable dispatch-slot binding instead.
+            const IRInst& inst = m.functions[ph.func_index].insts[ph.inst_index];
+            RuntimeSlotSpec rs;
+            rs.default_impl = static_cast<uint32_t>(ph.value);
+            if (inst.opcode == IR_DISPATCH) {
+                rs.owner_func     = static_cast<uint32_t>(inst.imm);
+                rs.dispatch_index = inst.src1;
+            } else {
+                rs.owner_func     = ph.func_index;
+                rs.dispatch_index = 0;
+            }
+            m.runtime_slots.push_back(rs);
+            continue;
+        }
+        m.functions[ph.func_index].insts[ph.inst_index].imm = ph.value;
+    }
+    return m;
+}
+
+LoadedMsrt load_msrt(const std::string& path) {
+    return load_msrt_impl(ReadOnlyImage::map(path), path);
+}
+
+LoadedMsrt load_msrt_bytes(std::vector<uint8_t> bytes, const std::string& name) {
+    return load_msrt_impl(ReadOnlyImage::from_bytes(std::move(bytes)), name);
+}
+
+std::vector<SigDecl> read_image_signatures(const std::string& path) {
+    return load_msrt(path).sigs;
+}
+
+std::string dump_msrt(const LoadedMsrt& m) {
+    std::ostringstream os;
+    os << "JMS " << (std::memcmp(m.header.magic, "MDLL", 4) == 0 ? "mdll"
+                                                               : "msrt")
+       << " v" << m.header.version << "  " << m.path << "\n"
+       << "  bytes=" << m.image_size
+       << "  hash=0x" << std::hex << m.header.content_hash << std::dec << " (verified)\n"
+       << "  entry=" << m.header.entry_index
+       << "  funcs=" << m.header.func_count
+       << "  abis=" << m.header.abi_count
+       << "  placeholders=" << m.header.placeholder_count
+       << "  changes=" << m.changes.size()
+       << "  runtime_slots=" << m.runtime_slots.size()
+       << "  flags=0x" << std::hex << m.header.flags << std::dec << "\n";
+
+    // v4 contract surfaces: what the module exports, what still has holes, and
+    // which operator bindings it carries.
+    if (!m.sigs.empty()) {
+        size_t exported = 0, holes = 0;
+        for (const auto& g : m.sigs) {
+            if (g.flags & SigDecl::kExported) ++exported;
+            if (g.flags & SigDecl::kHoles) ++holes;
+        }
+        os << "  sigs=" << m.sigs.size() << " exported=" << exported
+           << " holes=" << holes << "\n";
+        if (m.sigs.size() <= 16) {
+            os << "    exports:";
+            for (const auto& g : m.sigs) {
+                if (!(g.flags & SigDecl::kExported)) continue;
+                os << " " << g.name << "@" << g.index;
+                if (g.flags & SigDecl::kEntry) os << "(entry)";
+            }
+            os << "\n";
+        }
+        for (const auto& g : m.sigs) {
+            if (!(g.flags & SigDecl::kHoles)) continue;
+            os << "    hole " << g.name << "(";
+            for (size_t i = 0; i < g.params.size(); ++i) {
+                if (i) os << ", ";
+                if (g.params[i] == 9 && i < g.param_names.size() &&
+                    !g.param_names[i].empty())
+                    os << g.param_names[i];
+                else
+                    os << type_code_name(g.params[i]);
+            }
+            os << ")\n";
+        }
+    }
+    if (!m.module.name.empty()) {
+        os << "  module=" << m.module.name << " v" << m.module.version_major
+           << "." << m.module.version_minor
+           << " requires_jms=" << m.module.requires_jms
+           << " platform=" << (m.module.platform.empty() ? "any" : m.module.platform)
+           << "\n";
+        if (!m.module.deps.empty()) {
+            os << "  deps:";
+            for (const auto& d : m.module.deps) os << " " << d;
+            os << "\n";
+        }
+    }
+    if (!m.imports.empty()) {
+        os << "  imports=" << m.imports.size() << "\n";
+        for (const auto& im : m.imports)
+            os << "    need " << im.name << " " << im.sig
+               << " @virtual " << im.virtual_index << "\n";
+    }
+    if (!m.logic.empty()) {
+        os << "  logic:";
+        for (const auto& l : m.logic)
+            os << " " << l.op << "@" << type_code_name(l.type)
+               << "->" << l.func;
+        os << "\n";
+    }
+
+    for (size_t fi = 0; fi < m.functions.size(); ++fi) {
+        const auto& f = m.functions[fi];
+        os << "[" << fi << "] " << (f.name.empty() ? "<anon>" : f.name)
+           << "  insts=" << f.insts.size()
+           << "  regs=" << f.reg_count
+           << "  spill=" << f.spill_count
+           << "  scopes=" << f.scopes.size() << "\n";
+        for (size_t pc = 0; pc < f.insts.size(); ++pc) {
+            const IRInst& in = f.insts[pc];
+            // src1 holds a numeric hint (level / dispatch_index) for two opcodes.
+            std::string a_field =
+                (in.opcode == IR_POOL_ALLOC || in.opcode == IR_DISPATCH ||
+                 in.opcode == IR_FFI_CALL)
+                ? "#" + std::to_string(static_cast<int>(in.src1))
+                : reg_str(in.src1);
+            os << "  " << std::right << std::setw(4) << std::setfill('0') << pc << "  "
+               << std::left << std::setw(18) << std::setfill(' ') << opcode_name(in.opcode)
+               << " d=" << std::left << std::setw(4) << reg_str(in.dst)
+               << " a=" << std::setw(4) << a_field
+               << " b=" << std::setw(4) << reg_str(in.src2)
+               << " imm=" << in.imm;
+            // Comparison relation / STR_FMT format kind live in flags.
+            if (in.flags) os << " f=" << static_cast<int>(in.flags);
+            os << "\n";
+        }
+    }
+    if (!m.placeholders.empty()) {
+        os << "placeholders:\n";
+        for (size_t i = 0; i < m.placeholders.size(); ++i) {
+            const auto& ph = m.placeholders[i];
+            os << "  [" << i << "] " << placeholder_name(ph.kind)
+               << " offset=0x" << std::hex << ph.offset << std::dec
+               << " stage=" << stage_str(ph.stage)
+               << " value=" << ph.value
+               << " -> " << m.functions[ph.func_index].name
+               << "[" << ph.inst_index << "]"
+               << (ph.stage == RS_RUNTIME
+                       ? "  (bound to a dispatch slot, never patched into IR)"
+                       : "  (patched at load)") << "\n";
+        }
+    }
+    if (!m.abis.empty()) {
+        os << "abi decls:\n";
+        for (const auto& a : m.abis)
+            os << "  " << a.abi_name << "  lib=" << (a.lib_name.empty() ? "<registry>" : a.lib_name) << "\n";
+    }
+    if (!m.changes.empty()) {
+        os << "change main table (dispatch slots):\n";
+        for (const auto& c : m.changes)
+            os << "  owner=" << c.owner_func << " di=" << c.dispatch_index
+               << " -> impl=" << c.impl_func << "\n";
+    }
+    if (!m.ffi_syms.empty() || !m.ffi_fields.empty() ||
+        !m.ffi_structs.empty() || !m.ffi_callbacks.empty()) {
+        os << "ffi decls (read-only image; addresses resolved at load):\n";
+        for (const auto& s : m.ffi_syms)
+            os << "  sym   " << s.name << "  " << s.signature
+               << "  abi=" << s.abi_index << "\n";
+        for (const auto& f : m.ffi_fields)
+            os << "  field " << f.name << "  off=" << f.offset
+               << "  width=" << f.width << "  type=" << ffi_type_name(f.type)
+               << "  abi=" << f.abi_index << "\n";
+        for (const auto& s : m.ffi_structs) {
+            os << "  struct " << s.name << "  size=" << s.size
+               << "  align=" << s.align << "  abi=" << s.abi_index << "\n";
+            for (const auto& f : s.fields)
+                os << "    " << f.name << "  off=" << f.offset
+                   << "  type=" << ffi_type_name(f.type) << "\n";
+        }
+        for (const auto& c : m.ffi_callbacks)
+            os << "  callback " << c.name << "  " << c.signature
+               << "  abi=" << c.abi_index << "\n";
+    }
+    return os.str();
+}
+
+// ---------------------------------------------------------------------------
+// Specification conformance self-test (4.6 / 5.1)
+// ---------------------------------------------------------------------------
+bool spec_protocol_selftest() {
+    // 4.6: main table frozen at load time; runtime rebinding touches only the
+    // writable slot page / extension chain and never grows the main table.
+    std::vector<ChangeSpec> specs = {{0, 0, 2}};
+    std::vector<RuntimeSlotSpec> rslots = {{0, 0, 0}};
+    ChangeTable ct(specs, 3, rslots);
+    if (!ct.frozen() || ct.runtime_slot_count() != 1) return false;
+    const size_t main_size = ct.main_size(0);
+    if (ct.dispatch(0, 0) != 2) return false;
+    ct.register_ext(0, 0, 1);
+    if (ct.dispatch(0, 0) != 1 || ct.main_size(0) != main_size) return false;
+    ct.unregister_ext(0, 0);
+    if (ct.dispatch(0, 0) != 2) return false;          // falls back to main
+    ct.register_ext(0, 99, 1);                          // out-of-range -> ext
+    if (ct.main_size(0) != main_size || ct.ext_count(0) != 1) return false;
+    if (ct.dispatch(0, 99) != 1 || !ct.has(0, 99)) return false;
+    ct.unregister_ext(0, 99);
+    if (ct.has(0, 99)) return false;
+
+    // Two libraries may extend the same slot: the later registration wins, and
+    // dropping one leaves the other in place (what a dynamic unload needs).
+    ct.register_ext(0, 99, 1, 7);
+    ct.register_ext(0, 99, 3, 8);
+    if (ct.dispatch(0, 99) != 3) return false;
+    if (ct.ext_count(0) != 2) return false;
+    ct.unregister_lib(8);
+    if (ct.dispatch(0, 99) != 1) return false;
+    ct.unregister_lib(7);
+    if (ct.has(0, 99)) return false;
+
+    // 5.1: six levels, degradation chain, L1/L6 never expose raw pointers.
+    MemoryPool pool;
+    if (pool.level_stat(1).exposes_raw_ptr || pool.level_stat(6).exposes_raw_ptr)
+        return false;
+    if (!pool.level_stat(2).exposes_raw_ptr) return false;
+    int64_t h1 = pool.alloc(1, 16);      // L1 has no value residency -> L2
+    if (pool.level_of(h1) != 2) return false;
+    int64_t h4 = pool.alloc(4, 16);      // hint honoured
+    if (pool.level_of(h4) != 4) return false;
+    int64_t h2 = pool.alloc(2, 128 * 1024);  // exceeds L2 capacity -> L3
+    if (pool.level_of(h2) != 3) return false;
+    int64_t h6 = pool.alloc(6, 16);
+    if (pool.level_of(h6) != 6 || pool.exposes_raw_ptr(h6)) return false;
+    uint64_t used_before = pool.level_stat(4).used;
+    pool.free(h4);
+    if (pool.level_stat(4).used >= used_before || pool.get(h4) != nullptr)
+        return false;
+
+    // 5.2: eval is a sink tendency; hot access must lower it.
+    if (MemoryPool::eval_to_level(5) != 1 ||
+        MemoryPool::eval_to_level(15) != 2 ||
+        MemoryPool::eval_to_level(95) != 6) return false;
+    int64_t hot = pool.alloc(4, 64), cold = pool.alloc(4, 64);
+    for (int i = 0; i < 1000; ++i) pool.touch(hot);
+    if (!(pool.eval_value(hot) < pool.eval_value(cold))) return false;
+
+    // 5.7: migration is optional and off by default.
+    if (pool.migrate(cold, 5, nullptr)) return false;
+    pool.set_migration_enabled(true);
+
+    // 5.4 + 5.5 + 7.3: a registered slot, an internal self-pointer and the
+    // ABI handle indirection must all follow the migrated block.
+    void* slot = pool.get(cold)->bytes.data();
+    pool.register_back_ref(cold, &slot);
+    if (!pool.verify_back_ref(cold, &slot)) return false;
+    void* self = pool.get(cold)->bytes.data();
+    std::memcpy(pool.get(cold)->bytes.data(), &self, sizeof(void*));
+    pool.register_internal_ref(cold, 0);
+    HandleTable ht;
+    const uint64_t hid = ht.issue(self, 0);
+    void* old_addr = pool.get(cold)->bytes.data();
+    if (!pool.migrate(cold, 5, &ht)) return false;
+    void* new_addr = pool.get(cold)->bytes.data();
+    if (new_addr == old_addr || slot != new_addr ||
+        ht.resolve(hid) != new_addr) return false;
+    void* rewritten = nullptr;
+    std::memcpy(&rewritten, pool.get(cold)->bytes.data(), sizeof(void*));
+    if (rewritten != new_addr) return false;
+    if (pool.level_of(cold) != 5 || pool.safepoint_count() == 0 ||
+        pool.migration_count() == 0) return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// LogicStack
+// ---------------------------------------------------------------------------
+void LogicStack::push(int64_t v) { data_.push_back(v); }
+int64_t LogicStack::pop() {
+    if (data_.empty()) throw JmsError("logic stack underflow");
+    int64_t v = data_.back();
+    data_.pop_back();
+    return v;
+}
+void LogicStack::logic_and() {
+    int64_t b = pop(), a = pop();
+    push((a != 0 && b != 0) ? 1 : 0);
+}
+void LogicStack::logic_or() {
+    int64_t b = pop(), a = pop();
+    push((a != 0 || b != 0) ? 1 : 0);
+}
+void LogicStack::logic_not() { push(pop() ? 0 : 1); }
+void LogicStack::scope_push() {
+    sc_frames_.push_back(sc_);
+    sc_ = false;
+}
+void LogicStack::scope_pop() {
+    if (sc_frames_.empty()) throw JmsError("logic scope underflow");
+    sc_ = sc_frames_.back();
+    sc_frames_.pop_back();
+}
+void LogicStack::clear() {
+    data_.clear();
+    sc_frames_.clear();
+    sc_ = false;
+}
+
+// ---------------------------------------------------------------------------
+// MemoryPool (whitepaper 5.1: six residency / locality levels)
+// ---------------------------------------------------------------------------
+// L1 is value/frame residency (scalar replacement, 2.7); the interpreting
+// framework has no such representation, so its capacity is zero and a hint
+// for L1 always degrades. L6 is file-backed and never exposes a raw pointer.
+static constexpr uint64_t kLevelCapacity[MemoryPool::LEVEL_MAX + 1] = {
+    0, 0, 64ull * 1024, 1024ull * 1024,
+    16ull * 1024 * 1024, 64ull * 1024 * 1024, 256ull * 1024 * 1024,
+};
+
+MemoryPool::MemoryPool() {
+    for (uint8_t l = LEVEL_MIN; l <= LEVEL_MAX; ++l) {
+        levels_[l].capacity = kLevelCapacity[l];
+        levels_[l].exposes_raw_ptr = (l != LEVEL_MIN && l != LEVEL_MAX);
+    }
+}
+
+uint64_t MemoryPool::now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// 5.2: 0 = hottest, 100 = coldest. Hot access / many refs PULL toward L1;
+// long idle / large size PUSH toward L6.
+double MemoryPool::calculate_eval(const Block& b) const {
+    const Hint& h = hint_;
+    const double idle = static_cast<double>(now_ms() - b.last_access_ms);
+    const double size = static_cast<double>(b.bytes.size());
+    const double e_access   = 100.0 * std::exp(-static_cast<double>(b.access_count) / h.k_access);
+    const double e_idle     = 100.0 * (1.0 - std::exp(-idle / h.k_idle));
+    const double e_size     = 100.0 * (1.0 - std::exp(-size / h.k_size));
+    const double e_refcount = 100.0 * std::exp(-static_cast<double>(b.ref_count) / h.k_refcount);
+    return h.w[0] * e_access + h.w[1] * e_idle +
+           h.w[2] * e_size + h.w[3] * e_refcount;
+}
+
+uint8_t MemoryPool::eval_to_level(double eval) {
+    if (eval < 10) return 1;
+    if (eval < 25) return 2;
+    if (eval < 45) return 3;
+    if (eval < 65) return 4;
+    if (eval < 85) return 5;
+    return 6;
+}
+
+// 5.3 2-Base prefilter: build a full IntrusiveToken only when the estimated
+// gain of sinking the object is worth its maintenance cost.
+bool MemoryPool::should_store_token(const Block& b, uint8_t target) const {
+    constexpr double K_2BASE = 25.0;
+    const LevelStat& st = levels_[target];
+    const double k_space = static_cast<double>(st.capacity) / 8.0;
+    if (k_space <= 0.0) return false;
+    const double eval_2base = 100.0 * (1.0 - std::exp(-b.eval_value / K_2BASE));
+    const double free_space = st.used < st.capacity
+        ? static_cast<double>(st.capacity - st.used) : 0.0;
+    const double threshold = 100.0 * (1.0 - std::exp(-free_space / k_space));
+    return eval_2base >= threshold;
+}
+
+bool MemoryPool::try_alloc(uint8_t level, uint32_t size, int64_t& out_handle) {
+    LevelStat& st = levels_[level];
+    // Guard the unsigned subtraction: L6 overflow may push used > capacity.
+    if (st.capacity == 0 || st.used >= st.capacity ||
+        size > st.capacity - st.used) return false;
+    auto b = std::make_unique<Block>();
+    b->bytes.assign(size, 0);
+    b->level = level;
+    b->last_access_ms = now_ms();
+    b->eval_value = calculate_eval(*b);
+    // 5.3: decide the token form at allocation; a LightToken records just one
+    // slot, a full IntrusiveToken keeps the de-duplicated slot set.
+    b->token.full = should_store_token(
+        *b, level < LEVEL_MAX ? static_cast<uint8_t>(level + 1) : LEVEL_MAX);
+    st.used += size;
+    blocks_.push_back(std::move(b));
+    out_handle = static_cast<int64_t>(blocks_.size());   // 1-based, 0 = invalid
+    return true;
+}
+
+int64_t MemoryPool::alloc(uint8_t level, uint32_t size) {
+    if (size == 0 || size > (1u << 24)) throw JmsError("invalid pool allocation size");
+    // A level hint is a suggestion: JER has the final say (5.1).
+    uint8_t start = (level < LEVEL_MIN || level > LEVEL_MAX) ? 4 : level;
+    int64_t handle = 0;
+    for (uint8_t l = start; l <= LEVEL_MAX; ++l)
+        if (try_alloc(l, size, handle)) return handle;
+    // 5.1 disk_alloc: L6 overflow extends the file-backed segment.
+    auto b = std::make_unique<Block>();
+    b->bytes.assign(size, 0);
+    b->level = LEVEL_MAX;
+    b->last_access_ms = now_ms();
+    b->eval_value = calculate_eval(*b);
+    b->token.full = should_store_token(*b, LEVEL_MAX);
+    levels_[LEVEL_MAX].used += size;
+    blocks_.push_back(std::move(b));
+    return static_cast<int64_t>(blocks_.size());
+}
+MemoryPool::Block* MemoryPool::get(int64_t handle) {
+    if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return nullptr;
+    return blocks_[static_cast<size_t>(handle) - 1].get();
+}
+const MemoryPool::Block* MemoryPool::get_const(int64_t handle) const {
+    if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return nullptr;
+    return blocks_[static_cast<size_t>(handle) - 1].get();
+}
+void MemoryPool::free(int64_t handle) {
+    if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return;
+    auto& b = blocks_[static_cast<size_t>(handle) - 1];
+    if (!b) return;
+    LevelStat& st = levels_[b->level];
+    st.used = (st.used >= b->bytes.size()) ? st.used - b->bytes.size() : 0;
+    b.reset();
+}
+uint8_t MemoryPool::level_of(int64_t handle) const {
+    if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return 0;
+    const auto& b = blocks_[static_cast<size_t>(handle) - 1];
+    return b ? b->level : 0;
+}
+bool MemoryPool::exposes_raw_ptr(int64_t handle) const {
+    uint8_t l = level_of(handle);
+    return l >= LEVEL_MIN && l <= LEVEL_MAX && levels_[l].exposes_raw_ptr;
+}
+const MemoryPool::LevelStat& MemoryPool::level_stat(uint8_t level) const {
+    return levels_[(level < LEVEL_MIN || level > LEVEL_MAX) ? 4 : level];
+}
+size_t MemoryPool::live_count() const {
+    size_t n = 0;
+    for (const auto& b : blocks_) if (b) ++n;
+    return n;
+}
+
+void MemoryPool::touch(int64_t handle) {
+    Block* b = get(handle);
+    if (!b) return;
+    ++b->access_count;
+    b->last_access_ms = now_ms();
+    b->eval_value = calculate_eval(*b);
+}
+double MemoryPool::eval_value(int64_t handle) const {
+    const Block* b = get_const(handle);
+    return b ? b->eval_value : 100.0;
+}
+void MemoryPool::register_back_ref(int64_t handle, void** slot) {
+    Block* b = get(handle);
+    if (!b || !slot) return;
+    if (!b->token.full) {
+        // LightToken: first slot is recorded without a set; a second distinct
+        // slot promotes to the full intrusive form (5.4).
+        if (b->token.light == slot || b->token.light == nullptr) {
+            b->token.light = slot;
+            return;
+        }
+        b->token.full = true;
+        b->token.back_refs.push_back(b->token.light);
+        b->token.ref_set.insert(b->token.light);
+        b->token.light = nullptr;
+    }
+    if (!b->token.ref_set.insert(slot).second) return;   // de-duplicated
+    b->token.back_refs.push_back(slot);
+}
+void MemoryPool::register_internal_ref(int64_t handle, uint32_t offset) {
+    Block* b = get(handle);
+    if (!b || offset + sizeof(void*) > b->bytes.size()) return;
+    b->token.internal_offsets.push_back(offset);
+}
+bool MemoryPool::verify_back_ref(int64_t handle, void** slot) const {
+    const Block* b = get_const(handle);
+    if (!b || !slot) return false;
+    if (b->token.light == slot) return true;
+    return b->token.ref_set.count(slot) != 0;
+}
+
+// 5.5 GC migration, 5.7 safepoint, 7.3 handle-table rewrite. The block index
+// (handle) is stable: external ABI sees only the handle ID, so updating the
+// table entry is sufficient. No IR and no generated code is ever modified.
+bool MemoryPool::migrate(int64_t handle, uint8_t target_level, HandleTable* handles) {
+    if (!migration_enabled_) return false;
+    if (target_level < LEVEL_MIN || target_level > LEVEL_MAX) return false;
+    std::lock_guard<std::mutex> guard(safepoint_mu_);   // 5.7: short STW
+    ++safepoint_count_;
+    Block* b = get(handle);
+    if (!b || b->level == target_level) return false;
+    const size_t size = b->bytes.size();
+    LevelStat& dst = levels_[target_level];
+    if (dst.capacity == 0 || size > dst.capacity ||
+        size > dst.capacity - dst.used) return false;
+
+    void* old_addr = b->bytes.data();
+    std::vector<uint8_t> fresh(size);
+    std::memcpy(fresh.data(), old_addr, size);
+    b->bytes.swap(fresh);                 // guarantees a new data() address
+    void* new_addr = b->bytes.data();
+
+    // 5.5 step 3: rewrite self / internal pointer fields.
+    for (uint32_t off : b->token.internal_offsets) {
+        if (off + sizeof(void*) > b->bytes.size()) continue;
+        void* p = nullptr;
+        std::memcpy(&p, b->bytes.data() + off, sizeof(p));
+        if (p == old_addr) {
+            p = new_addr;
+            std::memcpy(b->bytes.data() + off, &p, sizeof(p));
+        }
+    }
+    // 5.5 step 4: registered pointer slots (5.7 completeness).
+    for (void** s : b->token.back_refs) if (s) *s = new_addr;
+    if (b->token.light) *b->token.light = new_addr;
+    // 7.3: the ABI-facing indirection is updated in one place.
+    if (handles) handles->on_migrate(old_addr, new_addr);
+
+    LevelStat& src = levels_[b->level];
+    src.used = (src.used >= size) ? src.used - size : 0;
+    dst.used += size;
+    b->level = target_level;
+    b->last_access_ms = now_ms();
+    b->eval_value = calculate_eval(*b);
+    ++migration_count_;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// ChangeTable / dispatch-slot protocol (whitepaper 4.6)
+// ---------------------------------------------------------------------------
+ChangeTable::ChangeTable(const std::vector<ChangeSpec>& specs, size_t func_count,
+                         const std::vector<RuntimeSlotSpec>& runtime_slots) {
+    owners_.resize(std::max<size_t>(func_count, 1));
+
+    // Step 1: size the main table ONCE from compile-time declarations.
+    // RS_RUNTIME entries never enlarge it (4.6 rule 5: no main-table growth).
+    for (const auto& s : specs) {
+        if (s.owner_func >= owners_.size()) continue;
+        Owner& o = owners_[s.owner_func];
+        if (s.dispatch_index >= o.main.size()) o.main.resize(s.dispatch_index + 1, -1);
+    }
+    for (const auto& s : specs) {
+        if (s.owner_func >= owners_.size()) continue;
+        Owner& o = owners_[s.owner_func];
+        o.main[s.dispatch_index] = static_cast<int32_t>(s.impl_func);
+        if (o.default_impl < 0) o.default_impl = static_cast<int32_t>(s.impl_func);
+    }
+    // Step 2: RS_RUNTIME placeholders bind slots, never the IR (2.8 / 4.6).
+    for (const auto& r : runtime_slots) {
+        if (r.owner_func >= owners_.size()) continue;
+        Owner& o = owners_[r.owner_func];
+        if (o.default_impl < 0) o.default_impl = static_cast<int32_t>(r.default_impl);
+        if (r.dispatch_index >= o.main.size()) {
+            // Out-of-range runtime tags live in the extension chain, not the
+            // frozen main table.
+            o.ext.push_back({0, r.dispatch_index, r.default_impl});
+        } else if (o.main[r.dispatch_index] < 0) {
+            o.main[r.dispatch_index] = static_cast<int32_t>(r.default_impl);
+        }
+        ++runtime_slot_count_;
+    }
+    // Step 3: copy main -> writable slot page, then freeze the main table.
+    for (auto& o : owners_) o.slots = o.main;
+    frozen_ = true;
+}
+uint32_t ChangeTable::dispatch(uint32_t owner, uint32_t di) const {
+    if (owner >= owners_.size())
+        throw JmsError("change tag not found: owner=" + std::to_string(owner) +
+                       " di=" + std::to_string(di));
+    const Owner& o = owners_[owner];
+    if (di < o.slots.size() && o.slots[di] >= 0)
+        return static_cast<uint32_t>(o.slots[di]);        // explicit `$load`
+    // Extension chain, newest first: the last library to register wins.
+    for (auto it = o.ext.rbegin(); it != o.ext.rend(); ++it)
+        if (it->di == di) return it->impl;
+    // No override and nothing in the chain: fall back to the root's own
+    // default (@Lchange, or the `$none` stub). Unregistering an extension must
+    // land here rather than throwing.
+    if (o.default_impl >= 0) return static_cast<uint32_t>(o.default_impl);
+    throw JmsError("change tag not found: owner=" + std::to_string(owner) +
+                   " di=" + std::to_string(di));
+}
+bool ChangeTable::has(uint32_t owner, uint32_t di) const {
+    if (owner >= owners_.size()) return false;
+    const Owner& o = owners_[owner];
+    // A default implementation is a fallback, not a registration: `has` reports
+    // only explicit overrides and chain entries.
+    if (di < o.slots.size() && o.slots[di] >= 0) return true;
+    for (const auto& e : o.ext) if (e.di == di) return true;
+    return false;
+}
+void ChangeTable::clear(uint32_t owner, uint32_t di) {
+    if (owner >= owners_.size()) return;
+    auto& o = owners_[owner];
+    if (di < o.slots.size()) o.slots[di] = -1;    // drop the explicit override
+}
+
+void ChangeTable::set(uint32_t owner, uint32_t di, uint32_t impl) {
+    if (owner >= owners_.size()) throw JmsError("change slot owner out of range");
+    auto& o = owners_[owner];
+    // The writable page grows on demand: a slot that only exists as an
+    // extension entry (created from a runtime-slot declaration) still has to
+    // accept `$load` without changing the frozen main table.
+    if (di >= o.slots.size()) o.slots.resize(di + 1, -1);
+    o.slots[di] = static_cast<int32_t>(impl);
+}
+
+void ChangeTable::register_ext(uint32_t owner, uint32_t di, uint32_t impl,
+                               uint32_t lib_id) {
+    if (!frozen_) throw JmsError("register_ext before the main table is frozen");
+    if (owner >= owners_.size()) throw JmsError("change owner out of range");
+    Owner& o = owners_[owner];
+    if (di < o.slots.size()) o.slots[di] = static_cast<int32_t>(impl);
+    else o.ext.push_back({lib_id, di, impl});   // no main-table growth
+}
+void ChangeTable::unregister_lib(uint32_t lib_id) {
+    // A dynamically unloaded library drops only its own chain entries; every
+    // other library keeps working and no call site needs relocating.
+    for (auto& o : owners_) {
+        o.ext.erase(std::remove_if(o.ext.begin(), o.ext.end(),
+                                   [lib_id](const ExtEntry& e) {
+                                       return e.lib_id == lib_id;
+                                   }),
+                    o.ext.end());
+    }
+}
+void ChangeTable::unregister_ext(uint32_t owner, uint32_t di) {
+    if (owner >= owners_.size()) return;
+    auto& o = owners_[owner];
+    // Drop every chain entry for this slot, whichever library contributed it.
+    o.ext.erase(std::remove_if(o.ext.begin(), o.ext.end(),
+                               [di](const ExtEntry& e) { return e.di == di; }),
+                o.ext.end());
+    if (di < o.slots.size())
+        o.slots[di] = o.main[di] >= 0 ? o.main[di] : o.default_impl;
+}
+
+size_t ChangeTable::main_size(uint32_t owner) const {
+    return owner < owners_.size() ? owners_[owner].main.size() : 0;
+}
+size_t ChangeTable::ext_count(uint32_t owner) const {
+    return owner < owners_.size() ? owners_[owner].ext.size() : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter
+// ---------------------------------------------------------------------------
+Interpreter::Interpreter(const LoadedMsrt& m, FfiRuntime& ffi,
+                         JerComponents& comps, RunOptions opt)
+    : m_(m), ffi_(ffi), opt_(opt),
+      pool_(*comps.pools), change_(*comps.change) {}
+
+int64_t& Interpreter::slot_ref(Frame& f, uint8_t reg) {
+    // Whitepaper 3.4: the low nibble is the platform-independent slot number;
+    // the high nibble (class) is only a hint and does not affect slot selection.
+    return f.regs[reg_index(reg)];
+}
+int64_t Interpreter::slot_val(const Frame& f, uint8_t reg) {
+    return f.regs[reg_index(reg)];
+}
+
+void Interpreter::push_frame(uint32_t target, const Frame& caller, uint8_t ret_dst) {
+    if (target >= m_.functions.size())
+        throw JmsError("call target out of range: " + std::to_string(target));
+    if (frames_.size() >= 512) throw JmsError("call stack overflow");
+    Frame nf;
+    nf.func_index = target;
+    nf.pc = 0;
+    std::copy(caller.regs, caller.regs + SLOT_COUNT, nf.regs);   // pass arguments by value
+    nf.slots.assign(std::max<size_t>(8, m_.functions[target].spill_count), 0);
+    nf.ret_dst = ret_dst;
+    nf.has_ret = true;
+    frames_.push_back(std::move(nf));
+}
+
+void Interpreter::finish_frame(int64_t value) {
+    bool    has_ret = frames_.back().has_ret;
+    uint8_t ret_dst = frames_.back().ret_dst;
+    frames_.pop_back();
+    if (frames_.empty()) {
+        result_.value = value;
+        return;
+    }
+    Frame& caller = frames_.back();
+    if (has_ret) slot_ref(caller, ret_dst) = value;
+    ++caller.pc;   // step over the CALL / DISPATCH instruction
+}
+
+void Interpreter::trace(const Frame& f, const IRInst& in) {
+    std::ostringstream os;
+    os << "[" << f.func_index << ":" << f.pc << "] "
+       << opcode_name(in.opcode)
+       << " d=" << reg_str(in.dst)
+       << " a=" << reg_str(in.src1)
+       << " b=" << reg_str(in.src2)
+       << " imm=" << in.imm << "\n";
+    result_.trace_log += os.str();
+}
+
+RunResult Interpreter::run() {
+    return run_loop(m_.header.entry_index, nullptr, 0);
+}
+
+int64_t Interpreter::run_function(uint32_t func_index,
+                                  const int64_t* args, uint32_t argc) {
+    return run_loop(func_index, args, argc).value;
+}
+
+RunResult Interpreter::run_loop(uint32_t start_func,
+                                const int64_t* args, uint32_t argc) {
+    result_ = RunResult{};
+    frames_.clear();
+    logic_.clear();
+
+    if (start_func >= m_.functions.size())
+        throw JmsError("entry function out of range");
+    Frame f0;
+    f0.func_index = start_func;
+    f0.slots.assign(std::max<size_t>(8, m_.functions[start_func].spill_count), 0);
+    f0.has_ret = false;
+    if (args)
+        for (uint32_t i = 0; i < argc && i < SLOT_COUNT; ++i) f0.regs[i] = args[i];
+    frames_.push_back(std::move(f0));
+
+    while (!frames_.empty())
+        if (step_once() == StepOutcome::DONE) break;
+    return result_;
+}
+
+// A single deterministic IR step. Both the 3.7 template stub and the 3.3
+// runtime service stub go through here, so the two execution tracks cannot
+// drift apart semantically.
+Interpreter::StepOutcome Interpreter::step_once() {
+    if (++result_.steps > opt_.max_steps)
+        throw JmsError("step limit exceeded (possible infinite loop)");
+
+    {
+        Frame& f = frames_.back();
+        const LoadedFunction& fn = m_.functions[f.func_index];
+        if (f.pc >= fn.insts.size()) {   // implicit RET_VOID
+            finish_frame(0);
+            return frames_.empty() ? StepOutcome::DONE : StepOutcome::CONTINUE;
+        }
+
+        const IRInst& in = fn.insts[f.pc];
+        if (opt_.trace) trace(f, in);
+
+        auto jump = [&](int64_t target) {
+            check_jump(target, fn.insts.size());
+            f.pc = static_cast<uint32_t>(target);
+        };
+        bool advance = true;
+
+        switch (in.opcode) {
+            // ---- data movement ----
+            case IR_MOV_IMM:
+            case IR_MOV_IMM64: slot_ref(f, in.dst) = in.imm; break;
+            case IR_MOV_REG:   slot_ref(f, in.dst) = slot_val(f, in.src1); break;
+            case IR_LOAD: {
+                MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
+                if (!b) throw JmsError("LOAD on invalid pool handle");
+                // A negative immediate selects a register-held offset (src2),
+                // so dynamic subscripts need no new opcode or image format.
+                size_t off = static_cast<size_t>(in.imm);
+                if (in.imm < 0) {
+                    if (reg_class(in.src2) != REG_ARITH)
+                        throw JmsError("LOAD with a dynamic offset needs a valid src2");
+                    off = static_cast<size_t>(slot_val(f, in.src2));
+                }
+                if (off + sizeof(int64_t) > b->bytes.size())
+                    throw JmsError("LOAD out of bounds");
+                int64_t v = 0;
+                std::memcpy(&v, b->bytes.data() + off, sizeof(v));
+                slot_ref(f, in.dst) = v;
+                break;
+            }
+            case IR_STORE: {
+                MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
+                if (!b) throw JmsError("STORE on invalid pool handle");
+                // A negative immediate selects a register-held offset (src2),
+                // so dynamic subscripts need no new opcode or image format.
+                size_t off = static_cast<size_t>(in.imm);
+                if (in.imm < 0) {
+                    if (reg_class(in.src2) != REG_ARITH)
+                        throw JmsError("STORE with a dynamic offset needs a valid src2");
+                    off = static_cast<size_t>(slot_val(f, in.src2));
+                }
+                if (off + sizeof(int64_t) > b->bytes.size())
+                    throw JmsError("STORE out of bounds");
+                // Static STORE (and all .msa images) keep the value in src2;
+                // a dynamic offset moves it to dst so src2 can hold the offset.
+                int64_t v = slot_val(f, in.imm < 0 ? in.dst : in.src2);
+                std::memcpy(b->bytes.data() + off, &v, sizeof(v));
+                break;
+            }
+            case IR_SPILL: {
+                if (in.imm < 0 || static_cast<size_t>(in.imm) >= f.slots.size())
+                    throw JmsError("SPILL slot out of range");
+                f.slots[static_cast<size_t>(in.imm)] = slot_val(f, in.src1);
+                break;
+            }
+            case IR_RELOAD: {
+                if (in.imm < 0 || static_cast<size_t>(in.imm) >= f.slots.size())
+                    throw JmsError("RELOAD slot out of range");
+                slot_ref(f, in.dst) = f.slots[static_cast<size_t>(in.imm)];
+                break;
+            }
+
+            // ---- arithmetic / bitwise ----
+            // `flags != 0` means the right operand is the `imm` field, not a
+            // register: the front end folds `x + 3` into one instruction.
+            case IR_ADD: slot_ref(f, in.dst) = slot_val(f, in.src1) + alu_rhs(f, in); break;
+            case IR_SUB: slot_ref(f, in.dst) = slot_val(f, in.src1) - alu_rhs(f, in); break;
+            case IR_MUL: slot_ref(f, in.dst) = slot_val(f, in.src1) * alu_rhs(f, in); break;
+            case IR_DIV: {
+                int64_t a = slot_val(f, in.src1), b = alu_rhs(f, in);
+                if (b == 0) throw JmsError("division by zero");
+                // INT64_MIN / -1 is undefined behaviour (SIGFPE on x86).
+                if (a == kInt64Min && b == -1)
+                    throw JmsError("integer overflow in division");
+                slot_ref(f, in.dst) = a / b;
+                break;
+            }
+            case IR_MOD: {
+                int64_t a = slot_val(f, in.src1), b = alu_rhs(f, in);
+                if (b == 0) throw JmsError("modulo by zero");
+                if (a == kInt64Min && b == -1)
+                    throw JmsError("integer overflow in modulo");
+                slot_ref(f, in.dst) = a % b;
+                break;
+            }
+            case IR_NEG: slot_ref(f, in.dst) = -slot_val(f, in.src1); break;
+            case IR_AND:
+                slot_ref(f, in.dst) = slot_val(f, in.src1) &
+                    (in.flags ? in.imm : slot_val(f, in.src2));
+                break;
+            case IR_OR:
+                slot_ref(f, in.dst) = slot_val(f, in.src1) |
+                    (in.flags ? in.imm : slot_val(f, in.src2));
+                break;
+            case IR_XOR:
+                slot_ref(f, in.dst) = slot_val(f, in.src1) ^
+                    (in.flags ? in.imm : slot_val(f, in.src2));
+                break;
+            case IR_NOT: slot_ref(f, in.dst) = ~slot_val(f, in.src1); break;
+            case IR_SHL: {
+                int64_t n = in.flags ? in.imm : slot_val(f, in.src2);
+                slot_ref(f, in.dst) = (n < 0 || n >= 64)
+                    ? 0 : static_cast<int64_t>(static_cast<uint64_t>(slot_val(f, in.src1)) << n);
+                break;
+            }
+            case IR_SHR: {
+                int64_t n = in.flags ? in.imm : slot_val(f, in.src2);
+                int64_t a = slot_val(f, in.src1);
+                // Spell out an arithmetic shift: C++17 leaves >> on negative
+                // signed values implementation-defined.
+                slot_ref(f, in.dst) = (n < 0 || n >= 64) ? 0
+                    : (a >= 0 ? (a >> n) : ~((~a) >> n));
+                break;
+            }
+
+            // ---- compare ----
+            case IR_CMP: {
+                int64_t a = slot_val(f, in.src1), b = slot_val(f, in.src2);
+                slot_ref(f, in.dst) = (a < b) ? -1 : ((a > b) ? 1 : 0);
+                break;
+            }
+            case IR_TEST: slot_ref(f, in.dst) = slot_val(f, in.src1) != 0 ? 1 : 0; break;
+
+            // ---- control flow ----
+            case IR_JUMP: jump(in.imm); advance = false; break;
+            case IR_BRANCH_TRUE:
+                if (slot_val(f, in.src1) != 0) { jump(in.imm); advance = false; }
+                break;
+            case IR_BRANCH_FALSE:
+                if (slot_val(f, in.src1) == 0) { jump(in.imm); advance = false; }
+                break;
+            case IR_CALL:
+                push_frame(static_cast<uint32_t>(in.imm), f, in.dst);
+                advance = false;
+                break;
+            case IR_DISPATCH: {
+                uint32_t owner = static_cast<uint32_t>(in.imm);
+                uint32_t impl  = change_.dispatch(owner, in.src1);   // src1 holds the di
+                push_frame(impl, f, in.dst);
+                advance = false;
+                break;
+            }
+            case IR_CHANGE_SET: {
+                // `$load(Root, "tag")`: install an implementation into the
+                // writable slot. See ChangeTable::set.
+                if (in.imm < 0 ||
+                    static_cast<size_t>(in.imm) >= m_.change_sets.size())
+                    throw JmsError("CHANGE_SET index out of range");
+                const ChangeSetSpec& cs = m_.change_sets[static_cast<size_t>(in.imm)];
+                change_.set(cs.owner, cs.di, cs.impl);
+                break;
+            }
+            case IR_RET: {
+                int64_t v = slot_val(f, in.src1);
+                finish_frame(v);
+                advance = false;
+                break;
+            }
+            case IR_RET_VOID: finish_frame(0); advance = false; break;
+
+            // ---- short circuit markers (expression-level control flow) ----
+            case IR_SHORT_CIRCUIT_TRUE:
+                slot_ref(f, in.dst) = 1;
+                jump(in.imm);
+                advance = false;
+                break;
+            case IR_SHORT_CIRCUIT_FALSE:
+                slot_ref(f, in.dst) = 0;
+                jump(in.imm);
+                advance = false;
+                break;
+            case IR_SHORT_CIRCUIT_VAR:
+                slot_ref(f, in.dst) = slot_val(f, in.src1) != 0 ? 1 : 0;
+                break;
+
+            // ---- pool ----
+            case IR_POOL_ALLOC:
+                // src1 is a numeric level hint (whitepaper 2.5), not a register code.
+                slot_ref(f, in.dst) = pool_.alloc(static_cast<uint8_t>(in.src1),
+                                                  static_cast<uint32_t>(in.imm));
+                break;
+            case IR_POOL_FREE:
+                pool_.free(slot_val(f, in.src1));
+                break;
+            case IR_POOL_EVAL:
+                slot_ref(f, in.dst) = pool_.level_of(slot_val(f, in.src1));
+                break;
+
+            // ---- logic stack ----
+            case IR_LOGIC_PUSH: logic_.push(slot_val(f, in.src1)); break;
+            case IR_LOGIC_POP:  slot_ref(f, in.dst) = logic_.pop(); break;
+            case IR_LOGIC_AND:  logic_.logic_and(); break;
+            case IR_LOGIC_OR:   logic_.logic_or();  break;
+            case IR_LOGIC_NOT:  logic_.logic_not(); break;
+            case IR_LOGIC_SCOPE_PUSH: logic_.scope_push(); break;
+            case IR_LOGIC_SCOPE_POP:  logic_.scope_pop();  break;
+
+            // ---- C FFI / intrusive pointer (whitepaper v1.1 chapters 7-10) ----
+            case IR_FFI_CALL: {
+                // Args are passed in r0..r(argc-1), mirroring IR_CALL's
+                // by-value convention. src1 is the numeric argument count.
+                uint32_t ffi_argc = in.src1;
+                if (ffi_argc > FFI_MAX_ARGS || ffi_argc > SLOT_COUNT)
+                    throw JmsError("FFI_CALL argument count out of range");
+                int64_t v = ffi_.call(static_cast<uint32_t>(in.imm), f.regs, ffi_argc);
+                slot_ref(f, in.dst) = v;
+                break;
+            }
+            case IR_PTR_BIND: {
+                uint64_t id = ffi_.bind(slot_val(f, in.src1),
+                                        static_cast<uint32_t>(in.imm));
+                slot_ref(f, in.dst) = static_cast<int64_t>(id);
+                break;
+            }
+            case IR_PTR_FIELD:
+                slot_ref(f, in.dst) = ffi_.read_field(
+                    static_cast<uint64_t>(slot_val(f, in.src1)),
+                    static_cast<uint32_t>(in.imm));
+                break;
+            case IR_PTR_STORE:
+                ffi_.store_field(static_cast<uint64_t>(slot_val(f, in.src1)),
+                                 static_cast<uint32_t>(in.imm),
+                                 slot_val(f, in.src2));
+                break;
+            case IR_PTR_QUERY:
+                slot_ref(f, in.dst) = ffi_.query(
+                    static_cast<uint64_t>(slot_val(f, in.src1)), in.imm);
+                break;
+            case IR_PTR_RELEASE:
+                ffi_.release(static_cast<uint64_t>(slot_val(f, in.src1)));
+                break;
+
+            // ---- libffi bridge extensions ----
+            case IR_FFI_CLOSURE: {
+                // src1 = JMS function index (fixup), imm = callback signature.
+                // The trampoline address is a transient raw pointer at the ABI
+                // boundary; JMS never stores it as a long-lived object handle.
+                // 10.4: prefer the load-time static thunk when the callback
+                // declaration carries a target function; legacy declarations
+                // (-1) still create a closure on first use.
+                uint64_t code = ffi_.static_closure(static_cast<uint32_t>(in.imm));
+                if (!code)
+                    code = ffi_.make_closure(static_cast<uint32_t>(in.imm), in.src1);
+                slot_ref(f, in.dst) = static_cast<int64_t>(code);
+                break;
+            }
+            case IR_FFI_CB_FREE:
+                ffi_.free_closure(static_cast<uint64_t>(slot_val(f, in.src1)));
+                break;
+            case IR_FFI_BOX:
+                slot_ref(f, in.dst) = static_cast<int64_t>(
+                    ffi_.box(static_cast<uint32_t>(in.imm)));
+                break;
+            case IR_FFI_BOX_SET:
+                ffi_.box_set(static_cast<uint64_t>(slot_val(f, in.src1)),
+                             static_cast<uint32_t>(in.imm),
+                             slot_val(f, in.src2));
+                break;
+            case IR_FFI_BOX_GET:
+                slot_ref(f, in.dst) = ffi_.box_get(
+                    static_cast<uint64_t>(slot_val(f, in.src1)),
+                    static_cast<uint32_t>(in.imm));
+                break;
+            case IR_FFI_BOX_FREE:
+                ffi_.box_free(static_cast<uint64_t>(slot_val(f, in.src1)));
+                break;
+
+            // ---- native f64 / Q64.64 full arithmetic ----
+            case IR_ALEN: {
+                MemoryPool::Block* ab = pool_.get(slot_val(f, in.src1));
+                if (!ab) throw JmsError("alen on an invalid handle");
+                slot_ref(f, in.dst) =
+                    static_cast<int64_t>(ab->bytes.size() / 8);
+                break;
+            }
+            case IR_STRLEN: {
+                MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
+                if (!b) throw JmsError("len on an invalid string handle");
+                size_t n = 0;
+                while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
+                slot_ref(f, in.dst) = static_cast<int64_t>(n);
+                break;
+            }
+            case IR_READ: {
+                std::string line;
+                // EOF is not an error: a closed stream yields the zero value,
+                // the way an unset read leaves the target alone in C++. This
+                // also keeps a program runnable with no piped input.
+                if (!std::getline(std::cin, line)) line.clear();
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                switch (in.flags & 0x07) {
+                    case 0: {
+                        if (line.empty()) { slot_ref(f, in.dst) = 0; break; }
+                        try { slot_ref(f, in.dst) = std::stoll(line); }
+                        catch (...) {
+                            throw JmsError("expected an integer, got '" + line + "'");
+                        }
+                        break;
+                    }
+                    case 1:
+                        slot_ref(f, in.dst) = (line == "true" || line == "1") ? 1 : 0;
+                        break;
+                    case 2: {
+                        const float fv = std::strtof(line.c_str(), nullptr);
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &fv, sizeof(bits));
+                        slot_ref(f, in.dst) = static_cast<int64_t>(bits);
+                        break;
+                    }
+                    case 3: {
+                        const double dv = std::strtod(line.c_str(), nullptr);
+                        int64_t bits = 0;
+                        std::memcpy(&bits, &dv, sizeof(bits));
+                        slot_ref(f, in.dst) = bits;
+                        break;
+                    }
+                    default: {
+                        const size_t padded = ((line.size() + 8) / 8) * 8;
+                        const int64_t h = pool_.alloc(4, static_cast<uint32_t>(padded));
+                        MemoryPool::Block* b = pool_.get(h);
+                        std::memcpy(b->bytes.data(), line.data(), line.size());
+                        std::memset(b->bytes.data() + line.size(), 0,
+                                    padded - line.size());
+                        slot_ref(f, in.dst) = h;
+                        break;
+                    }
+                }
+                break;
+            }
+            case IR_ARGC:
+                slot_ref(f, in.dst) = static_cast<int64_t>(opt_.args.size());
+                break;
+            case IR_ARGV: {
+                const int64_t idx = slot_val(f, in.src1);
+                std::string a;
+                if (idx >= 0 && static_cast<size_t>(idx) < opt_.args.size())
+                    a = opt_.args[static_cast<size_t>(idx)];
+                const size_t padded = ((a.size() + 8) / 8) * 8;
+                const int64_t h = pool_.alloc(4, static_cast<uint32_t>(padded));
+                MemoryPool::Block* b = pool_.get(h);
+                std::memcpy(b->bytes.data(), a.data(), a.size());
+                std::memset(b->bytes.data() + a.size(), 0, padded - a.size());
+                slot_ref(f, in.dst) = h;
+                break;
+            }
+            case IR_STR_CONCAT: {
+                auto text = [&](int64_t h) -> std::string {
+                    MemoryPool::Block* b = pool_.get(h);
+                    if (!b) throw JmsError("string concat on an invalid handle");
+                    size_t n = 0;
+                    while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
+                    return std::string(b->bytes.begin(),
+                                       b->bytes.begin() + static_cast<long>(n));
+                };
+                const std::string out = text(slot_val(f, in.src1)) +
+                                        text(slot_val(f, in.src2));
+                const size_t padded = ((out.size() + 8) / 8) * 8;
+                const int64_t nh = pool_.alloc(4, static_cast<uint32_t>(padded));
+                MemoryPool::Block* nb = pool_.get(nh);
+                std::memcpy(nb->bytes.data(), out.data(), out.size());
+                std::memset(nb->bytes.data() + out.size(), 0, padded - out.size());
+                slot_ref(f, in.dst) = nh;
+                break;
+            }
+            case IR_STR_LIT: {
+                const int64_t off = in.imm;
+                if (off < 0 ||
+                    static_cast<size_t>(off) >= m_.data.size())
+                    throw JmsError("string literal outside the data section");
+                size_t len = 0;                    // up to the NUL
+                while (static_cast<size_t>(off) + len < m_.data.size() &&
+                       m_.data[static_cast<size_t>(off) + len] != 0)
+                    ++len;
+                const size_t padded = ((len + 8) / 8) * 8;
+                const int64_t h = pool_.alloc(4, static_cast<uint32_t>(padded));
+                MemoryPool::Block* b = pool_.get(h);
+                std::memcpy(b->bytes.data(), m_.data.data() + off, len);
+                std::memset(b->bytes.data() + len, 0, padded - len);
+                slot_ref(f, in.dst) = h;
+                break;
+            }
+            case IR_STR_CMP: {
+                MemoryPool::Block* a = pool_.get(slot_val(f, in.src1));
+                MemoryPool::Block* b = pool_.get(slot_val(f, in.src2));
+                if (!a || !b)
+                    throw JmsError("string comparison on an invalid handle");
+                const std::string sa(a->bytes.begin(), a->bytes.end());
+                const std::string sb(b->bytes.begin(), b->bytes.end());
+                const int c = sa.compare(sb);
+                slot_ref(f, in.dst) = (c > 0) - (c < 0);
+                break;
+            }
+            case IR_PRINT: {
+                // Same text as IR_STR_FMT, straight to stdout. A string value
+                // is a NUL-terminated pool block, so its length is the bytes
+                // before the first zero.
+                const int64_t v = slot_val(f, in.src1);
+                char tmp[64];
+                std::string out;
+                switch (in.flags & 0x07) {
+                    case 0:
+                        out = std::to_string(static_cast<long long>(v));
+                        break;
+                    case 1:
+                        out = v ? "true" : "false";
+                        break;
+                    case 2: {
+                        const uint32_t bits = static_cast<uint32_t>(v);
+                        float fv = 0;
+                        std::memcpy(&fv, &bits, sizeof(fv));
+                        const int n = std::snprintf(tmp, sizeof(tmp), "%.9g",
+                                                    static_cast<double>(fv));
+                        out.assign(tmp, static_cast<size_t>(n));
+                        break;
+                    }
+                    case 3: {
+                        double dv = 0;
+                        std::memcpy(&dv, &v, sizeof(dv));
+                        const int n = std::snprintf(tmp, sizeof(tmp), "%.17g", dv);
+                        out.assign(tmp, static_cast<size_t>(n));
+                        break;
+                    }
+                    case 4: {                     // Q64.64 register pair
+                        // Same decomposition as IR_STR_FMT: integer half plus
+                        // the fraction half scaled by 2^64.
+                        const Full fv = Full::from_bits(
+                            v, slot_val(f, static_cast<uint8_t>(
+                                           reg_index(in.src1) + 1)));
+                        const long double ld =
+                            static_cast<long double>(fv.hi) +
+                            static_cast<long double>(fv.lo) / 18446744073709551616.0L;
+                        const int n = std::snprintf(tmp, sizeof(tmp), "%.20Lg", ld);
+                        out.assign(tmp, static_cast<size_t>(n));
+                        break;
+                    }
+                    default: {                    // string: bytes up to NUL
+                        MemoryPool::Block* b = pool_.get(v);
+                        if (!b) throw JmsError("print on an invalid string handle");
+                        size_t n = 0;
+                        while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
+                        out.assign(b->bytes.begin(),
+                                   b->bytes.begin() + static_cast<long>(n));
+                        break;
+                    }
+                }
+                if (in.flags & 0x08) out += '\n';
+                std::fwrite(out.data(), 1, out.size(), stdout);
+                std::fflush(stdout);
+                break;
+            }
+            case IR_ICMP: {
+                // One relation, one bool. Same flag encoding as FCMP/FULL_CMP.
+                const int64_t a = slot_val(f, in.src1);
+                // Bit 3 says "right operand is the immediate"; bits 0..2 are
+                // the relation (same encoding as FCMP).
+                const int64_t b = (in.flags & 0x08) ? in.imm : slot_val(f, in.src2);
+                bool ok = false;
+                switch (in.flags & 0x07) {
+                    case 0: ok = (a == b); break;
+                    case 1: ok = (a != b); break;
+                    case 2: ok = (a <  b); break;
+                    case 3: ok = (a <= b); break;
+                    case 4: ok = (a >  b); break;
+                    case 5: ok = (a >= b); break;
+                    default: ok = (a == b); break;
+                }
+                slot_ref(f, in.dst) = ok ? 1 : 0;
+                break;
+            }
+            case IR_FCMP: {
+                const int64_t abits = slot_val(f, in.src1);
+                const int64_t bbits = slot_val(f, in.src2);
+                double a = 0, b = 0;
+                std::memcpy(&a, &abits, sizeof(a));
+                std::memcpy(&b, &bbits, sizeof(b));
+                bool ok = false;
+                switch (in.flags) {
+                    case 0: ok = (a == b); break;
+                    case 1: ok = (a != b); break;
+                    case 2: ok = (a <  b); break;
+                    case 3: ok = (a <= b); break;
+                    case 4: ok = (a >  b); break;
+                    case 5: ok = (a >= b); break;
+                }
+                slot_ref(f, in.dst) = ok ? 1 : 0;
+                break;
+            }
+            case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: {
+                double a = 0, b = 0;
+                std::memcpy(&a, &slot_ref(f, in.src1), sizeof(a));
+                std::memcpy(&b, &slot_ref(f, in.src2), sizeof(b));
+                double r = 0;
+                switch (in.opcode) {
+                    case IR_FADD: r = a + b; break;
+                    case IR_FSUB: r = a - b; break;
+                    case IR_FMUL: r = a * b; break;
+                    case IR_FDIV:
+                        if (b == 0.0) throw JmsError("f64 division by zero");
+                        r = a / b; break;
+                }
+                std::memcpy(&slot_ref(f, in.dst), &r, sizeof(r));
+                break;
+            }
+            // ---- single precision: binary32 bits in the low 32 bits ----
+            case IR_F32_CMP: {
+                float a = 0, b = 0;
+                const uint32_t ab = static_cast<uint32_t>(slot_val(f, in.src1));
+                const uint32_t bb = static_cast<uint32_t>(slot_val(f, in.src2));
+                std::memcpy(&a, &ab, sizeof(a));
+                std::memcpy(&b, &bb, sizeof(b));
+                bool ok = false;
+                switch (in.flags) {
+                    case 0: ok = (a == b); break;
+                    case 1: ok = (a != b); break;
+                    case 2: ok = (a <  b); break;
+                    case 3: ok = (a <= b); break;
+                    case 4: ok = (a >  b); break;
+                    case 5: ok = (a >= b); break;
+                }
+                slot_ref(f, in.dst) = ok ? 1 : 0;
+                break;
+            }
+            case IR_F32_ADD: case IR_F32_SUB:
+            case IR_F32_MUL: case IR_F32_DIV: {
+                float a = 0, b = 0, r = 0;
+                const uint32_t ab = static_cast<uint32_t>(slot_val(f, in.src1));
+                const uint32_t bb = static_cast<uint32_t>(slot_val(f, in.src2));
+                std::memcpy(&a, &ab, sizeof(a));
+                std::memcpy(&b, &bb, sizeof(b));
+                switch (in.opcode) {
+                    case IR_F32_ADD: r = a + b; break;
+                    case IR_F32_SUB: r = a - b; break;
+                    case IR_F32_MUL: r = a * b; break;
+                    case IR_F32_DIV:
+                        if (b == 0.0f) throw JmsError("f32 division by zero");
+                        r = a / b; break;
+                }
+                uint32_t rb = 0;
+                std::memcpy(&rb, &r, sizeof(rb));
+                slot_ref(f, in.dst) = static_cast<int64_t>(rb);
+                break;
+            }
+            case IR_F32_FROM_F64: {
+                double d = 0;
+                std::memcpy(&d, &slot_ref(f, in.src1), sizeof(d));
+                const float x = static_cast<float>(d);
+                uint32_t b = 0;
+                std::memcpy(&b, &x, sizeof(b));
+                slot_ref(f, in.dst) = static_cast<int64_t>(b);
+                break;
+            }
+            case IR_F32_TO_F64: {
+                const uint32_t b = static_cast<uint32_t>(slot_val(f, in.src1));
+                float x = 0;
+                std::memcpy(&x, &b, sizeof(x));
+                const double d = static_cast<double>(x);
+                std::memcpy(&slot_ref(f, in.dst), &d, sizeof(d));
+                break;
+            }
+            case IR_FNEG: {
+                if (in.flags == 1) {
+                    const uint32_t b = static_cast<uint32_t>(slot_val(f, in.src1))
+                                     ^ 0x80000000u;
+                    slot_ref(f, in.dst) = static_cast<int64_t>(b);
+                } else {
+                    const uint64_t b = static_cast<uint64_t>(slot_val(f, in.src1))
+                                     ^ 0x8000000000000000ull;
+                    slot_ref(f, in.dst) = static_cast<int64_t>(b);
+                }
+                break;
+            }
+            case IR_FULL_NEG: {
+                Full a = Full::from_bits(
+                    slot_val(f, in.src1),
+                    slot_val(f, static_cast<uint8_t>(reg_index(in.src1) + 1)));
+                Full r = Full::sub(Full{}, a);
+                slot_ref(f, in.dst) = r.hi;
+                slot_ref(f, static_cast<uint8_t>(reg_index(in.dst) + 1)) =
+                    static_cast<int64_t>(r.lo);
+                break;
+            }
+            case IR_FULL_ADD: case IR_FULL_SUB:
+            case IR_FULL_MUL: case IR_FULL_DIV: case IR_FULL_CMP: {
+                Full a = Full::from_bits(
+                    slot_val(f, in.src1),
+                    slot_val(f, static_cast<uint8_t>(reg_index(in.src1) + 1)));
+                Full b = Full::from_bits(
+                    slot_val(f, in.src2),
+                    slot_val(f, static_cast<uint8_t>(reg_index(in.src2) + 1)));
+                switch (in.opcode) {
+                    case IR_FULL_ADD: {
+                        Full r = Full::add(a, b);
+                        slot_ref(f, in.dst) = r.hi;
+                        slot_ref(f, static_cast<uint8_t>(reg_index(in.dst) + 1)) =
+                            static_cast<int64_t>(r.lo);
+                        break;
+                    }
+                    case IR_FULL_SUB: {
+                        Full r = Full::sub(a, b);
+                        slot_ref(f, in.dst) = r.hi;
+                        slot_ref(f, static_cast<uint8_t>(reg_index(in.dst) + 1)) =
+                            static_cast<int64_t>(r.lo);
+                        break;
+                    }
+                    case IR_FULL_MUL: {
+                        Full r = Full::mul(a, b);
+                        slot_ref(f, in.dst) = r.hi;
+                        slot_ref(f, static_cast<uint8_t>(reg_index(in.dst) + 1)) =
+                            static_cast<int64_t>(r.lo);
+                        break;
+                    }
+                    case IR_FULL_DIV: {
+                        Full r = Full::div(a, b);
+                        slot_ref(f, in.dst) = r.hi;
+                        slot_ref(f, static_cast<uint8_t>(reg_index(in.dst) + 1)) =
+                            static_cast<int64_t>(r.lo);
+                        break;
+                    }
+                    case IR_FULL_CMP: {
+                        const int c = Full::cmp(a, b);
+                        bool ok = false;
+                        switch (in.flags) {
+                            case 0: ok = (c == 0); break;             // ==
+                            case 1: ok = (c != 0); break;             // !=
+                            case 2: ok = (c <  0); break;             // <
+                            case 3: ok = (c <= 0); break;             // <=
+                            case 4: ok = (c >  0); break;             // >
+                            case 5: ok = (c >= 0); break;             // >=
+                            default: ok = (c == 0); break;
+                        }
+                        slot_ref(f, in.dst) = ok ? 1 : 0;
+                        break;
+                    }
+                }
+                break;
+            }
+            case IR_FULL_FROM_F64: {
+                Full r = Full::from_f64_bits(slot_val(f, in.src1));
+                slot_ref(f, in.dst) = r.hi;
+                slot_ref(f, static_cast<uint8_t>(reg_index(in.dst) + 1)) =
+                    static_cast<int64_t>(r.lo);
+                break;
+            }
+            case IR_FULL_TO_F64: {
+                Full a = Full::from_bits(
+                    slot_val(f, in.src1),
+                    slot_val(f, static_cast<uint8_t>(reg_index(in.src1) + 1)));
+                slot_ref(f, in.dst) = a.to_f64_bits();
+                break;
+            }
+            // ---- explicit numeric conversions ----
+            case IR_I2F64: {
+                double d = static_cast<double>(slot_val(f, in.src1));
+                int64_t bits = 0;
+                std::memcpy(&bits, &d, sizeof(bits));
+                slot_ref(f, in.dst) = bits;
+                break;
+            }
+            case IR_F64_TO_I: {
+                double d = 0;
+                const int64_t bits = slot_val(f, in.src1);
+                std::memcpy(&d, &bits, sizeof(d));
+                // C-style conversion is UB outside the representable range;
+                // this VM reports it instead of fabricating a value.
+                if (!std::isfinite(d) || d >= 9223372036854775808.0 ||
+                    d < -9223372036854775808.0)
+                    throw JmsError("to_int: value out of int64 range");
+                slot_ref(f, in.dst) = static_cast<int64_t>(d);
+                break;
+            }
+            case IR_I2FULL:
+                // An integer is exactly representable: integer part = value,
+                // fractional part = 0.
+                slot_ref(f, in.dst) = slot_val(f, in.src1);
+                slot_ref(f, static_cast<uint8_t>(reg_index(in.dst) + 1)) = 0;
+                break;
+            case IR_FULL_TO_I: {
+                const int64_t hi = slot_val(f, in.src1);
+                const uint64_t lo = static_cast<uint64_t>(
+                    slot_val(f, static_cast<uint8_t>(reg_index(in.src1) + 1)));
+                // Q64.64 keeps a negative value in two's complement, so a
+                // negative NON-integer has hi one below the truncated value
+                // (e.g. -1.75 -> hi = -2, lo = 2^62). Truncation toward zero
+                // therefore adds 1 exactly for negative values with a non-zero
+                // fraction. A positive fraction can also have lo >= 2^63, so
+                // the sign of the whole value (hi), not of lo, decides.
+                slot_ref(f, in.dst) = (hi < 0 && lo != 0) ? hi + 1 : hi;
+                break;
+            }
+
+            case IR_STR_FMT: case IR_STR_APPEND: {
+                // A pool block is rounded up to 8 bytes, so its bytes vector
+                // carries trailing zero padding. The LOGICAL text therefore
+                // ends at the first zero byte: without this, `a=${x}` would
+                // store "a=" + 6 NULs + "42" and any real consumer would see
+                // an empty string.
+                auto block_text = [&](int64_t h) -> std::string {
+                    MemoryPool::Block* b = pool_.get(h);
+                    if (!b) throw JmsError("string operation on invalid handle");
+                    size_t n = 0;
+                    while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
+                    return std::string(b->bytes.begin(),
+                                       b->bytes.begin() + static_cast<long>(n));
+                };
+                std::string out = block_text(slot_val(f, in.src1));
+                if (in.opcode == IR_STR_FMT) {
+                    const int64_t v = slot_val(f, in.src2);
+                    char tmp[80] = {};
+                    int n = 0;
+                    switch (in.flags) {
+                        case 1: {                       // f64
+                            double d = 0;
+                            std::memcpy(&d, &v, sizeof(d));
+                            n = std::snprintf(tmp, sizeof(tmp), "%.17g", d);
+                            break;
+                        }
+                        case 2: {                       // f32
+                            const uint32_t b = static_cast<uint32_t>(v);
+                            float x = 0;
+                            std::memcpy(&x, &b, sizeof(x));
+                            n = std::snprintf(tmp, sizeof(tmp), "%.9g",
+                                              static_cast<double>(x));
+                            break;
+                        }
+                        case 3: {                       // full (register pair)
+                            Full fv = Full::from_bits(
+                                v, slot_val(f, static_cast<uint8_t>(
+                                    reg_index(in.src2) + 1)));
+                            const long double ld =
+                                static_cast<long double>(fv.hi) +
+                                static_cast<long double>(fv.lo) /
+                                    18446744073709551616.0L;
+                            n = std::snprintf(tmp, sizeof(tmp), "%.20Lg", ld);
+                            break;
+                        }
+                        case 4:                         // bool
+                            n = std::snprintf(tmp, sizeof(tmp), "%s",
+                                              v ? "true" : "false");
+                            break;
+                        default:                        // int
+                            n = std::snprintf(tmp, sizeof(tmp), "%lld",
+                                              static_cast<long long>(v));
+                            break;
+                    }
+                    if (n < 0) throw JmsError("string format failed");
+                    out.append(tmp, static_cast<size_t>(n));
+                } else {
+                    out += block_text(slot_val(f, in.src2));
+                }
+                const size_t padded = ((out.size() + 8) / 8) * 8;
+                const int64_t nh = pool_.alloc(4, static_cast<uint32_t>(padded));
+                MemoryPool::Block* nb = pool_.get(nh);
+                std::memcpy(nb->bytes.data(), out.data(), out.size());
+                std::memset(nb->bytes.data() + out.size(), 0, padded - out.size());
+                slot_ref(f, in.dst) = nh;
+                break;
+            }
+
+            case IR_NOP: break;
+            default:
+                throw JmsError("unknown opcode 0x" + [&]{
+                    std::ostringstream s; s << std::hex << static_cast<int>(in.opcode); return s.str();
+                }());
+        }
+        if (advance) ++frames_.back().pc;
+    }
+    return frames_.empty() ? StepOutcome::DONE : StepOutcome::CONTINUE;
+}
+
+// ---------------------------------------------------------------------------
+// 3.3 runtime service stub: one IR instruction (plus any CALL frames) against
+// the register/frame arrays owned by the translated code. Error-code protocol:
+// no C++ exception may cross the machine-code boundary.
+// ---------------------------------------------------------------------------
+int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
+                                  int64_t* slots, int64_t* frame,
+                                  uint32_t frame_count) {
+    last_error_.clear();
+    result_.steps = 0;              // per-service-call budget, not cumulative
+    try {
+        if (func_index >= m_.functions.size())
+            throw JmsError("service: function index out of range");
+        const LoadedFunction& fn = m_.functions[func_index];
+        if (pc >= fn.insts.size())
+            throw JmsError("service: pc out of range");
+
+        // The service Interpreter is long-lived: the logic stack and any
+        // dispatch-slot state must survive across service calls (6.1).
+        frames_.clear();
+        Frame f;
+        f.func_index = func_index;
+        f.pc = pc;
+        std::copy(slots, slots + SLOT_COUNT, f.regs);
+        f.slots.assign(frame, frame + frame_count);
+        f.has_ret = false;
+        frames_.push_back(std::move(f));
+
+        // A CALL/DISPATCH pushes a frame; keep stepping until control returns
+        // to the translated function (or the entry frame finishes).
+        const size_t depth = frames_.size();
+        uint32_t guard = 0;
+        do {
+            if (step_once() == StepOutcome::DONE) break;
+            if (++guard > 10000000u)
+                throw JmsError("service: step limit exceeded inside a call");
+        } while (frames_.size() > depth ||
+                 (!frames_.empty() && frames_.back().pc == pc));
+
+        if (!frames_.empty()) {
+            const Frame& out = frames_.back();
+            std::copy(out.regs, out.regs + SLOT_COUNT, slots);
+            const size_t n = std::min<size_t>(frame_count, out.slots.size());
+            std::copy(out.slots.begin(), out.slots.begin() + n, frame);
+        }
+        service_steps_total_ += result_.steps;
+        return 0;
+    } catch (const JmsError& e) {
+        last_error_ = e.what();
+        service_steps_total_ += result_.steps;
+        return 1;
+    } catch (const std::exception& e) {
+        last_error_ = e.what();
+        service_steps_total_ += result_.steps;
+        return 2;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3.3 runtime service stub host. The service Interpreter is created ONCE per
+// execution so the logic stack (6.1) and dispatch-slot state survive across
+// the many call sites a translated function may contain.
+// ---------------------------------------------------------------------------
+namespace {
+struct ServiceHost {
+    Interpreter* interp = nullptr;
+    int64_t*     frame  = nullptr;
+    uint32_t     frame_count = 0;
+    static int32_t step(void* self, uint32_t fi, uint32_t pc, int64_t* slots) {
+        auto* h = static_cast<ServiceHost*>(self);
+        return h->interp->service_step(fi, pc, slots, h->frame, h->frame_count);
+    }
+    static const char* error(void* self) {
+        return static_cast<ServiceHost*>(self)->interp->last_error();
+    }
+};
+} // namespace
+
+// ---------------------------------------------------------------------------
+// JER facade
+// ---------------------------------------------------------------------------
+bool JER::init(const std::string& path) {
+    msrt_ = std::make_unique<LoadedMsrt>(load_msrt(path));
+    return setup();
+}
+
+bool JER::init_from_bytes(std::vector<uint8_t> bytes, const std::string& name) {
+    msrt_ = std::make_unique<LoadedMsrt>(load_msrt_bytes(std::move(bytes), name));
+    return setup();
+}
+
+bool JER::setup() {
+    // 10.2: load bridges, prepare libffi call plans and resolve symbol
+    // addresses at load time. Nothing is written back into the image (INV-2).
+    ffi_ = std::make_unique<FfiRuntime>(msrt_->abis, msrt_->ffi_syms,
+                                        msrt_->ffi_fields, msrt_->ffi_structs,
+                                        msrt_->ffi_callbacks, os_exe_dir());
+
+    // 10.4: register the reverse invoker BEFORE execution and materialise
+    // every statically declared thunk once, at load time.
+    ffi_->set_jms_invoker([this](uint32_t fn, const int64_t* a, uint32_t n) {
+        return invoke_function(fn, a, n);
+    });
+    ffi_->prepare_static_closures();
+
+    // 3.1 component registry. Components live on JER and are shared by the
+    // template stub; the logic stack stays per-invocation (6.1).
+    comps_ = std::make_unique<JerComponents>();
+    comps_->pools = std::make_unique<MemoryPool>();
+    comps_->change = std::make_unique<ChangeTable>(
+        msrt_->changes, msrt_->functions.size(), msrt_->runtime_slots);
+    // Load-time slots exist so `run_change()` always finds something: without
+    // an implementation it must land on the root's own fallback, not on 0.
+    for (const auto& cs : msrt_->change_sets) {
+        if (!cs.at_load) continue;
+        if (cs.kind == 2) comps_->change->register_ext(cs.owner, cs.di, cs.impl);
+        else              comps_->change->set(cs.owner, cs.di, cs.impl);
+    }
+    comps_->abi_registry = ffi_.get();
+
+    // 3.7: every function starts UNRESOLVED; translate() upgrades it.
+    states_.clear();
+    for (size_t i = 0; i < msrt_->functions.size(); ++i) states_.emplace_back();
+    {
+        const std::string root = ump_root();
+        cache_ = root.empty() ? nullptr
+                              : std::make_unique<UmpCache>(root, platform_);
+    }
+
+    // Labelled classes are handed to their library once, after every component
+    // is ready and before any user code runs.
+    if (msrt_->meta_init != 0xFFFFFFFF)
+        invoke_function(msrt_->meta_init, nullptr, 0);
+    return true;
+}
+
+// Where translated code is cached. Defaults to the executable's directory
+// (`<exe>/ump/`), which keeps a copied bundle self-contained; JMS_UMP_DIR
+// redirects it, and JMS_NO_UMP=1 turns caching off entirely.
+std::string JER::ump_root() {
+    if (const char* off = std::getenv("JMS_NO_UMP")) {
+        if (off && *off && *off != '0') return std::string();
+    }
+    if (const char* dir = std::getenv("JMS_UMP_DIR")) {
+        if (dir && *dir) return dir;
+    }
+    return os_exe_dir();
+}
+
+void JER::set_env(const std::string& sym, int64_t value) { env_[sym] = value; }
+
+bool JER::is_library() const {
+    return msrt_ && std::memcmp(msrt_->header.magic, "MDLL", 4) == 0;
+}
+
+namespace {
+
+// One condition from the hook table: "ifdef:SYM" or "if:SYM>=7".
+bool eval_hook_cond(const std::string& spec,
+                    const std::map<std::string, int64_t>& env,
+                    std::string* why) {
+    if (spec.rfind("ifdef:", 0) == 0) {
+        const std::string sym = spec.substr(6);
+        auto it = env.find(sym);
+        if (it == env.end()) { *why = sym + " undefined"; return false; }
+        *why = sym + " defined";
+        return true;
+    }
+    if (spec.rfind("if:", 0) != 0) {
+        *why = "malformed condition '" + spec + "'";
+        return false;
+    }
+    const std::string rest = spec.substr(3);
+    const size_t p = rest.find_first_of("<>!=");
+    if (p == std::string::npos) {
+        *why = "malformed condition '" + spec + "'";
+        return false;
+    }
+    std::string op(1, rest[p]);
+    if (p + 1 < rest.size() && rest[p + 1] == '=') op += '=';
+    const std::string sym = rest.substr(0, p);
+    const int64_t value = std::strtoll(rest.c_str() + p + op.size(), nullptr, 10);
+    auto it = env.find(sym);
+    if (it == env.end()) { *why = sym + " undefined"; return false; }
+    const int64_t lhs = it->second;
+    bool ok = false;
+    if (op == ">=") ok = lhs >= value;
+    else if (op == ">") ok = lhs > value;
+    else if (op == "<=") ok = lhs <= value;
+    else if (op == "<") ok = lhs < value;
+    else if (op == "==") ok = lhs == value;
+    else if (op == "!=") ok = lhs != value;
+    *why = sym + "=" + std::to_string(lhs) + " " + op + " " +
+           std::to_string(value);
+    return ok;
+}
+
+} // namespace
+
+void JER::set_platform(const PlatformDesc& p) {
+    platform_ = p;
+    if (cache_) {
+        const std::string root = ump_root();
+        cache_ = root.empty() ? nullptr
+                              : std::make_unique<UmpCache>(root, platform_);
+    }
+    states_.clear();
+    if (msrt_)
+        for (size_t i = 0; i < msrt_->functions.size(); ++i) states_.emplace_back();
+}
+
+void JER::shutdown() {
+    states_.clear();
+    comps_.reset();
+    ffi_.reset();
+    msrt_.reset();
+    cache_.reset();
+}
+LoadedMsrt* JER::load(const std::string& path) {
+    return init(path) ? msrt_.get() : nullptr;
+}
+
+NativeFunction* JER::translate(uint32_t func_index, bool is_entry) {
+    if (!msrt_ || !cache_ || func_index >= states_.size()) return nullptr;
+    FunctionState& st = states_[func_index];
+    if (st.track == ExecutionTrack::TRACK_TRANSLATED && st.translated_code)
+        return st.translated_code.get();
+
+    Translator tr(platform_);
+    auto nf = tr.translate(*msrt_, func_index, is_entry);
+    if (!nf) {
+        // 3.7: unresolvable IR stays on the template stub. pending_count is
+        // the number of opcodes outside the emitted subset, NOT a counter.
+        uint32_t pending = 0;
+        for (const auto& in : msrt_->functions[func_index].insts)
+            if (!Translator::supports_opcode(in.opcode)) ++pending;
+        st.track = ExecutionTrack::TRACK_UNRESOLVED;
+        st.pending_count = pending;
+        return nullptr;
+    }
+
+    // 3.6: cache the translation result. A cached image that differs from a
+    // fresh deterministic translation is an INV-1 violation, not a cache hit.
+    // Only the C++ ENTRY has the ABI prologue; an inline CALL target emits a
+    // different (but equally deterministic) prologue. The 2.0 cache keys only
+    // by function index, so neither case is cached when CALL is in play.
+    const bool cacheable = cache_ && is_entry && nf->call_patches.empty();
+    if (cacheable) {
+        const std::string cp = cache_->path_for(msrt_->header.content_hash, func_index);
+        auto cached = cache_->load(cp, msrt_->header.content_hash);
+        if (cached) {
+            if (cached->code != nf->code)
+                throw JmsError("INV-1 violated: cached translation differs from "
+                               "the deterministic translation");
+        } else {
+            cache_->save(cp, *nf, msrt_->header.content_hash);
+        }
+    }
+
+    st.translated_code = std::move(nf);
+    st.track = ExecutionTrack::TRACK_TRANSLATED;
+    st.pending_count = 0;
+    return st.translated_code.get();
+}
+
+int64_t JER::alloc_handle(uint8_t level, uint32_t size) {
+    return comps_->pools->alloc(level, size);
+}
+void* JER::alloc(uint8_t level, uint32_t size) {
+    // 3.1 signature, 7.3 semantics: an opaque handle encoded as a pointer.
+    // It must never be dereferenced, and the ABI never retains it.
+    const uint64_t h = static_cast<uint64_t>(alloc_handle(level, size));
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(h));
+}
+void JER::free(void* ptr) {
+    free_block(static_cast<int64_t>(reinterpret_cast<uintptr_t>(ptr)));
+}
+void JER::free_block(int64_t handle) { comps_->pools->free(handle); }
+bool JER::migrate_block(int64_t handle, uint8_t target_level) {
+    if (!comps_ || !ffi_) return false;
+    return comps_->pools->migrate(handle, target_level, &ffi_->handles());
+}
+uint32_t JER::dispatch(uint32_t owner, uint32_t di) {
+    return comps_->change->dispatch(owner, di);
+}
+void* JER::dispatch(FunctionObject* func, uint64_t tag) {
+    const uint32_t owner = func ? func->index : 0;
+    const uint32_t impl = dispatch(owner, static_cast<uint32_t>(tag));
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(impl));
+}
+size_t JER::translated_count() const {
+    return static_cast<size_t>(std::count_if(
+        states_.begin(), states_.end(), [](const FunctionState& s) {
+            return s.track == ExecutionTrack::TRACK_TRANSLATED;
+        }));
+}
+size_t JER::unresolved_count() const {
+    return states_.size() - translated_count();
+}
+
+int64_t JER::invoke_function(uint32_t func_index,
+                             const int64_t* args, uint32_t argc) {
+    // A fresh template-stub context for a foreign callback: shared pool /
+    // dispatch slots, but its own frame and logic stack (re-entrant).
+    Interpreter nested(*msrt_, *ffi_, *comps_);
+    return nested.run_function(func_index, args, argc);
+}
+
+void JER::verify_image_immutable() const {
+    if (!msrt_) return;
+    // INV-2 / 2.8 testable condition: re-hash the in-memory image and compare
+    // it against the hash sealed in the header. Any runtime write is detected.
+    if (hash_msrt(msrt_->image_bytes, msrt_->image_size) != msrt_->header.content_hash)
+        throw JmsError("INV-2 violated: the .msrt image was modified at runtime");
+}
+
+RunResult JER::execute(RunOptions opt) {
+    if (!msrt_ || !ffi_ || !comps_) throw JmsError("JER not initialized");
+    verify_image_immutable();
+    ffi_->set_jms_invoker([this](uint32_t fn, const int64_t* a, uint32_t n) {
+        return invoke_function(fn, a, n);
+    });
+
+    // @edit/@add apply before anything runs; their conditions are a RUNTIME
+    // decision (`#` in the source), evaluated against the environment this
+    // process actually found.
+    hooks_decision_.clear();
+    if (!msrt_->hooks.empty()) {
+        if (env_.empty()) {
+#if defined(_WIN32)
+            env_["___windows___"] = 10;
+#elif defined(__linux__)
+            env_["___linux___"] = 6;
+#endif
+            env_["___jms___"] = 1;
+        }
+        for (const auto& hk : msrt_->hooks) {
+            bool applied = true;
+            std::string detail;
+            if (!hk.cond.empty()) {
+                size_t start = 0;
+                for (;;) {
+                    const size_t comma = hk.cond.find(',', start);
+                    const std::string one = hk.cond.substr(
+                        start, comma == std::string::npos ? std::string::npos
+                                                          : comma - start);
+                    std::string why;
+                    applied = eval_hook_cond(one, env_, &why) && applied;
+                    detail += (detail.empty() ? "" : " && ") + why;
+                    if (comma == std::string::npos) break;
+                    start = comma + 1;
+                }
+            } else {
+                detail = "unconditional";
+            }
+            hooks_decision_.push_back(
+                std::string(hk.is_edit ? "@edit " : "@add  ") + hk.object +
+                (hk.member.empty() ? "" : "::" + hk.member) + ": " +
+                (applied ? "applied" : "skipped") + " (" + detail + ")");
+        }
+    }
+
+    uint32_t entry = msrt_->header.entry_index;
+    if (!opt.entry.empty()) {
+        // `@entry` selection by name: the image may carry several entries and
+        // the header only records the default one.
+        bool found = false;
+        for (uint32_t i = 0; i < msrt_->functions.size(); ++i)
+            if (msrt_->functions[i].name == opt.entry) { entry = i; found = true; break; }
+        if (!found) throw JmsError("no @entry named '" + opt.entry + "'");
+    }
+    std::vector<const NativeFunction*> program;
+    if (opt.engine != Engine::TEMPLATE) {
+        // 3.3 inline CALL: every function goes into ONE code page. A missing
+        // translation makes the whole program fall back to the template stub.
+        bool complete = true;
+        for (uint32_t i = 0; i < msrt_->functions.size(); ++i) {
+            NativeFunction* f = translate(i, i == entry);
+            if (!f) complete = false;
+            program.push_back(f);
+        }
+        if (!complete) program.clear();
+    }
+    if (opt.engine == Engine::NATIVE && program.empty())
+        throw JmsError("a function is TRACK_UNRESOLVED: deterministic "
+                       "translation is not available (" +
+                       std::string(Translator::subset_name()) + ")");
+
+    RunResult r;
+    if (!program.empty()) {
+        // One contiguous frame area, sliced into 64 layers of `stride`
+        // slots; r12 moves one layer per inline CALL and back on return.
+        uint32_t stride = 8;
+        for (const auto& f : msrt_->functions)
+            stride = std::max(stride, std::max<uint32_t>(f.spill_count, 1u) * 8u);
+        stride = (stride + 7u) & ~7u;
+        // The register file is inline in the context (see NativeContext); the
+        // service stub receives a pointer to it from the emitted `lea`.
+        auto frame = std::make_unique<int64_t[]>(static_cast<size_t>(stride / 8) * 64);
+        RunOptions service_opt;
+        service_opt.max_steps = opt.max_steps;
+        // The service stub answers argc()/argv(i) too, so it needs the same
+        // argument vector as the interpreter.
+        service_opt.args = opt.args;
+        Interpreter service(*msrt_, *ffi_, *comps_, service_opt);
+        ServiceHost host{&service, frame.get(), stride / 8};
+
+        NativeContext ctx;
+        ctx.slots = ctx.regs;
+        ctx.max_steps = static_cast<uint32_t>(
+            std::min<uint64_t>(opt.max_steps, UINT32_MAX));
+        ctx.service_self = &host;
+        ctx.service_step = &ServiceHost::step;
+        ctx.last_error = &ServiceHost::error;
+        r.value = Executor::execute_program(program, entry, &ctx,
+                                            frame.get(), stride);
+        r.steps = ctx.steps + service.steps_consumed();
+        r.engine_used = "native";
+        r.native_hash = program[entry] ? program[entry]->hash : 0;
+    } else {
+        // 3.7 TRACK_UNRESOLVED template stub (also the correctness oracle).
+        Interpreter interpreter(*msrt_, *ffi_, *comps_, opt);
+        r = (entry == msrt_->header.entry_index) ? interpreter.run()
+                                                 : interpreter.run_entry(entry);
+        r.engine_used = "template";
+    }
+    verify_image_immutable();
+    r.hooks = hooks_decision_;
+    return r;
+}
+
+} // namespace jms

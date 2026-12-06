@@ -1,0 +1,42 @@
+; EXPECT 1
+; Whitepaper 10.3: explicit-offset struct fields. `type:name@offset` lets a
+; declaration express a union (overlapping offsets, collapsed to the widest
+; member) and a nested struct flattened into absolute offsets. The bridge
+; inserts padding so libffi's computed layout matches the declaration.
+
+.abi c ffi_sample
+.struct c Pair natural i64:a@0 i64:b@8
+.struct c Union64 natural i64:wide@0 i32:narrow@0
+.ffi c pair_sum i64($Pair)
+.ffi c union_wide i64($Union64)
+
+.func main
+entry
+  ; ---- flattened nested struct: { a=20, b=22 } -> 42 ----
+  FFI_BOX r0, Pair
+  MOV_IMM64 r1, 20
+  FFI_BOX_SET r0, r1, 0
+  MOV_IMM64 r1, 22
+  FFI_BOX_SET r0, r1, 1
+  FFI_CALL r2, 1, pair_sum
+  MOV_IMM r3, 42
+  CMP r4, r2, r3
+  TEST r4, r4
+  BRANCH_TRUE r4, fail
+
+  ; ---- union: writing wide at offset 0 must reach C's wide member ----
+  FFI_BOX r0, Union64
+  MOV_IMM64 r1, 99
+  FFI_BOX_SET r0, r1, 0
+  FFI_CALL r2, 1, union_wide
+  MOV_IMM r3, 99
+  CMP r4, r2, r3
+  TEST r4, r4
+  BRANCH_TRUE r4, fail
+
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

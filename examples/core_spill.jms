@@ -1,0 +1,21 @@
+// EXPECT 55
+// Stage 2: explicit spill discipline (whitepaper 2.7). main has 10 locals
+// and sum8 takes the full 8-argument budget, so spill_count exceeds the
+// interpreter's default 8 frame slots.
+int sum8(int a, int b, int c, int d, int e, int f, int g, int h) {
+    return a + b + c + d + e + f + g + h;
+}
+
+int main() {
+    int a0 = 1;
+    int a1 = 2;
+    int a2 = 3;
+    int a3 = 4;
+    int a4 = 5;
+    int a5 = 6;
+    int a6 = 7;
+    int a7 = 8;
+    int a8 = 9;
+    int a9 = 10;
+    return sum8(a0, a1, a2, a3, a4, a5, a6, a7) + a8 + a9;
+}

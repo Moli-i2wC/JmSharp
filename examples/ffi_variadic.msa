@@ -1,0 +1,37 @@
+; EXPECT 1
+; Whitepaper 10.3: a variadic FFI signature `i64(i64,...)`. The first argument
+; is the fixed count; the remaining int64 bit patterns form the variadic tail.
+; libffi needs the ACTUAL argument count, so the bridge prepares a fresh cif
+; per call with ffi_prep_cif_var while keeping the fixed part validated once.
+
+.abi c ffi_sample
+.ffi c sum_varargs i64(i64,...)
+
+.func main
+entry
+  MOV_IMM r0, 3
+  MOV_IMM r1, 10
+  MOV_IMM r2, 20
+  MOV_IMM r3, 30
+  FFI_CALL r4, 4, sum_varargs
+  MOV_IMM r5, 60
+  CMP r6, r4, r5
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  ; A second call with a different arity must use a different cif.
+  MOV_IMM r0, 2
+  MOV_IMM r1, 100
+  MOV_IMM r2, 7
+  FFI_CALL r4, 3, sum_varargs
+  MOV_IMM r5, 107
+  CMP r6, r4, r5
+  TEST r6, r6
+  BRANCH_TRUE r6, fail
+
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end

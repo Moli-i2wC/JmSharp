@@ -1,0 +1,52 @@
+; EXPECT 1
+; Reverse bridge: foreign C calls JMS functions through real libffi closures
+; (ffi_closure_alloc + ffi_prep_closure_loc). The callback runs in a fresh
+; interpreter context, so re-entrant foreign->JMS->foreign calls are safe.
+.abi c ffi_sample
+.callback c cb_add i64(i32,i32)
+.callback c cb_echo_f64 f64(f64,f64)
+.ffi c apply_twice i64(ptr,i32,i32)
+.ffi c apply_f64 f64(ptr,f64,f64)
+
+.func cb_add_impl
+  ADD r2, r0, r1
+  RET r2
+.end
+
+.func cb_echo_f64_impl
+  MOV_REG r2, r0          ; echo the first f64 bit pattern
+  RET r2
+.end
+
+.func main
+entry
+  ; ---- integer callback: (3+4) + (4+4) = 15 ----
+  FFI_CLOSURE r5, cb_add_impl, cb_add
+  MOV_REG r0, r5
+  MOV_IMM r1, 3
+  MOV_IMM r2, 4
+  FFI_CALL r6, 3, apply_twice
+  MOV_IMM r7, 15
+  CMP r15, r6, r7
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  FFI_CB_FREE r5
+
+  ; ---- floating-point callback: echo(2.0) + echo(4.0) = 6.0 ----
+  FFI_CLOSURE r5, cb_echo_f64_impl, cb_echo_f64
+  MOV_REG r0, r5
+  MOV_IMM64 r1, 4611686018427387904
+  MOV_IMM64 r2, 4613937818241073152
+  FFI_CALL r6, 3, apply_f64
+  MOV_IMM64 r7, 4618441417868443648
+  CMP r15, r6, r7
+  TEST r15, r15
+  BRANCH_TRUE r15, fail
+  FFI_CB_FREE r5
+
+  MOV_IMM r0, 1
+  RET r0
+fail:
+  MOV_IMM r0, 0
+  RET r0
+.end
