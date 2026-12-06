@@ -1,0 +1,42 @@
+JmSharp
+Copyright (C) 2026 J.C.纪苍 (https://github.com/Moli-i2wC)
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program.  If not, see <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+附加条款（GPLv3 第 7(b) 条：保留作者署名）
+Additional terms under GPLv3 Section 7(b): Preservation of author attribution
+------------------------------------------------------------------------------
+
+GPLv3 第 7(b) 条允许在受保护作品上附加"保留作者署名"的条款。据此附加：
+
+1. 任何分发本作品或其衍生作品的行为，必须在以下位置之一显著保留来源说明：
+
+       "本项目的部分代码或语法体系来自 JmSharp
+        (https://github.com/Moli-i2wC/JmSharp)，作者 J.C.纪苍"
+
+2. 本条同样适用于**采用 JmS 语法体系**（包括 `@` 注解、`$` 指令、`~>` 契约、
+   `@logic` 运算符绑定、change 热替换模型）的语言实现或项目。这一条是署名要求，
+   不构成对 GPLv3 其他权利的限制。
+
+3. 该署名义务随分发链传递：下游分发者须同样保留本条。
+
+Under GPLv3 Section 7(b), the following additional term is added: any
+distribution of this work or a derivative work must retain, in a prominent
+place, the attribution shown in item 1 above. Item 2 extends the same
+attribution requirement to language implementations or projects that adopt the
+JmS syntax system. This is an attribution requirement only; it does not limit
+any other right granted by GPLv3.
+
+------------------------------------------------------------------------------
+SPDX-License-Identifier: GPL-3.0-or-later
