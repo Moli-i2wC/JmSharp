@@ -178,6 +178,9 @@ struct JFunc {
     // A lifted lambda shares its body with every occurrence of the same source
     // position; `body` stays empty in that case (docs/CLOSURE.md 7.2).
     std::shared_ptr<std::vector<StmtPtr>> body_ref;
+    // Captures read out of the hidden `__env` parameter, in this order:
+    // `__env[0]` holds the function index, captures start at [1].
+    std::vector<std::string> caps_from_env;
     JChangeKind change = JChangeKind::None;
     JContract   contract;
     // `@entry` marks an entry method; `@main(priority = N)` orders several of

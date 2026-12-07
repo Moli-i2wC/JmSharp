@@ -1094,16 +1094,25 @@ private:
                 // A lambda used as a VALUE: a one-element closure block holding
                 // the function index. Static STORE keeps the value in src2
                 // (docs: see IR_STORE in runtime.cpp), not in dst.
-                if (!e.caps.empty())
-                    err({e.line, e.col}, ec::kType,
-                        "an escaping closure cannot capture yet; call it "
-                        "immediately or drop the capture list");
                 const std::string fn = add_lambda(e);
+                const size_t ncap = e.caps.size();
                 const int d = temp(e.line);
-                emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0, 8));
+                emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0,
+                               static_cast<int64_t>((ncap + 1) * 8)));
                 const int idx = temp(e.line);
                 emit_mov_imm(idx, sigs_.at(fn).index, false);
                 emit(make_inst(IR_STORE, 0, R(d), R(idx), 0));
+                for (size_t ci = 0; ci < ncap; ++ci) {
+                    auto cv = vars_.find(e.caps[ci]);
+                    if (cv == vars_.end())
+                        err({e.line, e.col}, ec::kType,
+                            "captured name '" + e.caps[ci] + "' is not in scope");
+                    int vr = cv->second.frame
+                                 ? reload_value(cv->second.slot, e.line)
+                                 : static_cast<int>(cv->second.slot);
+                    emit(make_inst(IR_STORE, 0, R(d), R(vr),
+                                   static_cast<int64_t>((ci + 1) * 8)));
+                }
                 next_temp_ = d + 1;
                 return {d, JType::Mpit};
             }
@@ -1939,15 +1948,13 @@ private:
         f->name = name;
         f->ret  = JType::Int;
         f->line = lam.line;
-        for (const auto& c : lam.caps) {          // captures become parameters
-            auto it = vars_.find(c);
-            if (it == vars_.end())
+        // Captures travel through the environment block, not the parameter
+        // list; the body reads them back by offset (see gen_func).
+        for (const auto& c : lam.caps) {
+            if (vars_.find(c) == vars_.end())
                 err({lam.line, lam.col}, ec::kType,
                     "captured name '" + c + "' is not in scope");
-            JParam p;
-            p.type = it->second.type;
-            p.name = c;
-            f->params.push_back(p);
+            f->caps_from_env.push_back(c);
         }
         // The environment is the hidden first parameter: r0 carries the
         // closure block, explicit arguments start at r1.
@@ -2004,21 +2011,31 @@ private:
         // Captures first, then the explicit arguments: the lifted function's
         // parameter list is exactly that order.
         std::vector<uint32_t> parked;
-        // Hidden environment argument: an immediately-invoked lambda has no
-        // escaped captures, so an empty block stands in for it.
+        // Hidden environment argument: [function index, captures...]. Captures
+        // are evaluated HERE, at creation time -- that is what makes the value
+        // a closure rather than a late-bound parameter.
         {
+            const size_t ncap = lam.caps.size();
             const int eh = temp(lam.line);
-            emit(make_inst(IR_POOL_ALLOC, R(eh), 4, 0, 8));
-            parked.push_back(spill_value(eh));
-        }
-        for (const auto& c : lam.caps) {
-            auto it = saved.find(c);
-            if (it->second.frame) {
-                const int rr = reload_value(it->second.slot, lam.line);
-                parked.push_back(spill_value(rr));
-            } else {
-                parked.push_back(spill_value(static_cast<int>(it->second.slot)));
+            emit(make_inst(IR_POOL_ALLOC, R(eh), 4, 0,
+                           static_cast<int64_t>((ncap + 1) * 8)));
+            const int ix = temp(lam.line);
+            emit_mov_imm(ix, sigs_.at(name).index, false);
+            emit(make_inst(IR_STORE, 0, R(eh), R(ix), 0));
+            for (size_t ci = 0; ci < ncap; ++ci) {
+                auto it = saved.find(lam.caps[ci]);
+                if (it == saved.end())
+                    err({lam.line, lam.col}, ec::kType,
+                        "captured name '" + lam.caps[ci] + "' is not in scope");
+                int vr;
+                if (it->second.frame)
+                    vr = reload_value(it->second.slot, lam.line);
+                else
+                    vr = static_cast<int>(it->second.slot);
+                emit(make_inst(IR_STORE, 0, R(eh), R(vr),
+                               static_cast<int64_t>((ci + 1) * 8)));
             }
+            parked.push_back(spill_value(eh));
         }
         for (const auto& a : call.args) {
             Val v = eval(*a, base);
@@ -3187,6 +3204,21 @@ private:
         }
         temp_base_ = TEMP_BASE;
         next_temp_ = TEMP_BASE;
+        if (!f.caps_from_env.empty()) {
+            // Read each captured value out of the environment block. The env
+            // handle arrived in r0; park it first so LOAD cannot clobber it.
+            const uint32_t env_slot = spill_value(0);
+            for (size_t ci = 0; ci < f.caps_from_env.size(); ++ci) {
+                const int env_reg = reload_value(env_slot, f.line);
+                const int tmp = temp(f.line);
+                emit(make_inst(IR_LOAD, R(tmp), R(env_reg), 0,
+                               static_cast<int64_t>((ci + 1) * 8)));
+                VarInfo cv = alloc_var(JType::Int, f.line);
+                store_var(cv, {tmp, JType::Int}, f.line);
+                vars_[f.caps_from_env[ci]] = cv;
+                next_temp_ = temp_base_;
+            }
+        }
         if (f.body_ref) gen_stmts(*f.body_ref);
         else            gen_stmts(f.body);
 
