@@ -1910,7 +1910,46 @@ private:
         return {d, ret};
     }
 
+    // `[x](int a) { return a + x; }(3)`: an immediately-invoked lambda.
+    // Captures and parameters become locals for the duration of the body, and
+    // the body must currently be a single `return <expr>;` -- the general
+    // form needs function lifting (docs/CLOSURE.md stage 2).
+    Val eval_iife(const Expr& call, int base) {
+        const Expr& lam = *call.a;
+        auto saved = vars_;
+        Val out{0, JType::Int};
+        for (size_t i = 0; i < lam.caps.size(); ++i) {
+            auto it = saved.find(lam.caps[i]);
+            if (it == saved.end())
+                err({lam.line, lam.col}, ec::kType,
+                    "captured name '" + lam.caps[i] + "' is not in scope");
+            vars_[lam.caps[i]] = it->second;          // same slot: by-value copy
+        }
+        if (lam.lparams.size() != call.args.size())
+            err({call.line, call.col}, ec::kArgs,
+                "lambda takes " + std::to_string(lam.lparams.size()) +
+                " arguments, got " + std::to_string(call.args.size()));
+        for (size_t i = 0; i < lam.lparams.size(); ++i) {
+            Val a = eval(*call.args[i], base);
+            require_type(a.type, lam.lparams[i].type, {call.line, call.col},
+                         "lambda argument");
+            VarInfo vi = alloc_var(lam.lparams[i].type, lam.line);
+            if (lam.lparams[i].type == JType::Obj)
+                vi.cls = lam.lparams[i].type_name;
+            store_var(vi, a, lam.line);
+            vars_[lam.lparams[i].name] = vi;
+        }
+        if (lam.lbody.size() != 1 || lam.lbody[0]->kind != StmtKind::Return ||
+            !lam.lbody[0]->expr)
+            err({lam.line, lam.col}, ec::kType,
+                "a lambda body must be a single 'return <expr>;' for now");
+        out = eval(*lam.lbody[0]->expr, base);
+        vars_ = saved;
+        return out;
+    }
+
     Val eval_call(const Expr& e, int base) {
+        if (e.a && e.a->kind == ExprKind::Lambda) return eval_iife(e, base);
         // `logic::begin(c)`: a function operator. The binding is static, so
         // this compiles to a direct CALL -- unlike change, which needs a
         // dispatch slot.

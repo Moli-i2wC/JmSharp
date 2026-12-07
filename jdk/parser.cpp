@@ -1376,6 +1376,50 @@ private:
             e->bval = take().kind == Tok::KwTrue;
             return e;
         }
+        // `[x, y](int a) { ... }`: a lambda. Captures are copied by value into
+        // an environment object at the call site; one source position always
+        // lifts to ONE hidden function, so instances share code.
+        if (at(Tok::LBracket)) {
+            DiagPos ll = here();
+            take();                                       // '['
+            auto lam = mk(ExprKind::Lambda, ll);
+            if (!at(Tok::RBracket)) {
+                for (;;) {
+                    lam->caps.push_back(expect(Tok::Ident, "captured name").text);
+                    if (!eat(Tok::Comma)) break;
+                }
+            }
+            expect(Tok::RBracket, "']' after the capture list");
+            expect(Tok::LParen, "'(' after the capture list");
+            if (!at(Tok::RParen)) {
+                for (;;) {
+                    JParam lp;
+                    lp.line = here().line;
+                    lp.type = parse_type(false);
+                    if (lp.type == JType::Param || lp.type == JType::Obj)
+                        lp.type_name = last_type_name_;
+                    lp.name = expect(Tok::Ident, "parameter name").text;
+                    lam->lparams.push_back(lp);
+                    if (!eat(Tok::Comma)) break;
+                }
+            }
+            expect(Tok::RParen, "')' after the parameters");
+            lam->lbody = parse_block();
+            if (at(Tok::LParen)) {                        // immediate call
+                take();
+                auto call = mk(ExprKind::Call, ll);
+                call->a = std::move(lam);
+                if (!at(Tok::RParen)) {
+                    for (;;) {
+                        call->args.push_back(parse_expr());
+                        if (!eat(Tok::Comma)) break;
+                    }
+                }
+                expect(Tok::RParen, "')' after the arguments");
+                return call;
+            }
+            return lam;
+        }
         if (eat(Tok::LParen)) {
             auto e = parse_expr();
             expect(Tok::RParen, "')'");

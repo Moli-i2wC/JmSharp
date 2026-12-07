@@ -68,13 +68,23 @@ const char* jtype_name(JType t);
 
 struct Expr;
 using ExprPtr = std::unique_ptr<Expr>;
+struct Stmt;                       // lambdas hold a body of statements
+using StmtPtr = std::unique_ptr<Stmt>;
 enum class ExprKind : uint8_t {
     IntLit, BoolLit, StrLit, StrInterp, F64Lit, F32Lit, FullLit,
     Var, Unary, Binary, Call, Index,
     New,        // `new Point(1, 2)` -- `a` = args
     Member,     // `p.x`              -- a = object, name = field
-    MethodCall  // `p.move(3)`        -- a = object, name = method, args
+    MethodCall, // `p.move(3)`        -- a = object, name = method, args
+    Lambda      // `[x](int a) { ... }` -- caps, params, body (closure)
 };
+struct JParam {
+    JType type = JType::Int;
+    std::string name;
+    size_t line = 1;
+    std::string type_name;   // `T` when type == Param
+};
+
 struct Expr {
     ExprKind kind = ExprKind::IntLit;
     int64_t  ival = 0;
@@ -82,6 +92,12 @@ struct Expr {
     std::string name;                 // Var / Call / StrLit (decoded text)
     std::string op;                   // Unary / Binary
     ExprPtr a, b;                     // operands; Index: a=base, b=subscript
+    // Lambda only: capture names, declared parameters, body statements. The
+    // same source position always lifts to ONE hidden function; instances
+    // differ only by the environment object passed at the call site.
+    std::vector<std::string> caps;
+    std::vector<JParam>      lparams;
+    std::vector<StmtPtr>     lbody;
     std::vector<ExprPtr> args;        // Call
     int64_t dispatch_seq = -1;        // f[tag(n)](...): Change dispatch index
     size_t  line = 1;                 // 1-based
@@ -136,13 +152,6 @@ struct JHook {
     std::string         member;           // "init_program" (may be empty)
     std::vector<JCond>  conds;            // all must hold (&&)
     size_t              line = 1;
-};
-
-struct JParam {
-    JType type = JType::Int;
-    std::string name;
-    size_t line = 1;
-    std::string type_name;   // `T` when type == Param
 };
 
 // v0.1.0 change 篇 / 符号篇: @root / @change / @Lchange plus the `~>`

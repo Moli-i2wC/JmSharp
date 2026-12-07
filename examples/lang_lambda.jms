@@ -1,0 +1,12 @@
+// EXPECT 55
+// lambda：`[捕获](参数) { return 表达式; }`，按值捕获，立即调用。
+// 当前是内联展开；"同一源码只生成一份代码"的函数提升是下一阶段（docs/CLOSURE.md）。
+int main() {
+    int base = 10;
+
+    int a = [](int x) { return x * 2; }(5);         // 10
+    int b = [base](int x) { return x + base; }(5);  // 15
+    int c = [base](int y) { return y * base; }(3);  // 30
+
+    return a + b + c;    // 55
+}
