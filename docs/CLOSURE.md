@@ -61,7 +61,7 @@ int b = [base](int x) { return x + base; }(5);   // 15
 | ①.5 IIFE 内联 | **完成** | 立即调用内联展开：捕获按值进局部，体须是单个 `return <expr>;` |
 | ② 函数提升 | **完成** | 走 `extra_` 通道，捕获作为前置参数；同一源码位置只生成一个函数 |
 | ③ 环境对象 | 未开始 | 依赖 ② |
-| ④ 逃逸闭包 | 未开始 | 需要 `CALL_INDIRECT` 与环境生命周期 |
+| ④ 逃逸闭包 | **受阻** | `IR_CALL_INDIRECT` 已落地（IR + runtime + native 三处）；但第一次实现运行时读出错误索引，已撤回，见 §8 |
 
 **①.5 已被 ② 取代**：`eval_iife` 现在先 `add_lambda` 再发 CALL，不再内联展开。
 
@@ -137,3 +137,49 @@ GC 就位后，再切回环境对象。
 - 同一 `[base](int x)` 源码位置，出现在两个不同 `base` 的上下文里，**映像里只有一个 `__lambda` 函数**；
 - 两次调用结果不同（`base` 各按各的传）；
 - `jms dump` 里能看到该函数只出现一次。
+
+---
+
+## 8. 阶段 ④ 的第一次尝试与失败（2026-12-07）
+
+### 已落地
+
+`IR_CALL_INDIRECT = 0x47`：
+
+- `common/jms_core.h`：opcode 与名字；
+- `jer/runtime.cpp`：从 src1 的池块里按 `imm` 偏移读 8 字节作为函数索引，`push_frame`；
+- `jer/native.cpp`：归入服务指令（交回解释器执行，不做内联）。
+
+这三处是**独立可用的地基**，与 codegen 无关。
+
+### 失败点
+
+按设计生成闭包块（`POOL_ALLOC` → `MOV_IMM 索引` → `STORE` → `CALL_INDIRECT`），
+反汇编看起来完全正确：
+
+```
+POOL_ALLOC d=r0 imm=8
+MOV_IMM   d=r1 imm=2        ; 函数索引 2
+STORE     d=r1 a=r0 imm=0   ; 块[0] = 2
+...
+CALL_INDIRECT d=r0 a=r0 imm=0
+```
+
+运行时报 `call target out of range: 4` —— 读到的是**池块句柄本身**（4），不是块里的内容。
+说明 `STORE` 与 `CALL_INDIRECT` 对"句柄 + 偏移"的解释不一致，或 STORE 未生效。
+
+### 处理
+
+**撤回 codegen 侧的两处改动**（lambda 作为值、mpit 变量的间接调用），
+只保留 IR 指令定义。理由：半成品比没有更危险——它看起来能编译，跑起来却是错的。
+
+### 下一步要先确认的事
+
+| # | 问题 |
+|---|---|
+| a | `STORE` 的 `src1` 到底是句柄还是块指针？LOAD 的 `src1` 是句柄（`pool_.get`） |
+| b | `POOL_ALLOC` 写入 dst 的是句柄还是别的值？`slot_ref(f,dst) = pool_.alloc(...)` 的返回值含义 |
+| c | 池块句柄的编号是否为 1-based，而 `pool_.get` 期望 0-based |
+
+一条对照实验就能定性：写 `mpit b = alloc(1); b[0] = 7; return b[0];`，
+看 `STORE` + `LOAD` 这一对是否自洽。

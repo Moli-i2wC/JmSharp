@@ -55,6 +55,7 @@ enum IROpcode : uint8_t {
 
     IR_JUMP         = 0x40, IR_BRANCH_TRUE = 0x41, IR_BRANCH_FALSE = 0x42,
     IR_CALL         = 0x43, IR_DISPATCH    = 0x44,
+    IR_CALL_INDIRECT = 0x47,        // src1: pool handle holding a function index
     IR_RET          = 0x45, IR_RET_VOID    = 0x46,
 
     IR_SHORT_CIRCUIT_TRUE  = 0x50,
@@ -706,6 +707,7 @@ inline const char* opcode_name(uint8_t op) {
         case IR_BRANCH_TRUE: return "BRANCH_TRUE";
         case IR_BRANCH_FALSE: return "BRANCH_FALSE";
         case IR_CALL: return "CALL";
+        case IR_CALL_INDIRECT: return "CALL_INDIRECT";
         case IR_DISPATCH: return "DISPATCH";
         case IR_RET: return "RET";
         case IR_RET_VOID: return "RET_VOID";

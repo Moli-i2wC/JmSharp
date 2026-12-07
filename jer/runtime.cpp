@@ -1578,6 +1578,18 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 push_frame(static_cast<uint32_t>(in.imm), f, in.dst);
                 advance = false;
                 break;
+            case IR_CALL_INDIRECT: {
+                // src1 holds a pool handle; the first 8 bytes at `imm` are the
+                // callee's function index. This is how an escaped closure is
+                // invoked (docs/CLOSURE.md stage 4).
+                MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
+                if (!b) throw JmsError("CALL_INDIRECT on invalid pool handle");
+                int64_t idx = 0;
+                std::memcpy(&idx, b->bytes.data() + in.imm, sizeof idx);
+                push_frame(static_cast<uint32_t>(idx), f, in.dst);
+                advance = false;
+                break;
+            }
             case IR_DISPATCH: {
                 uint32_t owner = static_cast<uint32_t>(in.imm);
                 uint32_t impl  = change_.dispatch(owner, in.src1);   // src1 holds the di
