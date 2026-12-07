@@ -1,0 +1,15 @@
+// EXPECT 130
+// 逃逸闭包：lambda 可以存进变量，之后再调用。
+// 闭包块里放函数索引；环境是隐藏首参（捕获暂只支持"创建即调用"形式）。
+int double_it(int x) { return x * 2; }
+
+int main() {
+    mpit f = [](int x) { return x * 3; };
+    int a = f(5);              // 15
+
+    mpit g = [](int x) { return x + 100; };
+    int b = g(5);              // 105
+
+    int c = double_it(5);      // 10：普通函数不受影响
+    return a + b + c;          // 130
+}

@@ -1090,6 +1090,23 @@ private:
                 return a;
             }
             case ExprKind::Call: return eval_call(e, base);
+            case ExprKind::Lambda: {
+                // A lambda used as a VALUE: a one-element closure block holding
+                // the function index. Static STORE keeps the value in src2
+                // (docs: see IR_STORE in runtime.cpp), not in dst.
+                if (!e.caps.empty())
+                    err({e.line, e.col}, ec::kType,
+                        "an escaping closure cannot capture yet; call it "
+                        "immediately or drop the capture list");
+                const std::string fn = add_lambda(e);
+                const int d = temp(e.line);
+                emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0, 8));
+                const int idx = temp(e.line);
+                emit_mov_imm(idx, sigs_.at(fn).index, false);
+                emit(make_inst(IR_STORE, 0, R(d), R(idx), 0));
+                next_temp_ = d + 1;
+                return {d, JType::Mpit};
+            }
             case ExprKind::StrInterp:
                 err({e.line, e.col}, ec::kInternal, "unexpanded string interpolation");
             case ExprKind::Binary: {
@@ -1932,6 +1949,14 @@ private:
             p.name = c;
             f->params.push_back(p);
         }
+        // The environment is the hidden first parameter: r0 carries the
+        // closure block, explicit arguments start at r1.
+        {
+            JParam envp;
+            envp.type = JType::Mpit;
+            envp.name = "__env";
+            f->params.insert(f->params.begin(), envp);
+        }
         for (const auto& p : lam.lparams) f->params.push_back(p);
         if (!lam.lbody)
             err({lam.line, lam.col}, ec::kInternal, "lambda without a body");
@@ -1979,6 +2004,13 @@ private:
         // Captures first, then the explicit arguments: the lifted function's
         // parameter list is exactly that order.
         std::vector<uint32_t> parked;
+        // Hidden environment argument: an immediately-invoked lambda has no
+        // escaped captures, so an empty block stands in for it.
+        {
+            const int eh = temp(lam.line);
+            emit(make_inst(IR_POOL_ALLOC, R(eh), 4, 0, 8));
+            parked.push_back(spill_value(eh));
+        }
         for (const auto& c : lam.caps) {
             auto it = saved.find(c);
             if (it->second.frame) {
@@ -2004,6 +2036,29 @@ private:
 
     Val eval_call(const Expr& e, int base) {
         if (e.a && e.a->kind == ExprKind::Lambda) return eval_iife(e, base);
+        // `f(3)` where `f` holds a closure block: an indirect call.
+        {
+            auto vit = vars_.find(e.name);
+            if (vit != vars_.end() && vit->second.type == JType::Mpit) {
+                std::vector<uint32_t> parked;
+                if (vit->second.frame)
+                    parked.push_back(spill_value(
+                        reload_value(vit->second.slot, e.line)));
+                else
+                    parked.push_back(spill_value(static_cast<int>(vit->second.slot)));
+                for (const auto& a : e.args) {
+                    Val v = eval(*a, base);
+                    parked.push_back(spill_value(v.reg));
+                }
+                next_temp_ = 0;
+                for (size_t i = 0; i < parked.size(); ++i)
+                    reload_value(parked[i], e.line);
+                const int d0 = base;
+                emit(make_inst(IR_CALL_INDIRECT, R(d0), R(0), 0, 0));
+                next_temp_ = d0 + 1;
+                return {d0, JType::Int};
+            }
+        }
         // `logic::begin(c)`: a function operator. The binding is static, so
         // this compiles to a direct CALL -- unlike change, which needs a
         // dispatch slot.

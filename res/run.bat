@@ -35,6 +35,7 @@ call :step 22_list
 call :step 23_lambda
 call :step 24_lambda_share
 call :step 25_lambda_multi
+call :step 26_closure
 call :lib
 
 echo.
