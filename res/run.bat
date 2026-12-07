@@ -30,6 +30,8 @@ call :step 17_wstr
 call :step 18_class_logic
 call :step 19_logic_fn
 call :step 20_iter_for
+call :step 21_ns_scope
+call :step 22_list
 call :lib
 
 echo.

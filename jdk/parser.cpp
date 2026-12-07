@@ -834,6 +834,10 @@ private:
     }
 
     std::vector<StmtPtr> parse_block() {
+        // `$namespace` is block-scoped: a block that sets it leaves the outer
+        // scope's namespace untouched when it returns.
+        const std::string  ns_save    = current_ns_;
+        const auto         funcs_save = ns_funcs_;
         expect(Tok::LBrace, "'{'");
         std::vector<StmtPtr> body;
         while (!at(Tok::RBrace)) {
@@ -841,6 +845,8 @@ private:
             body.push_back(parse_stmt());
         }
         take();  // '}'
+        current_ns_  = ns_save;
+        ns_funcs_    = funcs_save;
         return body;
     }
 
@@ -945,6 +951,14 @@ private:
         if (const_ahead()) {
             parse_const();
             return ms(StmtKind::Block, line);      // no-op statement
+        }
+        // Block-scoped `$namespace`: only this block sees the new namespace.
+        if (at(Tok::Dollar) && p_ + 2 < t_.size() &&
+            t_[p_ + 1].kind == Tok::Ident && t_[p_ + 1].text == "namespace") {
+            take(); take();
+            current_ns_ = expect(Tok::Ident, "namespace name").text;
+            eat(Tok::Semi);
+            return ms(StmtKind::Block, line);
         }
         // `using namespace logic;`: the function-operator namespace becomes
         // implicit in this region.

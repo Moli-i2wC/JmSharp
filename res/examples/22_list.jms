@@ -1,0 +1,16 @@
+// EXPECT 30
+// `list` 是纯库代码（lib/list.msh），只依赖容器协议：begin/end/!=/++/*。
+// 没有为它加任何编译器特例——和 map 一样。
+$include <list.msh>
+
+int main() {
+    List l = make_list();
+    l.push(3);
+    l.push(7);
+    l.push(11);
+    l.push(9);
+
+    int sum = 0;
+    for (auto x : l) { sum = sum + x; }   // 30
+    return sum;
+}

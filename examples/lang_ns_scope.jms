@@ -1,0 +1,17 @@
+// EXPECT 3
+// `$namespace` 是块级作用域：块内设置的命名空间在退出时恢复，
+// 块外的裸调用仍解析到外层命名空间。
+$namespace outer;
+
+int tag() { return 1; }
+
+int main() {
+    int a = tag();              // outer::tag = 1
+    {
+        $namespace inner;
+        int b = 2;              // 块内不调用 tag：inner 里没有它
+        a = a + b;              // 3
+    }
+    int c = tag();              // 回到 outer::tag = 1
+    return a;                   // 3
+}

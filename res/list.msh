@@ -1,0 +1,68 @@
+// A growable-by-fixed-capacity int list, written entirely on the container
+// protocol: begin/end (function operators) + !=/++/* (symbol operators).
+// No compiler special case -- the same five bindings any container needs.
+class List {
+    mpit data;
+    int  n;
+    int  cap;
+
+    int push(int v) {
+        if (n >= cap) { return -1; }
+        mpit d = data;
+        d[n] = v;
+        n = n + 1;
+        return 0;
+    }
+
+    int pop() {
+        if (n <= 0) { return -1; }
+        n = n - 1;
+        mpit d = data;
+        return d[n];
+    }
+
+    int get(int i) {
+        mpit d = data;
+        return d[i];
+    }
+
+    int set(int i, int v) {
+        mpit d = data;
+        d[i] = v;
+        return 0;
+    }
+
+    int len() { return n; }
+    int capacity() { return cap; }
+}
+
+class ListIt {
+    List l;
+    int  pos;
+}
+
+@logic
+ListIt begin(List l) { return new ListIt(l, 0); } ~> ["begin", {}, <List>];
+
+@logic
+ListIt end(List l) {
+    List it = l;
+    return new ListIt(l, it.len());
+} ~> ["end", {}, <List>];
+
+@logic
+bool diff(ListIt a, ListIt b) { return a.pos != b.pos; } ~> ["!=", {}, <ListIt>];
+
+@logic
+ListIt step(ListIt it) {
+    it.pos = it.pos + 1;
+    return it;
+} ~> ["++", {}, <ListIt>];
+
+@logic
+int deref(ListIt it) {
+    List l = it.l;
+    return l.get(it.pos);
+} ~> ["*", {}, <ListIt>];
+
+List make_list() { return new List(alloc(16), 0, 16); }

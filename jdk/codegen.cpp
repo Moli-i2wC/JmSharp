@@ -2723,17 +2723,23 @@ private:
 
                         const size_t l_loop = new_label(), l_end = new_label();
                         mark(l_loop);
+                        // Each CALL marshals through r0.., so the window is
+                        // reset between phases; the iterator and the end value
+                        // live in frame slots, never in registers.
+                        next_temp_ = temp_base_;
                         const int il = reload_value(it_slot, s.line);
                         const int el = reload_value(end_slot, s.line);
                         Val ne = emit_logic_call(it_tab->second.at("!="),
                                                  {il, JType::Obj},
                                                  {el, JType::Obj}, s.line);
                         emit_jump(IR_BRANCH_FALSE, R(ne.reg), l_end);
+                        next_temp_ = temp_base_;
                         const int il2 = reload_value(it_slot, s.line);
                         Val dv = emit_logic_call1(it_tab->second.at("*"),
                                                   {il2, JType::Obj}, s.line);
                         store_var(iv, dv, s.line);
                         gen_scoped(s.body);
+                        next_temp_ = temp_base_;
                         const int il3 = reload_value(it_slot, s.line);
                         Val nv2 = emit_logic_call1(it_tab->second.at("++"),
                                                    {il3, JType::Obj}, s.line);
