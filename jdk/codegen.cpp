@@ -127,6 +127,7 @@ private:
         bool         is_direct = false;
     };
     std::vector<Extra> extra_;
+    std::vector<std::unique_ptr<JFunc>> lam_store_;   // owns lifted lambdas
     std::unordered_map<std::string, std::map<std::string, JType>> subst_;
     std::string fn_name_;             // function being generated
     std::unordered_map<std::string, const JClass*> classes_;
@@ -1910,12 +1911,48 @@ private:
         return {d, ret};
     }
 
+    // Lift a lambda to a hidden function. The name is derived from the source
+    // position, so EVERY occurrence of the same `[caps](params)` shares one
+    // function -- instances differ only by the arguments passed in.
+    std::string add_lambda(const Expr& lam) {
+        const std::string name = "__lambda@" + std::to_string(lam.line) + ":" +
+                                 std::to_string(lam.col);
+        if (sigs_.count(name)) return name;
+        auto f = std::make_unique<JFunc>();
+        f->name = name;
+        f->ret  = JType::Int;
+        f->line = lam.line;
+        for (const auto& c : lam.caps) {          // captures become parameters
+            auto it = vars_.find(c);
+            if (it == vars_.end())
+                err({lam.line, lam.col}, ec::kType,
+                    "captured name '" + c + "' is not in scope");
+            JParam p;
+            p.type = it->second.type;
+            p.name = c;
+            f->params.push_back(p);
+        }
+        for (const auto& p : lam.lparams) f->params.push_back(p);
+        if (!lam.lbody)
+            err({lam.line, lam.col}, ec::kInternal, "lambda without a body");
+        f->body_ref = lam.lbody;
+        FuncSig sg;
+        sg.ret = f->ret;
+        for (const auto& p : f->params) sg.params.push_back(p.type);
+        sg.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
+        sigs_[name] = sg;
+        extra_.push_back(Extra{f.get(), name, std::string()});
+        lam_store_.push_back(std::move(f));
+        return name;
+    }
+
     // `[x](int a) { return a + x; }(3)`: an immediately-invoked lambda.
     // Captures and parameters become locals for the duration of the body, and
     // the body must currently be a single `return <expr>;` -- the general
     // form needs function lifting (docs/CLOSURE.md stage 2).
     Val eval_iife(const Expr& call, int base) {
         const Expr& lam = *call.a;
+        const std::string name = add_lambda(lam);
         auto saved = vars_;
         Val out{0, JType::Int};
         for (size_t i = 0; i < lam.caps.size(); ++i) {
@@ -1939,13 +1976,30 @@ private:
             store_var(vi, a, lam.line);
             vars_[lam.lparams[i].name] = vi;
         }
-        if (!lam.lbody || lam.lbody->size() != 1 ||
-            (*lam.lbody)[0]->kind != StmtKind::Return || !(*lam.lbody)[0]->expr)
-            err({lam.line, lam.col}, ec::kType,
-                "a lambda body must be a single 'return <expr>;' for now");
-        out = eval(*(*lam.lbody)[0]->expr, base);
+        // Captures first, then the explicit arguments: the lifted function's
+        // parameter list is exactly that order.
+        std::vector<uint32_t> parked;
+        for (const auto& c : lam.caps) {
+            auto it = saved.find(c);
+            if (it->second.frame) {
+                const int rr = reload_value(it->second.slot, lam.line);
+                parked.push_back(spill_value(rr));
+            } else {
+                parked.push_back(spill_value(static_cast<int>(it->second.slot)));
+            }
+        }
+        for (const auto& a : call.args) {
+            Val v = eval(*a, base);
+            parked.push_back(spill_value(v.reg));
+        }
+        next_temp_ = 0;
+        for (const auto& pk : parked) reload_value(pk, call.line);
+        const int d0 = base;
+        emit(make_inst(IR_CALL, R(d0), 0, 0,
+                       static_cast<int64_t>(sigs_.at(name).index)));
+        next_temp_ = d0 + 1;
         vars_ = saved;
-        return out;
+        return {d0, JType::Int};
     }
 
     Val eval_call(const Expr& e, int base) {
@@ -3078,13 +3132,15 @@ private:
         }
         temp_base_ = TEMP_BASE;
         next_temp_ = TEMP_BASE;
-        gen_stmts(f.body);
+        if (f.body_ref) gen_stmts(*f.body_ref);
+        else            gen_stmts(f.body);
 
         // The translator appends an implicit "result 0" fall-through, which is
         // right for void but silently wrong for a value-returning function.
         // Checked AFTER codegen so statement-level diagnostics (break outside a
         // loop, etc.) are reported first.
-        if (f.ret != JType::Void && !block_returns(f.body))
+        const auto& body_for_check = f.body_ref ? *f.body_ref : f.body;
+        if (f.ret != JType::Void && !block_returns(body_for_check))
             err({f.line, 1}, ec::kDecl, "function '" + f.name + "' can reach the end without "
                         "returning a value; add a final return");
 

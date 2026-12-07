@@ -33,6 +33,7 @@ call :step 20_iter_for
 call :step 21_ns_scope
 call :step 22_list
 call :step 23_lambda
+call :step 24_lambda_share
 call :lib
 
 echo.

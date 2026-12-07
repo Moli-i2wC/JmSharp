@@ -175,6 +175,9 @@ struct JFunc {
     std::string name;
     std::vector<JParam> params;
     std::vector<StmtPtr> body;
+    // A lifted lambda shares its body with every occurrence of the same source
+    // position; `body` stays empty in that case (docs/CLOSURE.md 7.2).
+    std::shared_ptr<std::vector<StmtPtr>> body_ref;
     JChangeKind change = JChangeKind::None;
     JContract   contract;
     // `@entry` marks an entry method; `@main(priority = N)` orders several of

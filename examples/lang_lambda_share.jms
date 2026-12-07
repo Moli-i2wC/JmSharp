@@ -1,0 +1,12 @@
+// EXPECT 120
+// 代码共享 + 环境隔离：同一个源码位置的 lambda 只提升成 ONE 个函数，
+// 两次调用靠传入不同的捕获值区分（15 和 105）。
+int helper(int base, int x) {
+    return [base](int y) { return y + base; }(x);   // 一个源码位置
+}
+
+int main() {
+    int a = helper(10, 5);       // 15
+    int b = helper(100, 5);      // 105
+    return a + b;                // 120
+}
