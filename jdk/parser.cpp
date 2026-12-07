@@ -1404,7 +1404,7 @@ private:
                 }
             }
             expect(Tok::RParen, "')' after the parameters");
-            lam->lbody = parse_block();
+            lam->lbody = std::make_shared<std::vector<StmtPtr>>(parse_block());
             if (at(Tok::LParen)) {                        // immediate call
                 take();
                 auto call = mk(ExprKind::Call, ll);

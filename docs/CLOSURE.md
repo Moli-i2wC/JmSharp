@@ -59,7 +59,7 @@ int b = [base](int x) { return x + base; }(5);   // 15
 |---|---|---|
 | ① 语法与 AST | **完成** | `[caps](params){body}` → `ExprKind::Lambda`，支持立即调用 |
 | ①.5 IIFE 内联 | **完成** | 立即调用内联展开：捕获按值进局部，体须是单个 `return <expr>;` |
-| ② 函数提升 | 未开始 | 代码共享的关键；需要 codegen 自持 `lambdas_` 并参与索引分配 |
+| ② 函数提升 | **进行中** | 已完成 body 的共享所有权（§7.2 第一步）；`extra_` 通道待接 |
 | ③ 环境对象 | 未开始 | 依赖 ② |
 | ④ 逃逸闭包 | 未开始 | 需要 `CALL_INDIRECT` 与环境生命周期 |
 
@@ -76,3 +76,53 @@ int b = [base](int x) { return x + base; }(5);   // 15
 | `m_` 只读 | 隐藏函数必须由 codegen 自己持有，发射时拼接。改动会碰到函数索引分配（`sigs_` 的 index）。 |
 | 环境对象的释放 | 池块谁释放？如果闭包逃逸，必须进入 GC 视野——**闭包和 GC 必须一起设计**，不能只做一半。 |
 | 捕获 `mpit` | 捕获一个池块句柄时，拷贝的是句柄；环境对象存的是句柄，不复制数据。要写进文档，否则用户会以为深拷贝。 |
+
+---
+
+## 7. 阶段 ② 的实施方案（已定，待实施）
+
+### 7.1 为什么不能直接做
+
+| 障碍 | 说明 |
+|---|---|
+| `StmtPtr` 是 `unique_ptr` | 函数表要长期持有 body，而 AST 节点里的 body 无法拷贝 |
+| `Expr` 是 `const` | `eval` 拿到的是 `const Expr&`，不能把 `lbody` 移出来 |
+| 同一位置多次出现 | parser 每次解析都新建一个 Lambda 节点，body 各不相同 |
+
+### 7.2 方案：body 用共享所有权 + 位置去重
+
+**第一步（parser）**：`Expr::lbody` 从 `vector<StmtPtr>` 改为
+`std::shared_ptr<std::vector<StmtPtr>>`。
+parser 维护 `map<(line,col), shared_ptr<vector<StmtPtr>>>`，同一位置复用同一个 body。
+这样"同一源码位置的 lambda 本来就共享 body"，和语言语义一致，不是取巧。
+
+**第二步（codegen）**：`add_lambda` 走现成的 `extra_` 通道：
+
+```cpp
+// sig.index = m_.funcs.size() + extra_.size()   -- 追加在末尾，不动已有编号
+JFunc* f = new JFunc;                       // 由 lam_store_ 持有
+f->name   = "__lambda@L:C";
+f->params = [捕获..., 显式参数...];           // 捕获作为隐藏的前置参数
+f->body   = *lam.lbody;                     // shared_ptr 解引用后深拷贝一次
+extra_.push_back({f, f->name});
+sigs_[f->name] = {index, ret, params};
+```
+
+**第三步（调用点）**：`[x](int a){...}(3)` 编成
+`CALL __lambda@L:C`，实参顺序 = 捕获值 + 显式实参。
+
+### 7.3 为什么选"捕获作为参数"而不是"环境对象"
+
+原设计（`§3`）用环境对象（池块）。改成参数有两个好处：
+
+1. **不需要新的对象类型**，也不碰内存布局；
+2. **按值传参天然隔离**——这正是要求里"相互隔离的传参"的字面意思。
+
+代价：捕获很多时参数列表会很长，且每个调用点都要传一遍。等 `CALL_INDIRECT` 和
+GC 就位后，再切回环境对象。
+
+### 7.4 验收标准
+
+- 同一 `[base](int x)` 源码位置，出现在两个不同 `base` 的上下文里，**映像里只有一个 `__lambda` 函数**；
+- 两次调用结果不同（`base` 各按各的传）；
+- `jms dump` 里能看到该函数只出现一次。

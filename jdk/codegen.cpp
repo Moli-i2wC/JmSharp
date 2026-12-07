@@ -1939,11 +1939,11 @@ private:
             store_var(vi, a, lam.line);
             vars_[lam.lparams[i].name] = vi;
         }
-        if (lam.lbody.size() != 1 || lam.lbody[0]->kind != StmtKind::Return ||
-            !lam.lbody[0]->expr)
+        if (!lam.lbody || lam.lbody->size() != 1 ||
+            (*lam.lbody)[0]->kind != StmtKind::Return || !(*lam.lbody)[0]->expr)
             err({lam.line, lam.col}, ec::kType,
                 "a lambda body must be a single 'return <expr>;' for now");
-        out = eval(*lam.lbody[0]->expr, base);
+        out = eval(*(*lam.lbody)[0]->expr, base);
         vars_ = saved;
         return out;
     }

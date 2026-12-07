@@ -97,7 +97,9 @@ struct Expr {
     // differ only by the environment object passed at the call site.
     std::vector<std::string> caps;
     std::vector<JParam>      lparams;
-    std::vector<StmtPtr>     lbody;
+    // Shared so that every occurrence of the same source position uses ONE
+    // body -- the basis for "same code, one copy" (docs/CLOSURE.md 7.2).
+    std::shared_ptr<std::vector<StmtPtr>> lbody;
     std::vector<ExprPtr> args;        // Call
     int64_t dispatch_seq = -1;        // f[tag(n)](...): Change dispatch index
     size_t  line = 1;                 // 1-based
