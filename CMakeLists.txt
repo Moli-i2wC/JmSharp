@@ -47,10 +47,37 @@ if(WIN32 AND EXISTS "${JMS_LIBFFI_ROOT}/include/ffi.h")
     target_link_libraries(jms_libffi INTERFACE "${JMS_LIBFFI_IMPORT}")
     set(JMS_LIBFFI_DLL "${JMS_LIBFFI_ROOT}/bin/libffi-8.dll")
 else()
-    find_path(LIBFFI_INCLUDE_DIR ffi.h REQUIRED)
-    find_library(LIBFFI_LIBRARY NAMES ffi libffi REQUIRED)
-    target_include_directories(jms_libffi INTERFACE "${LIBFFI_INCLUDE_DIR}")
-    target_link_libraries(jms_libffi INTERFACE "${LIBFFI_LIBRARY}")
+    # Linux / macOS. Two obstacles on the Unix side:
+    #   1. Homebrew ships libffi **keg-only** on macOS, so it is not on the
+    #      default include/lib search path;
+    #   2. the header and the library can live in different prefixes.
+    # pkg-config solves both where it exists; the HINTS below cover macOS
+    # installs that have no .pc file.
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBFFI QUIET libffi)
+    endif()
+    if(LIBFFI_FOUND)
+        target_include_directories(jms_libffi INTERFACE ${LIBFFI_INCLUDE_DIRS})
+        target_link_directories(jms_libffi INTERFACE ${LIBFFI_LIBRARY_DIRS})
+        target_link_libraries(jms_libffi INTERFACE ${LIBFFI_LIBRARIES})
+    else()
+        find_path(LIBFFI_INCLUDE_DIR ffi.h
+            HINTS /opt/homebrew/opt/libffi/include
+                  /usr/local/opt/libffi/include)
+        find_library(LIBFFI_LIBRARY NAMES ffi libffi
+            HINTS /opt/homebrew/opt/libffi/lib
+                  /usr/local/opt/libffi/lib)
+        if(NOT LIBFFI_INCLUDE_DIR OR NOT LIBFFI_LIBRARY)
+            message(FATAL_ERROR
+                "libffi not found. Install it first://n"
+                "  Debian/Ubuntu : sudo apt-get install libffi-dev pkg-config\n"
+                "  Fedora        : sudo dnf install libffi-devel\n"
+                "  macOS         : brew install libffi pkg-config")
+        endif()
+        target_include_directories(jms_libffi INTERFACE "${LIBFFI_INCLUDE_DIR}")
+        target_link_libraries(jms_libffi INTERFACE "${LIBFFI_LIBRARY}")
+    endif()
 endif()
 
 # Minimal JER: read-only loader + interpreting runtime + libffi-driven bridge.

@@ -57,10 +57,16 @@ jobs:
 
 | 点 | 说明 |
 |---|---|
-| **libffi** | Linux 需 `libffi-dev`，macOS 用 Homebrew 的 `libffi`（路径需 `PKG_CONFIG_PATH`） |
-| **CMake 里的 mingw64** | 现在 `sources.cmake` 硬编码了 `third_party/mingw64`，只在 Windows 成立；Linux/macOS 必须走系统 libffi 分支 |
+| **libffi** | Linux 需 `libffi-dev`，macOS 用 Homebrew 的 `libffi`（keg-only，需 `PKG_CONFIG_PATH`） |
+| **CMake 里的 mingw64** | **已修**：非 Windows 走 pkg-config → Homebrew HINTS → 明确报错，Windows 分支原样保留 |
 | **平台后端** | `--platform=sysv`（Linux）与 `arm64`（Apple Silicon）已在 codegen 里，但**从未在真机跑过** |
 | **测试期望值** | 77/84 全部在 Windows 上通过，macOS/Linux 的整数/浮点行为应一致（都是 64 位二补码），但 `full` 定点与 FFI 调用约定需要实测 |
+
+### 3.2.1 已落地
+
+- `CMakeLists.txt`：非 Windows 分支改为「pkg-config → Homebrew `HINTS` → 报错并给出安装命令」；
+- `.github/workflows/ci.yml`：新增 **macos-arm64** job（`macos-latest`，Homebrew libffi + `PKG_CONFIG_PATH`），
+  与 linux-arm64 一样验证「native 必须拒绝、template 能跑」。
 
 ### 3.3 macOS 频繁跑的话
 
