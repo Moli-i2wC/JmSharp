@@ -1,0 +1,368 @@
+# JmSharp 用法（v0.1.0 预发布）
+
+> 这份文档面向使用者：怎么编译、怎么跑、语法怎么写、库在哪、哪些坑。
+> 内部设计见 `docs/DESIGN.md`，规划见 `docs/ROADMAP.md`。
+
+---
+
+## 1. 拿到可执行文件
+
+`res/jms.exe` 是 Windows x64 的静态版本（免安装、无依赖）。
+Linux / macOS 需要自己构建，见第 8 节。
+
+---
+
+## 2. 三步跑起来
+
+```bash
+jms build hello.jms hello.msrt     # 编译
+jms run   hello.msrt               # 运行
+```
+
+`hello.jms`：
+
+```jms
+int main() {
+    println("hello");
+    return 0;
+}
+```
+
+输出里 `result = 0` 就是 `main` 的返回值。
+
+---
+
+## 3. 命令参考
+
+| 命令 | 作用 |
+|---|---|
+| `jms build <in.jms> <out.msrt>` | 编译源码 |
+| `jms run <file.msrt>` | 运行映像 |
+| `jms run <file.msrt> --trace` | 逐指令跟踪 |
+| `jms run <file.msrt> --engine=native` | 强制 native 后端 |
+| `jms run <file.msrt> --engine=template` | 强制解释器 |
+| `jms dump <file.msrt>` | 反汇编 / 看函数表 |
+| `jms native <file.msrt>` | 看机器码段与哈希 |
+| `jms bench <file.msrt> --iters=N` | 进程内计时 |
+| `jms stress <file.msrt> --threads=N` | 多线程并发引擎 |
+| `jms selftest` | 内置冒烟测试 |
+
+**双引擎**：`native`（发射机器码）与 `template`（解释 IR）必须给出相同结果。
+调试时交替跑，能立刻区分"编译器错"还是"运行时错"。
+
+---
+
+## 4. 语法速查
+
+### 4.1 入口
+
+```jms
+int main() { return 0; }                  // 最简，和 C 一样
+```
+
+带状态或多入口时用重型形式：
+
+```jms
+@entry
+class App {
+    int calls;
+    @main
+    int main() { calls = calls + 1; return calls; }
+}
+```
+
+> 最简形式**不支持多入口**；多入口必须用 `@entry` + `@main(priority=N)`。
+
+### 4.2 类型
+
+| 类型 | 说明 |
+|---|---|
+| `int` | 64 位整数 |
+| `bool` | 布尔（**不能**隐式转 int） |
+| `f32` / `f64` | 单 / 双精度 |
+| `full` | Q64.64 定点 |
+| `str` | 字符串（UTF-8 字节） |
+| `mpit` | 池块句柄 |
+
+### 4.3 字符串
+
+```jms
+str a = `反引号支持 ${x} 插值`;
+str b = "双引号是纯文本";
+str c = L"宽字符前缀（语法兼容，编码仍 UTF-8）";
+```
+
+### 4.4 数组
+
+```jms
+int a[3] = {1, 2, 3};
+int b[2];              // 自动清零
+int c[4] = {};         // 全零
+int d[5] = {7};        // 其余补 0
+// 注意：int[3] a 是错的，长度写在名字后面
+```
+
+### 4.5 控制流
+
+```jms
+if (x > 0) { ... } else if (x == 0) { ... } else { ... }
+
+for (int i = 0; i < 10; i = i + 1) { ... }
+while (cond) { ... }
+
+for (auto x : container) { ... }       // 见 4.8
+```
+
+### 4.6 类
+
+```jms
+class Point {
+    int x;
+    int y;
+
+    int sum() { return x + y; }        // 方法内直接用字段
+}
+
+Point p = new Point(3, 4);             // 按字段声明顺序传参
+```
+
+### 4.7 运算符绑定：`@logic`
+
+```jms
+class Pair { int a; int b; }
+
+@logic
+bool same(Pair x, Pair y) {
+    return x.a == y.a && x.b == y.b;
+} ~> ["==", {}, <Pair>];               // 两个逗号；~> 在函数体之后
+
+if (p == q) { ... }
+```
+
+**函数运算符**（名字不是符号的）住在 `logic` 命名空间：
+
+```jms
+@logic
+It begin(C c) { ... } ~> ["begin", {}, <C>];
+
+logic::begin(c);                       // 显式
+using namespace logic;
+begin(c);                              // 展开后
+```
+
+### 4.8 容器协议：`for (auto x : c)`
+
+容器提供 `begin` / `end`，迭代器提供 `!=` / `++` / `*`：
+
+```jms
+class It { int pos; }
+
+@logic It   begin(C c) { return new It(0); }      ~> ["begin", {}, <C>];
+@logic It   end(C c)   { return new It(c.n); }    ~> ["end", {}, <C>];
+@logic bool diff(It a, It b) { return a.pos != b.pos; } ~> ["!=", {}, <It>];
+@logic It   step(It it) { it.pos = it.pos + 1; return it; } ~> ["++", {}, <It>];
+@logic int  at(It it) { ... }                     ~> ["*", {}, <It>];
+```
+
+> `!=` 绑定必须返回**不等**。写反了循环一次都不进——这是最常见的坑。
+
+### 4.9 lambda 与闭包
+
+```jms
+// 立即调用
+int a = [](int x) { return x * 2; }(5);            // 10
+
+// 捕获 + 立即调用
+int base = 10;
+int b = [base](int x) { return x + base; }(5);     // 15
+
+// 逃逸：存进变量再调用
+mpit f = [base](int x) { return x + base; };
+f(5);                                              // 15
+```
+
+**捕获是创建时求值**：
+
+```jms
+int base = 100;
+mpit f = [base](int x) { return x + base; };
+f(5);        // 105
+base = 0;
+f(5);        // 仍是 105
+```
+
+同一个源码位置的 lambda 只生成**一份代码**，实例之间靠传入的环境块区分。
+
+### 4.10 泛型：`@templete`
+
+```jms
+@templete
+class box {
+    T pick(T a, T b) { return a + b; }
+    T twice(T a) { T t = a + a; return t; }
+} ~> [typename T];
+
+pick(3, 4);          // 生成 pick$int
+twice(2.25);         // 生成 twice$f64
+```
+
+多参数：
+
+```jms
+@templete
+class pair2 { T first(U a, T b) { return a; } } ~> [typename T, typename U];
+```
+
+**限制（重要）**：
+
+| 限制 | 说明 |
+|---|---|
+| 只能是**类模板** | 独立泛型函数（`@templete T max(T a, T b)`）不支持 |
+| **不支持字段** | 模板类只有方法；容器状态要由调用方用 `mpit` + 计数维护 |
+| 只从**参数类型**推断 | 类型只出现在返回位置时无法推断（`get(a, 1)` 这种） |
+
+现阶段的泛型容器写法（状态外置）：
+
+```jms
+@templete
+class VecOps {
+    int push(mpit d, int n, T v) { d[n] = v; return n + 1; }
+} ~> [typename T];
+
+mpit buf = alloc(8);
+int n = 0;
+n = push(buf, n, 10);        // 推断出 T=int
+```
+
+### 4.11 热替换
+
+```jms
+@root::change
+class Greeter {
+    slot:
+    str name;
+    @main
+    int result() { return run_change(); }
+};
+
+@change int polite(str n) { return 1; } ~> [Greeter, {n: name}, "polite"];
+
+$load(Greeter, "polite");
+int v = Greeter(`bob`);        // 1
+```
+
+> `$unload` 回落的是**默认实现**（有 `@Lchange` 就回它，否则 `$none`），
+> 不是"上一次 `$load` 的那个"。来回切要用两次 `$load`。
+
+---
+
+## 5. 库
+
+| 库 | 内容 | 用法 |
+|---|---|---|
+| `lib/mstring.msh` | 字符串 `+ < > ==` 绑定 | `$include <mstring.msh>` |
+| `lib/map.msh` | `str -> int` 映射 | `$include <map.msh>` + `make_map()` |
+| `lib/list.msh` | `int` 动态数组 | `$include <list.msh>` + `make_list()` |
+
+```jms
+$include <map.msh>
+MapStrInt m = make_map();
+m.put(`a`, 1);
+for (auto e : m) { println(e.k); }
+```
+
+```jms
+$include <list.msh>
+List l = make_list();
+l.push(3);
+for (auto x : l) { sum = sum + x; }
+```
+
+两个库都是**纯库代码**，没有任何编译器特例——它们只依赖容器协议。
+
+---
+
+## 6. 内存
+
+```jms
+mpit b = alloc(4);        // 4 个元素，每个 8 字节
+b[0] = 7;
+alen(b);                  // 4
+```
+
+- 没有裸指针，只有 `mpit` 句柄；
+- 句柄失效时访问抛 `JmsError`，不是未定义行为；
+- `alloc` 只接受**字面量**长度（编译期常量）。
+
+---
+
+## 7. 已知限制
+
+| 限制 | 影响 |
+|---|---|
+| 无调试器、无 LSP | 只能靠 `dump` / `--trace` / 编译报错 |
+| 无异常运行时 | 出错即终止 |
+| 无并发 | 单线程 |
+| 泛型不支持字段/独立函数 | 容器状态要外置 |
+| `alloc` 要字面量 | 容量编译期固定 |
+| 无引用捕获 | 只有按值捕获 |
+| 6 层内存未实装 | 只有规划 |
+
+---
+
+## 8. 从源码构建
+
+**Windows（MSVC）**：
+
+```bash
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release
+```
+
+**Windows（MinGW）**：`./build.sh`（并行，约 2 分钟）
+
+**Linux**：
+
+```bash
+sudo apt-get install libffi-dev pkg-config
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+```
+
+**macOS**：
+
+```bash
+brew install libffi pkg-config
+export PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+```
+
+---
+
+## 9. 自检
+
+```bash
+cd res
+run.bat            # Windows：27 组示例逐条比对
+```
+
+或从仓库根：
+
+```bash
+python tests/run_tests.py --bin build/jms.exe
+```
+
+---
+
+## 10. 目录
+
+```
+jdk/      编译器（lexer / parser / codegen / assembler）
+jer/      运行时（runtime / ffi / native）
+common/   IR 与映像格式
+cli/      命令行
+lib/      .msh 库
+examples/ 82 个示例（每个带 EXPECT 断言）
+tests/    回归、防护、变异、远程
+docs/     设计、规划、对比、入门
+res/      发布自检包（本文件所在处）
+```
