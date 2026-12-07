@@ -1,0 +1,19 @@
+// EXPECT 8
+// lambda 体可以是多语句：局部变量、if、多个 return 都支持。
+// 提升成隐藏函数后，体走的是普通函数的生成路径。
+int main() {
+    int v = [](int x) {
+        int y = x * 2;
+        y = y + 1;
+        return y;
+    }(3);                       // 7
+
+    int b = 100;
+    int w = [b](int x) {
+        int t = x + b;
+        if (t > 100) { return 1; }
+        return 0;
+    }(5);                       // 1
+
+    return v + w;               // 8
+}
