@@ -37,6 +37,8 @@ call :step 24_lambda_share
 call :step 25_lambda_multi
 call :step 26_closure
 call :step 27_closure_cap
+call :step 28_gc
+call :step 29_new_frag
 call :lib
 
 echo.

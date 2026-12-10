@@ -1,0 +1,18 @@
+// EXPECT 210
+// `new T(...) ~> [frag|nofrag]` 决定**分配形态**，不是可移动性。
+// 缺省是 frag（可从碎片空间切出、可被降级）；nofrag 连续且不降级。
+class Box {
+    int a;
+    int b;
+}
+
+int main() {
+    Box p = new Box(3, 4);                   // 缺省：frag
+    Box q = new Box(5, 6) ~> [nofrag];       // 连续、不降级
+
+    int d1 = $Core::GC::demote(p);           // 1
+    int d2 = $Core::GC::demote(q);           // 0：nofrag 拒绝降级
+
+    if (d1 == 1 && d2 == 0 && p.a == 3 && q.b == 6) { return 210; }
+    return 1;
+}

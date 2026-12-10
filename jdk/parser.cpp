@@ -1376,6 +1376,30 @@ private:
             e->bval = take().kind == Tok::KwTrue;
             return e;
         }
+        // `$Core::GC::op(handle)`: the memory interface. It is an expression
+        // (it returns a value), so it is parsed here rather than as a
+        // statement-level directive.
+        // `::` is lexed as TWO Colon tokens, so each separator costs two slots.
+        if (at(Tok::Dollar) && p_ + 7 < t_.size() &&
+            t_[p_ + 1].kind == Tok::Ident && t_[p_ + 1].text == "Core" &&
+            t_[p_ + 2].kind == Tok::Colon && t_[p_ + 3].kind == Tok::Colon &&
+            t_[p_ + 4].kind == Tok::Ident && t_[p_ + 4].text == "GC" &&
+            t_[p_ + 5].kind == Tok::Colon && t_[p_ + 6].kind == Tok::Colon &&
+            t_[p_ + 7].kind == Tok::Ident) {
+            DiagPos gl = here();
+            for (int i = 0; i < 7; ++i) take();            // $ Core : : GC : :
+            auto call = mk(ExprKind::Call, gl);
+            call->name = "$Core::GC::" + take().text;
+            expect(Tok::LParen, "'(' after the GC operation");
+            if (!at(Tok::RParen)) {
+                for (;;) {
+                    call->args.push_back(parse_expr());
+                    if (!eat(Tok::Comma)) break;
+                }
+            }
+            expect(Tok::RParen, "')' after the GC arguments");
+            return call;
+        }
         // `[x, y](int a) { ... }`: a lambda. Captures are copied by value into
         // an environment object at the call site; one source position always
         // lifts to ONE hidden function, so instances share code.
@@ -1474,6 +1498,16 @@ private:
                     }
                 }
                 expect(Tok::RParen, "')' after the constructor arguments");
+                // Allocation form: `~> [frag]` (default) or `~> [nofrag]`.
+                if (eat(Tok::TildeArrow)) {
+                    expect(Tok::LBracket, "'[' after ~>");
+                    const Token& mode =
+                        expect(Tok::Ident, "frag or nofrag after 'new ... ~>'");
+                    if (mode.text == "nofrag") e->new_frag = false;
+                    else if (mode.text == "frag") e->new_frag = true;
+                    else fail("allocation form must be 'frag' or 'nofrag'");
+                    expect(Tok::RBracket, "']' after the allocation form");
+                }
                 return e;
             }
             if (at(Tok::LParen)) {

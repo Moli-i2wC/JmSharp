@@ -123,71 +123,68 @@ class HandleTable;   // 7.3, defined in ffi.h
 
 class MemoryPool {
 public:
-    static constexpr uint8_t LEVEL_MIN = 1;
-    static constexpr uint8_t LEVEL_MAX = 6;
-    struct Token {
-        std::vector<void**>         back_refs;        // 5.4 pointer slots
-        std::unordered_set<void**>  ref_set;          // de-duplication
-        std::vector<uint32_t>       internal_offsets; // 5.5 self/internal refs
-        bool                        full = false;     // IntrusiveToken vs LightToken
-        void**                      light = nullptr;
-    };
+    // Two residency states. RAM is the only executable state and, like C++,
+    // is never moved or compacted. FLASH is storage: `$Core::GC` demotes cold,
+    // long-resident data there and loads it back on access.
+    enum State : uint8_t { RAM = 0, FLASH = 1 };
+
     struct Block {
-        std::vector<uint8_t> bytes;
-        uint8_t   level = 4;
-        uint32_t  access_count = 0;
-        uint32_t  ref_count = 0;
-        uint64_t  last_access_ms = 0;
-        double    eval_value = 0.0;
-        Token     token;
+        std::vector<uint8_t> bytes;      // empty while demoted
+        State    state = RAM;
+        bool     frag = true;            // allocation FORM, not movability
+        bool     pinned = false;         // never demoted
+        bool     tracked = false;        // under cold/hot accounting
+        uint64_t access_count = 0;
+        uint64_t last_access_ms = 0;
+        uint32_t size = 0;               // payload bytes, kept across demotion
+        uint32_t created_line = 0;       // dbg leak report
+        double   cold = 0.0;             // 0 hot .. 100 cold
     };
-    struct LevelStat {
-        uint64_t capacity = 0;         // 0 => this level cannot serve blocks
-        uint64_t used     = 0;
-        bool     exposes_raw_ptr = true;
-    };
-    // 5.2 / 5.6 strategy parameters (初始估计，须按 11.4 标定).
+    // Strategy parameters for demotion (initial estimates; calibrate later).
     struct Hint { double k_access = 1000.0, k_idle = 3600000.0,
                          k_size = 4096.0, k_refcount = 100.0;
                   double w[4] = {0.4, 0.3, 0.2, 0.1}; };
+
     MemoryPool();
-    int64_t alloc(uint8_t level, uint32_t size);
+
+    int64_t alloc(uint8_t level, uint32_t size);   // legacy: always RAM
+    int64_t alloc_ex(uint32_t size, bool frag);    // `new` form
     void    free(int64_t handle);
-    Block*  get(int64_t handle);
+    Block*  get(int64_t handle);                   // transparent load
     const Block* get_const(int64_t handle) const;
-    uint8_t level_of(int64_t handle) const;      // ACTUAL level after degradation
-    bool    exposes_raw_ptr(int64_t handle) const;
-    const LevelStat& level_stat(uint8_t level) const;
+    uint8_t state_of(int64_t handle) const;        // State, or 255 if dead
+    uint8_t level_of(int64_t handle) const;        // 1 = RAM, 6 = FLASH
+    bool    exposes_raw_ptr(int64_t handle) const; // RAM only
     size_t  live_count() const;
 
-    // ---- 5.2–5.7 stage-3 protocol ----
-    void    touch(int64_t handle);                 // access_count++ / idle reset
-    double  eval_value(int64_t handle) const;      // 下沉倾向 0..100
-    static uint8_t eval_to_level(double eval);      // 5.2 thresholds
-    void    register_back_ref(int64_t handle, void** slot);        // 5.4
-    void    register_internal_ref(int64_t handle, uint32_t offset); // 5.5 step 3
-    bool    verify_back_ref(int64_t handle, void** slot) const;    // 5.7 debug
-    void    set_migration_enabled(bool on) { migration_enabled_ = on; }
-    bool    migration_enabled() const { return migration_enabled_; }
-    // 5.5: safepoint-only; rewrites registered slots, internal refs and the
-    // 7.3 handle table; NEVER touches IR or generated code (INV-4).
-    bool    migrate(int64_t handle, uint8_t target_level, HandleTable* handles);
-    uint64_t safepoint_count() const { return safepoint_count_; }
-    uint64_t migration_count() const { return migration_count_; }
-    void    set_hint(const Hint& h) { hint_ = h; }
+    // ---- $Core::GC: cold demotion, never reclamation ----
+    bool track(int64_t handle);      void untrack(int64_t handle);
+    bool pin(int64_t handle);        void unpin(int64_t handle);
+    bool demote(int64_t handle);     // write to flash, release RAM bytes
+    bool load(int64_t handle);       // move back into RAM
+    size_t collect();                // demote every cold eligible block
+    double coldness(int64_t handle) const;   // exponential decay, 0..100
+
+    size_t   ram_blocks() const;
+    size_t   flash_blocks() const;
+    uint64_t demotions() const { return demotions_; }
+    uint64_t loads() const { return loads_; }
+
+    void set_hint(const Hint& h) { hint_ = h; }
+    const Hint& hint() const { return hint_; }
 
 private:
-    bool try_alloc(uint8_t level, uint32_t size, int64_t& out_handle);
-    double calculate_eval(const Block& b) const;
-    bool should_store_token(const Block& b, uint8_t target_level) const;  // 5.3
+    bool alloc_ram(uint32_t size, bool frag, int64_t& out_handle);
     static uint64_t now_ms();
-    std::array<LevelStat, LEVEL_MAX + 1>        levels_{};  // 1-indexed
-    std::vector<std::unique_ptr<Block>>          blocks_;   // handle = index + 1
-    Hint    hint_;
-    bool    migration_enabled_ = false;   // optional feature (5.7)
-    uint64_t safepoint_count_ = 0;
-    uint64_t migration_count_ = 0;
-    std::mutex safepoint_mu_;
+    std::vector<std::unique_ptr<Block>>                blocks_;  // 1-based
+    std::unordered_map<int64_t, std::vector<uint8_t>>  flash_;
+    Hint     hint_;
+    uint64_t ram_cap_   = 1ull << 30;      // 1 GiB
+    uint64_t flash_cap_ = 256ull << 20;    // 256 MiB
+    uint64_t ram_used_  = 0;
+    uint64_t flash_used_ = 0;
+    uint64_t demotions_ = 0;
+    uint64_t loads_     = 0;
 };
 
 // Whitepaper 4.6 dispatch-slot protocol:
@@ -358,9 +355,10 @@ public:
     void       free(void* ptr);
     int64_t    alloc_handle(uint8_t level, uint32_t size);
     void       free_block(int64_t handle);
-    // 5.5 / 5.7 / 7.3: safepoint-only migration, wired to the ABI handle table.
-    bool       migrate_block(int64_t handle, uint8_t target_level);
-    void       set_migration_enabled(bool on) { comps_->pools->set_migration_enabled(on); }
+    // Memory v2: demote a block to FLASH / load it back. The ABI keeps using
+    // handle IDs (7.3), so no address is rewritten here.
+    bool       demote_block(int64_t handle);
+    bool       load_block(int64_t handle);
     uint32_t   dispatch(uint32_t owner, uint32_t di);
     void*      dispatch(FunctionObject* func, uint64_t tag);
 

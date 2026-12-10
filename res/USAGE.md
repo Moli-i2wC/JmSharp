@@ -284,15 +284,51 @@ for (auto x : l) { sum = sum + x; }
 
 ## 6. 内存
 
+RAM 像 C++：**分配即定址，不搬移、不压缩**。`$Core::GC` 不是回收器，
+它只做一件事——把长期滞留且不常用的数据**降级到闪存**，访问时透明载回。
+
 ```jms
-mpit b = alloc(4);        // 4 个元素，每个 8 字节
+mpit b = alloc(4);        // 4 个元素，每个 8 字节（RAM）
 b[0] = 7;
 alen(b);                  // 4
+
+$Core::GC::track(b);              // 纳入冷热统计
+int ok = $Core::GC::demote(b);    // 1：内容进闪存，RAM 缓冲释放
+int v = b[0];                     // 7：访问自动载回，句柄一直有效
+$Core::GC::flash_blocks();        // 0（已经载回）
 ```
+
+| 操作 | 作用 |
+|---|---|
+| `track / untrack` | 纳入 / 退出冷热统计（不回收） |
+| `pin / unpin` | 禁止降级（交 FFI、DMA 前必须） |
+| `demote(x)` | 手工降级；`nofrag`、`pinned` 会被拒绝 |
+| `collect()` | 跑一轮：tracked + 未 pin + frag + 冷度 ≥ 60 的块降级 |
+| `ram_blocks / flash_blocks` | 两种状态的块数 |
+| `demotions / loads` | 降级 / 载入次数 |
+
+冷度是**指数衰减**：`100·(1−e^(−闲置/τ)) / (1+ln(1+访问次数))`，τ 默认 1 小时。
+
+### 6.1 分配形态：`new ... ~> [frag|nofrag]`
+
+```jms
+class Box { int a; int b; }
+
+Box p = new Box(3, 4);               // 缺省：frag（可碎片、可降级）
+Box q = new Box(5, 6) ~> [nofrag];   // 连续、不降级
+```
+
+| 形态 | 含义 | 可降级 |
+|---|---|---|
+| `frag`（默认） | 允许从碎片空间切出，块可不连续 | ✅ |
+| `nofrag` | 要求单块连续（FFI 缓冲、DMA、自引用） | ❌ |
+
+**创建一律在 RAM**：闪存对象由磁盘系统载入，不经过 `new`。
 
 - 没有裸指针，只有 `mpit` 句柄；
 - 句柄失效时访问抛 `JmsError`，不是未定义行为；
-- `alloc` 只接受**字面量**长度（编译期常量）。
+- `alloc` 只接受**字面量**长度（编译期常量）；
+- `leaks()` 与真实闪存设备尚未实现，`flash_` 目前是进程内模拟存储。
 
 ---
 

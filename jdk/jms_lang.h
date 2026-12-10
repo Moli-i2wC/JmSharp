@@ -96,6 +96,7 @@ struct Expr {
     // same source position always lifts to ONE hidden function; instances
     // differ only by the environment object passed at the call site.
     std::vector<std::string> caps;
+    bool new_frag = true;             // New only: false => `~> [nofrag]`
     std::vector<JParam>      lparams;
     // Shared so that every occurrence of the same source position uses ONE
     // body -- the basis for "same code, one copy" (docs/CLOSURE.md 7.2).

@@ -940,8 +940,9 @@ private:
                 }
                 const int d = temp(e.line);
                 // One pool block of 8 bytes per field; the allocator hands out
-                // zeroed bytes, so an unset field reads as 0.
-                emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0,
+                // zeroed bytes, so an unset field reads as 0. src1 is the
+                // allocation FORM: 4 = frag (default), 0 = `~> [nofrag]`.
+                emit(make_inst(IR_POOL_ALLOC, R(d), e.new_frag ? 4 : 0, 0,
                                static_cast<int64_t>(c->fields.size()) * 8));
                 next_temp_ = d + 1;
                 for (size_t i = 0; i < parked.size(); ++i) {
@@ -1795,7 +1796,9 @@ private:
             parked.push_back(spill_value(v.reg));
         }
         const int obj = temp(e.line);
-        emit(make_inst(IR_POOL_ALLOC, R(obj), 4, 0,
+        // src1 carries the allocation form, not a level: creation is always
+        // RAM, and `~> [nofrag]` asks for one contiguous, undemotable span.
+        emit(make_inst(IR_POOL_ALLOC, R(obj), e.new_frag ? 4 : 0, 0,
                        static_cast<int64_t>(c->fields.size()) * 8));
         next_temp_ = obj + 1;
         for (size_t i = 0; i < parked.size(); ++i) {
@@ -2053,6 +2056,37 @@ private:
 
     Val eval_call(const Expr& e, int base) {
         if (e.a && e.a->kind == ExprKind::Lambda) return eval_iife(e, base);
+        // `$Core::GC::op(...)`: one service instruction, imm = sub-op.
+        if (e.name.rfind("$Core::GC::", 0) == 0) {
+            static const std::map<std::string, int64_t> ops = {
+                {"track", 0},      {"untrack", 1},  {"pin", 2},   {"unpin", 3},
+                {"demote", 4},     {"collect", 5},  {"ram_blocks", 6},
+                {"flash_blocks", 7}, {"demotions", 8}, {"loads", 9}};
+            const std::string op = e.name.substr(11);
+            auto it = ops.find(op);
+            if (it == ops.end())
+                err({e.line, e.col}, ec::kCall,
+                    "unknown $Core::GC operation '" + op + "'");
+            const bool needs_arg = it->second <= 4;
+            if (needs_arg != (e.args.size() == 1))
+                err({e.line, e.col}, ec::kArgs,
+                    "$Core::GC::" + op + (needs_arg ? " expects one handle"
+                                                   : " takes no argument"));
+            int hreg = 0;
+            if (needs_arg) {
+                Val v = eval(*e.args[0], base);
+                // An object IS a pool handle; both forms are accepted so a
+                // class instance can be tracked/demoted directly.
+                if (v.type != JType::Mpit && v.type != JType::Obj)
+                    err({e.line, e.col}, ec::kType,
+                        "$Core::GC::" + op + " expects a pool handle or object");
+                hreg = v.reg;
+            }
+            const int d = temp(e.line);
+            emit(make_inst(IR_GC, R(d), R(hreg), 0, it->second));
+            next_temp_ = d + 1;
+            return {d, JType::Int};
+        }
         // `f(3)` where `f` holds a closure block: an indirect call.
         {
             auto vit = vars_.find(e.name);

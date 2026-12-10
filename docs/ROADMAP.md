@@ -609,6 +609,22 @@ str new_default() { return `nofrag`; } ~> [$Core::new::default, #ifdef(___dbg___
 闪存对象**不经过 `new`**：由**磁盘系统**载入或创建。
 所以层不是 `new` 的维度，`new` 只决定「连续 / 可碎片」以及「能否被降级」。
 
+### 6.15.8 已实现（2026-12-10）
+
+| 项 | 落地情况 |
+|---|---|
+| 两态池 | `Block::state`（RAM/FLASH）；`alloc/alloc_ex` 一律 RAM |
+| 透明载入 | `get()` 命中 FLASH 自动搬回，句柄不变，计 `loads_` |
+| 降级 | `demote()`：内容进 `flash_`，释放 RAM 缓冲；`nofrag` / `pinned` / 超闪存容量拒绝 |
+| 冷热判据 | `coldness = 100·(1−e^(−idle/τ)) / (1+ln(1+access))` |
+| `collect()` | 只处理 tracked、未 pin、frag 且 cold ≥ 60 |
+| 语言接口 | `$Core::GC::{track,untrack,pin,unpin,demote,collect,ram_blocks,flash_blocks,demotions,loads}` |
+| IR | `IR_GC = 0x48`，`imm` 为子操作；native 归服务指令 |
+| `new` 形态 | `new T(...) ~> [frag\|nofrag]`，缺省 frag；`src1` 携带形态（4/0） |
+| 验收 | `examples/lang_gc.jms`(130)、`lang_new_frag.jms`(210)；`spec_pool.msa` 改写为双层语义 |
+
+**未做**：`@edit` 修改 `$Core::new::default`（需 `@edit` 支持变量成员）；`leaks()`；真实闪存设备（当前 `flash_` 是进程内模拟存储）。
+
 ### 6.15.7 辅助系统（「调用者负责」的必要配套）
 
 | 工具 | 作用 |
@@ -709,7 +725,7 @@ try(wundo) {
 | 步 | 内容 | 依赖 |
 |---|---|---|
 | 1 | 文档作废 + 新规格 | 完成（本节） |
-| 2 | **块字节搬进稳定槽**（去掉 `std::vector` 扩容搬移）；池改「RAM / 闪存」两态 | 1 |
+| 2 | 池改「RAM / 闪存」两态（地址本来就稳定，无需稳定槽改造） | 1 |
 | 3 | `$Core::GC` 降级调度接口（track/untrack/pin/demote/on_load），复用 `Hint` 判据 | 2 |
 | 4 | `new T(...) ~> [frag|nofrag]` + `$Core::new::default`（含 `@edit` 改变量的解析） | 2 |
 | 5 | **`TRY_*` 三条 IR + 解释器** | 无 |

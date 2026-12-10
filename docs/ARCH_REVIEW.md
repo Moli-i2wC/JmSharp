@@ -48,22 +48,27 @@ emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0, 128));
 **后果**：分层策略对真实程序完全不生效；`Hint`（k_access/k_idle/k_size/k_refcount）没有输入。
 **处置**：层由**创建语法**决定（`new(...)` / `alloc(..., flash)`），不是运行期猜。
 
-### 1.3 句柄背后是 `std::vector<uint8_t>`，裸指针承诺是假的
+### 1.3 地址稳定性：**误判已纠正**（2026-12-10）
+
+我原先写过「块在 `std::vector<uint8_t>` 里，扩容会搬移，所以裸指针承诺是假的」。**这是错的。**
 
 ```cpp
-struct Block { std::vector<uint8_t> bytes; ... };   // jer/runtime.h
-bool exposes_raw_ptr(int64_t handle) const;         // 层 2..5 返回 true
+std::vector<std::unique_ptr<Block>> blocks_;   // Block 本体在堆上，不会搬
+b->bytes.assign(size, 0);                      // 只赋一次，之后从不 resize
 ```
 
-块数据在 `std::vector` 里，容器扩容会搬移；`std::vector` 本身也可能在 `std::vector<Block>` 扩容时搬移。
-**任何「本层暴露裸指针」的承诺都无法兑现**。
+`Block` 由 `unique_ptr` 持有，`bytes` 在 alloc 时一次性 `assign`，之后没有任何增长路径。
+所以**分配后的地址是稳定的**，「本层暴露裸指针」在模型上是成立的。
 
-**修正判断（2026-12-10）**：这不是模型缺陷，是**实现缺陷**。
-按「RAM 不搬移、不整理」的模型，分配后的地址本来就该恒定；
-不恒定的唯一原因是块字节放在会扩容的 `std::vector` 里。
+真实的风险只剩两个，都不是「搬移」：
 
-**处置**：块字节搬进稳定槽（slab / 定长页），`exposes_raw_ptr` 就成立。
-但语言层仍不暴露 `addr()`——因为降级会换地址（见 §3.5）。
+| 风险 | 说明 |
+|---|---|
+| **释放后悬垂** | `free()` 直接 `b.reset()`，指针立刻失效 |
+| **降级后失效** | 内容搬去闪存、RAM 缓冲释放，地址当然不再有效 |
+
+**处置**：不再需要"稳定槽"改造（那是我错判后提的方案）。要做的是：
+`nofrag` 对象不允许降级，`frag` 对象降级后只能经句柄访问。
 
 ### 1.4 追踪/迁移机制是死代码
 

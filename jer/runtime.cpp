@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -916,56 +917,44 @@ bool spec_protocol_selftest() {
     ct.unregister_lib(7);
     if (ct.has(0, 99)) return false;
 
-    // 5.1: six levels, degradation chain, L1/L6 never expose raw pointers.
+    // Memory v2: RAM never moves; demotion moves payload to FLASH and back.
     MemoryPool pool;
-    if (pool.level_stat(1).exposes_raw_ptr || pool.level_stat(6).exposes_raw_ptr)
-        return false;
-    if (!pool.level_stat(2).exposes_raw_ptr) return false;
-    int64_t h1 = pool.alloc(1, 16);      // L1 has no value residency -> L2
-    if (pool.level_of(h1) != 2) return false;
-    int64_t h4 = pool.alloc(4, 16);      // hint honoured
-    if (pool.level_of(h4) != 4) return false;
-    int64_t h2 = pool.alloc(2, 128 * 1024);  // exceeds L2 capacity -> L3
-    if (pool.level_of(h2) != 3) return false;
-    int64_t h6 = pool.alloc(6, 16);
-    if (pool.level_of(h6) != 6 || pool.exposes_raw_ptr(h6)) return false;
-    uint64_t used_before = pool.level_stat(4).used;
-    pool.free(h4);
-    if (pool.level_stat(4).used >= used_before || pool.get(h4) != nullptr)
-        return false;
+    int64_t a = pool.alloc(1, 64);
+    if (pool.level_of(a) != 1 || !pool.exposes_raw_ptr(a)) return false;
+    uint8_t* p0 = pool.get(a)->bytes.data();
+    for (int i = 0; i < 100; ++i)                       // address stability
+        if (pool.get(a)->bytes.data() != p0) return false;
+    pool.get(a)->bytes[0] = 0xAB;
+    if (pool.flash_blocks() != 0 || pool.ram_blocks() != 1) return false;
 
-    // 5.2: eval is a sink tendency; hot access must lower it.
-    if (MemoryPool::eval_to_level(5) != 1 ||
-        MemoryPool::eval_to_level(15) != 2 ||
-        MemoryPool::eval_to_level(95) != 6) return false;
-    int64_t hot = pool.alloc(4, 64), cold = pool.alloc(4, 64);
-    for (int i = 0; i < 1000; ++i) pool.touch(hot);
-    if (!(pool.eval_value(hot) < pool.eval_value(cold))) return false;
+    if (!pool.demote(a)) return false;
+    if (pool.flash_blocks() != 1 || pool.ram_blocks() != 0) return false;
+    if (pool.level_of(a) != 6 || pool.exposes_raw_ptr(a)) return false;
+    if (pool.get(a)->bytes[0] != 0xAB) return false;    // transparent load
+    if (pool.flash_blocks() != 0 || pool.loads() == 0) return false;
+    if (pool.demotions() != 1) return false;
 
-    // 5.7: migration is optional and off by default.
-    if (pool.migrate(cold, 5, nullptr)) return false;
-    pool.set_migration_enabled(true);
+    // A pinned or nofrag block must never be demoted.
+    int64_t c1 = pool.alloc_ex(32, true);
+    int64_t c2 = pool.alloc_ex(32, true);
+    pool.pin(c2);
+    if (pool.demote(c2)) return false;
+    if (!pool.demote(c1)) return false;
 
-    // 5.4 + 5.5 + 7.3: a registered slot, an internal self-pointer and the
-    // ABI handle indirection must all follow the migrated block.
-    void* slot = pool.get(cold)->bytes.data();
-    pool.register_back_ref(cold, &slot);
-    if (!pool.verify_back_ref(cold, &slot)) return false;
-    void* self = pool.get(cold)->bytes.data();
-    std::memcpy(pool.get(cold)->bytes.data(), &self, sizeof(void*));
-    pool.register_internal_ref(cold, 0);
-    HandleTable ht;
-    const uint64_t hid = ht.issue(self, 0);
-    void* old_addr = pool.get(cold)->bytes.data();
-    if (!pool.migrate(cold, 5, &ht)) return false;
-    void* new_addr = pool.get(cold)->bytes.data();
-    if (new_addr == old_addr || slot != new_addr ||
-        ht.resolve(hid) != new_addr) return false;
-    void* rewritten = nullptr;
-    std::memcpy(&rewritten, pool.get(cold)->bytes.data(), sizeof(void*));
-    if (rewritten != new_addr) return false;
-    if (pool.level_of(cold) != 5 || pool.safepoint_count() == 0 ||
-        pool.migration_count() == 0) return false;
+    // collect(): only tracked blocks whose coldness crosses the threshold.
+    int64_t cold1 = pool.alloc_ex(32, true);
+    int64_t cold2 = pool.alloc_ex(32, true);
+    pool.track(cold1);
+    pool.track(cold2);
+    pool.pin(cold2);
+    MemoryPool::Hint h;
+    h.k_idle = 1.0;                                     // 1 ms of idleness
+    pool.set_hint(h);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (pool.collect() == 0) return false;
+    if (pool.state_of(cold1) != MemoryPool::FLASH) return false;
+    if (pool.state_of(cold2) != MemoryPool::RAM) return false;
+
     return true;
 }
 
@@ -1007,221 +996,189 @@ void LogicStack::clear() {
 // MemoryPool (whitepaper 5.1: six residency / locality levels)
 // ---------------------------------------------------------------------------
 // L1 is value/frame residency (scalar replacement, 2.7); the interpreting
-// framework has no such representation, so its capacity is zero and a hint
-// for L1 always degrades. L6 is file-backed and never exposes a raw pointer.
-static constexpr uint64_t kLevelCapacity[MemoryPool::LEVEL_MAX + 1] = {
-    0, 0, 64ull * 1024, 1024ull * 1024,
-    16ull * 1024 * 1024, 64ull * 1024 * 1024, 256ull * 1024 * 1024,
-};
-
-MemoryPool::MemoryPool() {
-    for (uint8_t l = LEVEL_MIN; l <= LEVEL_MAX; ++l) {
-        levels_[l].capacity = kLevelCapacity[l];
-        levels_[l].exposes_raw_ptr = (l != LEVEL_MIN && l != LEVEL_MAX);
-    }
-}
+// Memory model v2. RAM holds executable data and never moves; FLASH holds
+// demoted (cold, long-resident) payloads. There is no compaction and no
+// automatic reclamation: `free` is explicit, `$Core::GC` only demotes.
+MemoryPool::MemoryPool() {}
 
 uint64_t MemoryPool::now_ms() {
+    using namespace std::chrono;
     return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-// 5.2: 0 = hottest, 100 = coldest. Hot access / many refs PULL toward L1;
-// long idle / large size PUSH toward L6.
-double MemoryPool::calculate_eval(const Block& b) const {
-    const Hint& h = hint_;
-    const double idle = static_cast<double>(now_ms() - b.last_access_ms);
-    const double size = static_cast<double>(b.bytes.size());
-    const double e_access   = 100.0 * std::exp(-static_cast<double>(b.access_count) / h.k_access);
-    const double e_idle     = 100.0 * (1.0 - std::exp(-idle / h.k_idle));
-    const double e_size     = 100.0 * (1.0 - std::exp(-size / h.k_size));
-    const double e_refcount = 100.0 * std::exp(-static_cast<double>(b.ref_count) / h.k_refcount);
-    return h.w[0] * e_access + h.w[1] * e_idle +
-           h.w[2] * e_size + h.w[3] * e_refcount;
-}
-
-uint8_t MemoryPool::eval_to_level(double eval) {
-    if (eval < 10) return 1;
-    if (eval < 25) return 2;
-    if (eval < 45) return 3;
-    if (eval < 65) return 4;
-    if (eval < 85) return 5;
-    return 6;
-}
-
-// 5.3 2-Base prefilter: build a full IntrusiveToken only when the estimated
-// gain of sinking the object is worth its maintenance cost.
-bool MemoryPool::should_store_token(const Block& b, uint8_t target) const {
-    constexpr double K_2BASE = 25.0;
-    const LevelStat& st = levels_[target];
-    const double k_space = static_cast<double>(st.capacity) / 8.0;
-    if (k_space <= 0.0) return false;
-    const double eval_2base = 100.0 * (1.0 - std::exp(-b.eval_value / K_2BASE));
-    const double free_space = st.used < st.capacity
-        ? static_cast<double>(st.capacity - st.used) : 0.0;
-    const double threshold = 100.0 * (1.0 - std::exp(-free_space / k_space));
-    return eval_2base >= threshold;
-}
-
-bool MemoryPool::try_alloc(uint8_t level, uint32_t size, int64_t& out_handle) {
-    LevelStat& st = levels_[level];
-    // Guard the unsigned subtraction: L6 overflow may push used > capacity.
-    if (st.capacity == 0 || st.used >= st.capacity ||
-        size > st.capacity - st.used) return false;
+bool MemoryPool::alloc_ram(uint32_t size, bool frag, int64_t& out_handle) {
+    if (size == 0 || size > (1u << 24)) return false;
+    if (ram_used_ + size > ram_cap_) return false;
     auto b = std::make_unique<Block>();
     b->bytes.assign(size, 0);
-    b->level = level;
+    b->state  = RAM;
+    b->frag   = frag;
+    b->size   = size;
     b->last_access_ms = now_ms();
-    b->eval_value = calculate_eval(*b);
-    // 5.3: decide the token form at allocation; a LightToken records just one
-    // slot, a full IntrusiveToken keeps the de-duplicated slot set.
-    b->token.full = should_store_token(
-        *b, level < LEVEL_MAX ? static_cast<uint8_t>(level + 1) : LEVEL_MAX);
-    st.used += size;
+    b->cold   = 0.0;
+    ram_used_ += size;
     blocks_.push_back(std::move(b));
-    out_handle = static_cast<int64_t>(blocks_.size());   // 1-based, 0 = invalid
+    out_handle = static_cast<int64_t>(blocks_.size());   // 1-based, 0 invalid
     return true;
 }
 
-int64_t MemoryPool::alloc(uint8_t level, uint32_t size) {
-    if (size == 0 || size > (1u << 24)) throw JmsError("invalid pool allocation size");
-    // A level hint is a suggestion: JER has the final say (5.1).
-    uint8_t start = (level < LEVEL_MIN || level > LEVEL_MAX) ? 4 : level;
-    int64_t handle = 0;
-    for (uint8_t l = start; l <= LEVEL_MAX; ++l)
-        if (try_alloc(l, size, handle)) return handle;
-    // 5.1 disk_alloc: L6 overflow extends the file-backed segment.
-    auto b = std::make_unique<Block>();
-    b->bytes.assign(size, 0);
-    b->level = LEVEL_MAX;
-    b->last_access_ms = now_ms();
-    b->eval_value = calculate_eval(*b);
-    b->token.full = should_store_token(*b, LEVEL_MAX);
-    levels_[LEVEL_MAX].used += size;
-    blocks_.push_back(std::move(b));
-    return static_cast<int64_t>(blocks_.size());
+int64_t MemoryPool::alloc(uint8_t /*level*/, uint32_t size) {
+    // Creation is always RAM (`new` decides only the allocation form), so the
+    // legacy level argument is accepted for source compatibility and ignored.
+    int64_t h = 0;
+    if (!alloc_ram(size, true, h))
+        throw JmsError("pool exhausted: cannot allocate " + std::to_string(size) +
+                       " bytes in RAM");
+    return h;
 }
+
+int64_t MemoryPool::alloc_ex(uint32_t size, bool frag) {
+    int64_t h = 0;
+    if (!alloc_ram(size, frag, h))
+        throw JmsError("pool exhausted: cannot allocate " + std::to_string(size) +
+                       " bytes in RAM");
+    return h;
+}
+
 MemoryPool::Block* MemoryPool::get(int64_t handle) {
     if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return nullptr;
-    return blocks_[static_cast<size_t>(handle) - 1].get();
+    Block* b = blocks_[static_cast<size_t>(handle) - 1].get();
+    if (!b) return nullptr;
+    // A demoted block is loaded back transparently: the handle stays valid and
+    // only this access pays the cost.
+    if (b->state == FLASH) {
+        auto it = flash_.find(handle);
+        if (it == flash_.end())
+            throw JmsError("FLASH block has no backing bytes (corrupt handle)");
+        b->bytes = std::move(it->second);
+        flash_.erase(it);
+        flash_used_ -= b->size;
+        ram_used_   += b->size;
+        b->state = RAM;
+        ++loads_;
+    }
+    if (b->tracked) {
+        ++b->access_count;
+        b->last_access_ms = now_ms();
+    }
+    return b;
 }
+
 const MemoryPool::Block* MemoryPool::get_const(int64_t handle) const {
     if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return nullptr;
     return blocks_[static_cast<size_t>(handle) - 1].get();
 }
+
 void MemoryPool::free(int64_t handle) {
     if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return;
     auto& b = blocks_[static_cast<size_t>(handle) - 1];
     if (!b) return;
-    LevelStat& st = levels_[b->level];
-    st.used = (st.used >= b->bytes.size()) ? st.used - b->bytes.size() : 0;
+    if (b->state == RAM) ram_used_ = (ram_used_ >= b->size) ? ram_used_ - b->size : 0;
+    else {
+        flash_used_ = (flash_used_ >= b->size) ? flash_used_ - b->size : 0;
+        flash_.erase(handle);
+    }
     b.reset();
 }
+
+uint8_t MemoryPool::state_of(int64_t handle) const {
+    const Block* b = get_const(handle);
+    return b ? static_cast<uint8_t>(b->state) : 255;
+}
 uint8_t MemoryPool::level_of(int64_t handle) const {
-    if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return 0;
-    const auto& b = blocks_[static_cast<size_t>(handle) - 1];
-    return b ? b->level : 0;
+    const Block* b = get_const(handle);
+    if (!b) return 0;
+    return b->state == RAM ? 1 : 6;
 }
 bool MemoryPool::exposes_raw_ptr(int64_t handle) const {
-    uint8_t l = level_of(handle);
-    return l >= LEVEL_MIN && l <= LEVEL_MAX && levels_[l].exposes_raw_ptr;
-}
-const MemoryPool::LevelStat& MemoryPool::level_stat(uint8_t level) const {
-    return levels_[(level < LEVEL_MIN || level > LEVEL_MAX) ? 4 : level];
+    const Block* b = get_const(handle);
+    return b && b->state == RAM;   // demoted payload lives in flash only
 }
 size_t MemoryPool::live_count() const {
     size_t n = 0;
     for (const auto& b : blocks_) if (b) ++n;
     return n;
 }
+size_t MemoryPool::ram_blocks() const {
+    size_t n = 0;
+    for (const auto& b : blocks_) if (b && b->state == RAM) ++n;
+    return n;
+}
+size_t MemoryPool::flash_blocks() const {
+    size_t n = 0;
+    for (const auto& b : blocks_) if (b && b->state == FLASH) ++n;
+    return n;
+}
 
-void MemoryPool::touch(int64_t handle) {
+bool MemoryPool::track(int64_t handle) {
     Block* b = get(handle);
-    if (!b) return;
-    ++b->access_count;
+    if (!b) return false;
+    b->tracked = true;
     b->last_access_ms = now_ms();
-    b->eval_value = calculate_eval(*b);
-}
-double MemoryPool::eval_value(int64_t handle) const {
-    const Block* b = get_const(handle);
-    return b ? b->eval_value : 100.0;
-}
-void MemoryPool::register_back_ref(int64_t handle, void** slot) {
-    Block* b = get(handle);
-    if (!b || !slot) return;
-    if (!b->token.full) {
-        // LightToken: first slot is recorded without a set; a second distinct
-        // slot promotes to the full intrusive form (5.4).
-        if (b->token.light == slot || b->token.light == nullptr) {
-            b->token.light = slot;
-            return;
-        }
-        b->token.full = true;
-        b->token.back_refs.push_back(b->token.light);
-        b->token.ref_set.insert(b->token.light);
-        b->token.light = nullptr;
-    }
-    if (!b->token.ref_set.insert(slot).second) return;   // de-duplicated
-    b->token.back_refs.push_back(slot);
-}
-void MemoryPool::register_internal_ref(int64_t handle, uint32_t offset) {
-    Block* b = get(handle);
-    if (!b || offset + sizeof(void*) > b->bytes.size()) return;
-    b->token.internal_offsets.push_back(offset);
-}
-bool MemoryPool::verify_back_ref(int64_t handle, void** slot) const {
-    const Block* b = get_const(handle);
-    if (!b || !slot) return false;
-    if (b->token.light == slot) return true;
-    return b->token.ref_set.count(slot) != 0;
-}
-
-// 5.5 GC migration, 5.7 safepoint, 7.3 handle-table rewrite. The block index
-// (handle) is stable: external ABI sees only the handle ID, so updating the
-// table entry is sufficient. No IR and no generated code is ever modified.
-bool MemoryPool::migrate(int64_t handle, uint8_t target_level, HandleTable* handles) {
-    if (!migration_enabled_) return false;
-    if (target_level < LEVEL_MIN || target_level > LEVEL_MAX) return false;
-    std::lock_guard<std::mutex> guard(safepoint_mu_);   // 5.7: short STW
-    ++safepoint_count_;
-    Block* b = get(handle);
-    if (!b || b->level == target_level) return false;
-    const size_t size = b->bytes.size();
-    LevelStat& dst = levels_[target_level];
-    if (dst.capacity == 0 || size > dst.capacity ||
-        size > dst.capacity - dst.used) return false;
-
-    void* old_addr = b->bytes.data();
-    std::vector<uint8_t> fresh(size);
-    std::memcpy(fresh.data(), old_addr, size);
-    b->bytes.swap(fresh);                 // guarantees a new data() address
-    void* new_addr = b->bytes.data();
-
-    // 5.5 step 3: rewrite self / internal pointer fields.
-    for (uint32_t off : b->token.internal_offsets) {
-        if (off + sizeof(void*) > b->bytes.size()) continue;
-        void* p = nullptr;
-        std::memcpy(&p, b->bytes.data() + off, sizeof(p));
-        if (p == old_addr) {
-            p = new_addr;
-            std::memcpy(b->bytes.data() + off, &p, sizeof(p));
-        }
-    }
-    // 5.5 step 4: registered pointer slots (5.7 completeness).
-    for (void** s : b->token.back_refs) if (s) *s = new_addr;
-    if (b->token.light) *b->token.light = new_addr;
-    // 7.3: the ABI-facing indirection is updated in one place.
-    if (handles) handles->on_migrate(old_addr, new_addr);
-
-    LevelStat& src = levels_[b->level];
-    src.used = (src.used >= size) ? src.used - size : 0;
-    dst.used += size;
-    b->level = target_level;
-    b->last_access_ms = now_ms();
-    b->eval_value = calculate_eval(*b);
-    ++migration_count_;
     return true;
+}
+void MemoryPool::untrack(int64_t handle) {
+    Block* b = get(handle);
+    if (b) b->tracked = false;
+}
+bool MemoryPool::pin(int64_t handle) {
+    Block* b = get(handle);
+    if (!b) return false;
+    b->pinned = true;
+    return true;
+}
+void MemoryPool::unpin(int64_t handle) {
+    Block* b = get(handle);
+    if (b) b->pinned = false;
+}
+
+bool MemoryPool::demote(int64_t handle) {
+    Block* b = get(handle);
+    if (!b || b->state != RAM) return false;
+    if (b->pinned || !b->frag) return false;        // continuous/foreign-visible
+    if (flash_used_ + b->size > flash_cap_) return false;
+    std::vector<uint8_t> payload = std::move(b->bytes);   // bytes -> storage
+    b->bytes.clear();
+    b->bytes.shrink_to_fit();
+    b->state = FLASH;
+    ram_used_   = (ram_used_ >= b->size) ? ram_used_ - b->size : 0;
+    flash_used_ += b->size;
+    flash_[handle] = std::move(payload);
+    ++demotions_;
+    return true;
+}
+
+bool MemoryPool::load(int64_t handle) {
+    const Block* cb = get_const(handle);
+    if (!cb || cb->state != FLASH) return false;
+    get(handle);                                   // transparent load path
+    return get_const(handle)->state == RAM;
+}
+
+// Coldness is an exponential-decay estimate: e is the natural base because the
+// decay of "recently used" over time is multiplicative, not linear.
+//   decay = exp(-idle / tau)        tau = Hint::k_idle
+//   cold  = 100 * (1 - decay) / (1 + ln(1 + access_count))
+// Fresh blocks score 0; long-idle blocks approach 100; hot blocks stay low.
+double MemoryPool::coldness(int64_t handle) const {
+    const Block* b = get_const(handle);
+    if (!b) return 100.0;
+    const double idle  = static_cast<double>(now_ms() - b->last_access_ms);
+    const double tau   = hint_.k_idle > 0 ? hint_.k_idle : 1.0;
+    const double decay = std::exp(-idle / tau);
+    return 100.0 * (1.0 - decay) / (1.0 + std::log1p(static_cast<double>(b->access_count)));
+}
+
+size_t MemoryPool::collect() {
+    size_t n = 0;
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+        Block* b = blocks_[i].get();
+        if (!b || b->state != RAM || !b->tracked || b->pinned || !b->frag) continue;
+        if (coldness(static_cast<int64_t>(i) + 1) < 60.0) continue;
+        if (demote(static_cast<int64_t>(i) + 1)) ++n;
+    }
+    return n;
 }
 
 // ---------------------------------------------------------------------------
@@ -1590,6 +1547,27 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 advance = false;
                 break;
             }
+            case IR_GC: {
+                // $Core::GC: cold demotion, never reclamation. imm selects the
+                // operation; src1 carries the handle (0 for pool-wide calls).
+                const int64_t h = slot_val(f, in.src1);
+                int64_t r = 0;
+                switch (in.imm) {
+                    case 0: r = pool_.track(h) ? 1 : 0; break;
+                    case 1: pool_.untrack(h); break;
+                    case 2: r = pool_.pin(h) ? 1 : 0; break;
+                    case 3: pool_.unpin(h); break;
+                    case 4: r = pool_.demote(h) ? 1 : 0; break;
+                    case 5: r = static_cast<int64_t>(pool_.collect()); break;
+                    case 6: r = static_cast<int64_t>(pool_.ram_blocks()); break;
+                    case 7: r = static_cast<int64_t>(pool_.flash_blocks()); break;
+                    case 8: r = static_cast<int64_t>(pool_.demotions()); break;
+                    case 9: r = static_cast<int64_t>(pool_.loads()); break;
+                    default: throw JmsError("unknown GC operation");
+                }
+                slot_ref(f, in.dst) = r;
+                break;
+            }
             case IR_DISPATCH: {
                 uint32_t owner = static_cast<uint32_t>(in.imm);
                 uint32_t impl  = change_.dispatch(owner, in.src1);   // src1 holds the di
@@ -1632,9 +1610,10 @@ Interpreter::StepOutcome Interpreter::step_once() {
 
             // ---- pool ----
             case IR_POOL_ALLOC:
-                // src1 is a numeric level hint (whitepaper 2.5), not a register code.
-                slot_ref(f, in.dst) = pool_.alloc(static_cast<uint8_t>(in.src1),
-                                                  static_cast<uint32_t>(in.imm));
+                // src1 is the allocation FORM (4 = frag, 0 = nofrag), not a
+                // register code. Creation is always RAM (memory v2).
+                slot_ref(f, in.dst) = pool_.alloc_ex(
+                    static_cast<uint32_t>(in.imm), in.src1 != 0);
                 break;
             case IR_POOL_FREE:
                 pool_.free(slot_val(f, in.src1));
@@ -2502,9 +2481,13 @@ void JER::free(void* ptr) {
     free_block(static_cast<int64_t>(reinterpret_cast<uintptr_t>(ptr)));
 }
 void JER::free_block(int64_t handle) { comps_->pools->free(handle); }
-bool JER::migrate_block(int64_t handle, uint8_t target_level) {
-    if (!comps_ || !ffi_) return false;
-    return comps_->pools->migrate(handle, target_level, &ffi_->handles());
+bool JER::demote_block(int64_t handle) {
+    if (!comps_) return false;
+    return comps_->pools->demote(handle);
+}
+bool JER::load_block(int64_t handle) {
+    if (!comps_) return false;
+    return comps_->pools->load(handle);
 }
 uint32_t JER::dispatch(uint32_t owner, uint32_t di) {
     return comps_->change->dispatch(owner, di);

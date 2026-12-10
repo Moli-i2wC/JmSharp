@@ -1,0 +1,22 @@
+// EXPECT 130
+// $Core::GC 不是回收器：它只把冷数据降级到闪存。
+// RAM 里不搬移、不压缩，句柄在降级/载入之间始终有效。
+int main() {
+    mpit a = alloc(4);
+    a[0] = 11;
+    a[1] = 22;
+
+    int f0 = $Core::GC::flash_blocks();      // 0：闪存里还没有东西
+    $Core::GC::track(a);                     // 纳入冷热统计
+    int ok = $Core::GC::demote(a);           // 1：手工降级
+    int f1 = $Core::GC::flash_blocks();      // 1
+
+    int v  = a[0] + a[1];                    // 33：访问触发透明载入
+    int f2 = $Core::GC::flash_blocks();      // 0
+    int ld = $Core::GC::loads();             // >= 1
+
+    if (f0 == 0 && ok == 1 && f1 == 1 && v == 33 && f2 == 0 && ld >= 1) {
+        return 130;
+    }
+    return 1;
+}
