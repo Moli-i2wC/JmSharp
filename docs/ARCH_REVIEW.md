@@ -107,7 +107,10 @@ if (e.args[0]->kind != ExprKind::IntLit)
 `JmsError : std::runtime_error`——它会被当成 C++ 异常抛到宿主，`main` 里没有 catch，等于 `std::terminate`。
 
 **后果**：所有运行期错误（越界、句柄失效、池满、FFI 失败）都是**一种结局**：死。
-**处置**：`try { } catch(e) { again / break }`——见 §4。
+
+**处置（已落地，2026-12-10）**：`try { } catch(e) { again / break }`——见 §4。
+解释器在每条指令外层接住 `JmsError`，按帧展开到最近的 handler；`fatal` 标记的错误
+（步数超限、池耗尽、内部错）绕过所有 handler，仍走终止路径。
 
 ### 2.2 旧规格与自己的评析互相矛盾
 

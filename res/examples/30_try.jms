@@ -1,0 +1,34 @@
+// EXPECT 214
+// try / catch / again / break：
+//   - fail(code) 抛出程序员自定义错误码；
+//   - catch 拿到的就是那个码；
+//   - again 回到 try 开头，并回滚本次 try 内分配的内存；
+//   - break 离开 try，不回滚；
+//   - 被调函数里的错误会跨越帧，落到调用者的 catch。
+int boom() { fail(42); return 0; }
+
+int main() {
+    int code = 0;
+    try { boom(); } catch (e) { code = e; }        // 42：跨帧
+
+    int n = 0;
+    try {
+        n = n + 1;
+        if (n < 3) { fail(5); }
+    } catch (e) {
+        if (e == 5) { again; }                     // 重试两次
+        break;
+    }                                              // n = 3
+
+    int before = $Core::GC::ram_blocks();
+    int k = 0;
+    try {
+        mpit b = alloc(2);
+        b[0] = k;
+        k = k + 1;
+        if (k < 2) { fail(1); }
+    } catch (e) { again; }
+    int grown = $Core::GC::ram_blocks() - before; // 1：旧的那块被回滚
+
+    return code * 5 + n + grown;                   // 210 + 3 + 1
+}

@@ -57,6 +57,11 @@ enum IROpcode : uint8_t {
     IR_CALL         = 0x43, IR_DISPATCH    = 0x44,
     IR_CALL_INDIRECT = 0x47,        // src1: pool handle holding a function index
     IR_GC           = 0x48,         // src1: handle (or 0), imm: sub-op
+    IR_TRY_BEGIN    = 0x49,         // imm: catch label, src1: code slot
+    IR_TRY_END      = 0x4A,         // normal exit of the try body
+    IR_RAISE        = 0x4B,         // imm: error code, unwinds to a handler
+    IR_AGAIN        = 0x4C,         // roll back allocations, rerun the try body
+    IR_TRY_EXIT     = 0x4D,         // leave the catch block (== `break`)
     IR_RET          = 0x45, IR_RET_VOID    = 0x46,
 
     IR_SHORT_CIRCUIT_TRUE  = 0x50,
@@ -540,7 +545,13 @@ struct Program {
 // Helpers
 // ---------------------------------------------------------------------------
 struct JmsError : std::runtime_error {
-    using std::runtime_error::runtime_error;
+    // `code` is what a `catch (e)` block sees. `fatal` means the language
+    // cannot recover (pool exhausted, step budget, internal): it bypasses
+    // every handler and goes straight to the JER terminate path.
+    int64_t code = 1;
+    bool    fatal = false;
+    explicit JmsError(const std::string& m, int64_t c = 1, bool f = false)
+        : std::runtime_error(m), code(c), fatal(f) {}
 };
 
 // ---------------------------------------------------------------------------
@@ -710,6 +721,11 @@ inline const char* opcode_name(uint8_t op) {
         case IR_CALL: return "CALL";
         case IR_CALL_INDIRECT: return "CALL_INDIRECT";
         case IR_GC: return "GC";
+        case IR_TRY_BEGIN: return "TRY_BEGIN";
+        case IR_TRY_END: return "TRY_END";
+        case IR_RAISE: return "RAISE";
+        case IR_AGAIN: return "AGAIN";
+        case IR_TRY_EXIT: return "TRY_EXIT";
         case IR_DISPATCH: return "DISPATCH";
         case IR_RET: return "RET";
         case IR_RET_VOID: return "RET_VOID";

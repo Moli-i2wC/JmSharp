@@ -1095,6 +1095,11 @@ bool MemoryPool::exposes_raw_ptr(int64_t handle) const {
     const Block* b = get_const(handle);
     return b && b->state == RAM;   // demoted payload lives in flash only
 }
+void MemoryPool::rollback_to(size_t wm) {
+    // Allocation-only rollback (writing is NOT undone; that needs try(wundo)).
+    for (size_t i = wm; i < blocks_.size(); ++i)
+        if (blocks_[i]) free(static_cast<int64_t>(i) + 1);
+}
 size_t MemoryPool::live_count() const {
     size_t n = 0;
     for (const auto& b : blocks_) if (b) ++n;
@@ -1378,9 +1383,32 @@ RunResult Interpreter::run_loop(uint32_t start_func,
         for (uint32_t i = 0; i < argc && i < SLOT_COUNT; ++i) f0.regs[i] = args[i];
     frames_.push_back(std::move(f0));
 
-    while (!frames_.empty())
-        if (step_once() == StepOutcome::DONE) break;
+    while (!frames_.empty()) {
+        try {
+            if (step_once() == StepOutcome::DONE) break;
+        } catch (const JmsError& e) {
+            // Fatal errors bypass every handler (pool exhaustion, step budget,
+            // internal faults). Everything else unwinds to the nearest `try`.
+            if (e.fatal || !handle_error(e.code)) throw;
+        }
+    }
     return result_;
+}
+
+bool Interpreter::handle_error(int64_t code) {
+    while (!frames_.empty()) {
+        Frame& f = frames_.back();
+        if (!f.handlers.empty()) {
+            Handler& h = f.handlers.back();
+            h.caught    = true;
+            h.last_code = code;
+            if (h.code_slot < f.slots.size()) f.slots[h.code_slot] = code;
+            f.pc = h.catch_pc;
+            return true;
+        }
+        frames_.pop_back();        // the error crosses this frame
+    }
+    return false;
 }
 
 // A single deterministic IR step. Both the 3.7 template stub and the 3.3
@@ -1388,7 +1416,7 @@ RunResult Interpreter::run_loop(uint32_t start_func,
 // drift apart semantically.
 Interpreter::StepOutcome Interpreter::step_once() {
     if (++result_.steps > opt_.max_steps)
-        throw JmsError("step limit exceeded (possible infinite loop)");
+        throw JmsError("step limit exceeded (possible infinite loop)", 1, true);
 
     {
         Frame& f = frames_.back();
@@ -1547,6 +1575,40 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 advance = false;
                 break;
             }
+            case IR_TRY_BEGIN: {
+                Handler h;
+                h.catch_pc  = static_cast<uint32_t>(in.imm);
+                h.try_pc    = f.pc + 1;
+                h.watermark = pool_.watermark();
+                h.code_slot = static_cast<uint8_t>(in.src1);
+                f.handlers.push_back(h);
+                break;
+            }
+            case IR_TRY_END:
+                if (f.handlers.empty())
+                    throw JmsError("TRY_END without a matching TRY_BEGIN");
+                f.handlers.pop_back();
+                break;
+            case IR_RAISE: {
+                // `fail(code)`; a runtime fault uses code 1 by default.
+                const int64_t code =
+                    in.imm == -1 ? slot_val(f, in.src1) : in.imm;
+                throw JmsError("fail(" + std::to_string(code) + ")", code, false);
+            }
+            case IR_AGAIN: {
+                if (f.handlers.empty() || !f.handlers.back().caught)
+                    throw JmsError("'again' outside a catch block");
+                Handler& h = f.handlers.back();
+                // Only allocations are rolled back; writes stay (docs: §6.16.3).
+                pool_.rollback_to(h.watermark);
+                h.caught = false;
+                jump(h.try_pc);
+                advance = false;
+                break;
+            }
+            case IR_TRY_EXIT:
+                if (!f.handlers.empty()) f.handlers.pop_back();
+                break;
             case IR_GC: {
                 // $Core::GC: cold demotion, never reclamation. imm selects the
                 // operation; src1 carries the handle (0 for pool-wide calls).

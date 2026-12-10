@@ -271,6 +271,10 @@ private:
     uint32_t       next_var_ = kHolderTop;   // holder allocates DOWNWARD
     std::vector<Label>  labels_;
     std::vector<std::pair<size_t, size_t>> loops_;  // (continue, break) labels
+    // Active try blocks: exit label + the loop depth they were opened at, so
+    // `break` inside a catch exits the try instead of an outer loop.
+    struct TryCtx { size_t exit_label; size_t loop_depth; };
+    std::vector<TryCtx> tries_;
     std::vector<Fixup>  fixups_;
     JType          ret_type_ = JType::Void;
 
@@ -2162,6 +2166,14 @@ private:
             }
             return emit_logic_call1(*fn, a, e.line);
         }
+        // `fail(code)`: raise a user error, caught by the nearest `catch`.
+        if (e.name == "fail" && e.dispatch_seq < 0 && e.args.size() == 1) {
+            Val v = eval(*e.args[0], base);
+            if (v.type != JType::Int)
+                err({e.line, e.col}, ec::kType, "fail expects an int error code");
+            emit(make_inst(IR_RAISE, 0, R(v.reg), 0, -1));
+            return {0, JType::Void};
+        }
         // 符号篇 7: alloc(n) returns a pool handle of n int64 elements.
         // Size is a compile-time fact (the IR POOL_ALLOC immediate).
         if (e.name == "alloc" && e.dispatch_seq < 0) {
@@ -2696,6 +2708,33 @@ private:
                 }
                 break;
             }
+            case StmtKind::Try: {
+                const size_t l_catch = new_label(), l_exit = new_label();
+                // The error code lands in a frame slot created here, so the
+                // catch body can read it as an ordinary int.
+                VarInfo ev;
+                ev.type  = JType::Int;
+                ev.frame = true;
+                ev.slot  = slots(1);
+                vars_[s.name] = ev;
+                emit(make_inst(IR_TRY_BEGIN, 0, static_cast<int64_t>(ev.slot), 0, 0));
+                // The catch address is an imm field patched like a jump target:
+                // labels are ids until `mark`, never absolute PCs.
+                fixups_.push_back({here() - 1, l_catch});
+                tries_.push_back({l_exit, loops_.size()});
+                gen_scoped(s.body);
+                emit(make_inst(IR_TRY_END, 0, 0, 0, 0));
+                emit_jump(IR_JUMP, 0, l_exit);
+                mark(l_catch);
+                gen_scoped(s.else_body);
+                emit(make_inst(IR_TRY_EXIT, 0, 0, 0, 0));   // fallthrough == break
+                tries_.pop_back();
+                mark(l_exit);
+                break;
+            }
+            case StmtKind::Again:
+                emit(make_inst(IR_AGAIN, 0, 0, 0, 0));
+                break;
             case StmtKind::Switch: {
                 // The subject is evaluated once; each case is a compare and a
                 // branch, so a switch costs the same as a chain of ifs with no
@@ -3151,8 +3190,17 @@ private:
                 break;
             }
             case StmtKind::Break: {
-                if (loops_.empty()) err({s.line, s.col}, ec::kControl, "break outside a loop");
-                emit_jump(IR_JUMP, 0, loops_.back().second);
+                const size_t depth =
+                    tries_.empty() ? 0 : tries_.back().loop_depth;
+                if (!loops_.empty() && loops_.size() > depth) {
+                    emit_jump(IR_JUMP, 0, loops_.back().second);
+                } else if (!tries_.empty()) {
+                    // `break` inside a catch leaves the try and continues after.
+                    emit(make_inst(IR_TRY_EXIT, 0, 0, 0, 0));
+                    emit_jump(IR_JUMP, 0, tries_.back().exit_label);
+                } else {
+                    err({s.line, s.col}, ec::kControl, "break outside a loop");
+                }
                 break;
             }
             case StmtKind::Continue: {

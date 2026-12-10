@@ -115,6 +115,8 @@ enum class StmtKind : uint8_t {
     Cout,                                    // `cout << expr;` / `cout(expr);`
     Read,                                    // `int n << cin;` / `cin >> n;`
     Switch,                                  // `switch (x) { case v: {...}, else: {...} }`
+    Try,                                     // `try { } catch (e) { again; / break; }`
+    Again,                                   // `again;` inside a catch block
     MemberAssign,                            // `p.x = v;` (index = the Member)
     ChangeLoad                               // `$load(Root, "tag");` / `$unload(...)`
 };

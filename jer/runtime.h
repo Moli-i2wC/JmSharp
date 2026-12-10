@@ -156,6 +156,8 @@ public:
     uint8_t level_of(int64_t handle) const;        // 1 = RAM, 6 = FLASH
     bool    exposes_raw_ptr(int64_t handle) const; // RAM only
     size_t  live_count() const;
+    size_t  watermark() const { return blocks_.size(); }
+    void    rollback_to(size_t wm);   // `again`: free everything after wm
 
     // ---- $Core::GC: cold demotion, never reclamation ----
     bool track(int64_t handle);      void untrack(int64_t handle);
@@ -299,6 +301,16 @@ private:
     enum class StepOutcome : uint8_t { CONTINUE, DONE };
     StepOutcome step_once();
     RunResult run_loop(uint32_t start_func, const int64_t* args, uint32_t argc);
+    // One active `try` inside a frame. Handlers never cross frames: an error
+    // raised in a callee unwinds that frame and lands in its caller's handler.
+    struct Handler {
+        uint32_t catch_pc = 0;
+        uint32_t try_pc   = 0;     // first instruction of the body
+        size_t   watermark = 0;    // allocation count at TRY_BEGIN
+        uint8_t  code_slot = 0;    // frame slot that receives the error code
+        bool     caught = false;
+        int64_t  last_code = 0;
+    };
     struct Frame {
         uint32_t func_index = 0;
         uint32_t pc = 0;
@@ -306,6 +318,7 @@ private:
         std::vector<int64_t> slots;
         uint8_t  ret_dst = 0;
         bool     has_ret = false;
+        std::vector<Handler> handlers;
     };
 
     const LoadedMsrt& m_;
@@ -319,6 +332,7 @@ private:
     std::string       last_error_;  // service-stub error text (3.3)
     uint64_t          service_steps_total_ = 0;
 
+    bool handle_error(int64_t code);   // unwind to the nearest handler
     static int64_t& slot_ref(Frame& f, uint8_t reg);
     static int64_t  slot_val(const Frame& f, uint8_t reg);
     // Right operand of an integer ALU instruction: `flags != 0` selects the

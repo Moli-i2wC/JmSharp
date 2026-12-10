@@ -708,6 +708,21 @@ try(wundo) {
 
 **硬约束**：`again` 只重跑**本帧本段**。跨帧重试需要「可重入帧」，是另一个工程。
 
+### 6.16.4.1 已实现（2026-12-10）
+
+| 项 | 落地 |
+|---|---|
+| 语法 | `try { } catch (e) { again; / break; }`；`fail(code)` 抛自定义码 |
+| IR | `TRY_BEGIN`(imm=catch) / `TRY_END` / `RAISE`(imm 或 src1) / `AGAIN` / `TRY_EXIT` |
+| 传播 | 错误在本帧无 handler 时弹出帧，落到调用者的 handler（**跨帧传播已实测**） |
+| 回滚 | `AGAIN` 调 `pool.rollback_to(watermark)`：只销毁分配，不改写（写入回滚未做） |
+| 不捕获 | `JmsError::fatal`（步数超限、池耗尽、内部错）绕过所有 handler |
+| broke 语义 | catch 内 `break` = `TRY_EXIT` + 跳出；`break` 仍是 loop-break 若外层有循环 |
+| 验收 | `examples/lang_try.jms`（EXPECT 214）：跨帧码 42 + 重试 n=3 + 分配回滚 grown=1 |
+
+**坑**：`TRY_BEGIN` 的 catch 地址是 **imm 字段**，必须走 `fixups_` 修补；
+直接写 label id 会跳回 0，表现为「步数超限」。
+
 ### 6.16.5 与旧设计的关系
 
 | 旧项 | 现状 |

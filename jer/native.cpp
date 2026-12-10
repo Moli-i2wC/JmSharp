@@ -480,6 +480,8 @@ bool Translator::supports_opcode(uint8_t op) {
         case IR_FCMP:
         case IR_CALL_INDIRECT:
         case IR_GC:
+        case IR_TRY_BEGIN: case IR_TRY_END: case IR_RAISE:
+        case IR_AGAIN: case IR_TRY_EXIT:
         case IR_STR_FMT: case IR_STR_APPEND: case IR_PRINT: case IR_STRLEN:
         case IR_STR_CMP: case IR_READ: case IR_STR_CONCAT:
         case IR_ARGC: case IR_ARGV: case IR_STR_LIT: case IR_CHANGE_SET:

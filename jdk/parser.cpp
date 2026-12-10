@@ -1124,6 +1124,27 @@ private:
             }
             p_ = save;
         }
+        // `try { ... } catch (e) { ... again; / break; }`
+        if (at(Tok::Ident) && cur().text == "try" && peek().kind == Tok::LBrace) {
+            take();
+            auto s = ms(StmtKind::Try, line);
+            s->body = parse_block();
+            if (!(at(Tok::Ident) && cur().text == "catch"))
+                fail("expected 'catch (e)' after the try block");
+            take();
+            expect(Tok::LParen, "'(' after catch");
+            s->name = expect(Tok::Ident, "error-code variable").text;
+            expect(Tok::RParen, "')' after the catch variable");
+            s->else_body = parse_block();
+            return s;
+        }
+        // `again;` -- rerun the try body (only valid inside catch).
+        if (at(Tok::Ident) && cur().text == "again" && peek().kind == Tok::Semi) {
+            take();
+            auto s = ms(StmtKind::Again, line);
+            expect(Tok::Semi, "';' after again");
+            return s;
+        }
         if (at(Tok::LBrace)) {
             auto s = ms(StmtKind::Block, line);
             s->body = parse_block();
