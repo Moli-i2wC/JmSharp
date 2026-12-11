@@ -9,8 +9,17 @@
 
 | 名字 | 是什么 | 外放形式 |
 |---|---|---|
-| **cit** | 统一的对象管理系统：把「指令化的对象描述」按参数生成实例 | 不直接暴露；只通过 `type` 和 `$Core::Cit::*` 使用 |
+| **cit** | 统一的对象管理系统：把「指令化的对象描述」按参数生成实例 | 不直接暴露；只通过 `type` 和 `$Core::type::*` 使用 |
 | **type** | cit 的外放类型。一个值，可以承接**内建类型**或**类** | 语言里的一等值，类型名 `type` |
+
+**命名空间**：类型查询属于 `$Core::type`：
+
+```jms
+$Core::type::name(t)     $Core::type::kind(t)
+$Core::type::size(t)     $Core::type::fields(t)
+```
+
+（`cit` 是系统名，`$Core::type` 是它在语言里的入口。两者不是两个东西。）
 
 **"指令化的对象"** 在这个实现里就是：字段按声明顺序排成 8 字节槽位，
 `new` 的实参按位置写进槽位。cit 负责"按描述 + 参数 → 实例"这一步。
@@ -37,10 +46,10 @@ class Point { int x; int y; }
 type t = Point;               // 承接一个类
 type u = int;                 // 承接一个内建类型
 
-str  n = $Core::Cit::name(t);   // "Point"
-int  k = $Core::Cit::kind(t);   // 1 = 类, 2 = 内建类型
-int  s = $Core::Cit::size(t);   // 16（2 字段 × 8 字节）
-int  f = $Core::Cit::fields(t); // 2
+str  n = $Core::type::name(t);   // "Point"
+int  k = $Core::type::kind(t);   // 1 = 类, 2 = 内建类型
+int  s = $Core::type::size(t);   // 16（2 字段 × 8 字节）
+int  f = $Core::type::fields(t); // 2
 
 Point p = new t(3, 4);          // cit 按参数位置生成实例
 ```
@@ -51,7 +60,7 @@ Point p = new t(3, 4);          // cit 按参数位置生成实例
 |---|---|
 | 初始化 | 必须是一个**类名**或**内建类型名**，不是表达式 |
 | 存储 | 无存储（编译期名字），不占寄存器/槽位 |
-| 使用 | 只允许出现在 `new t(...)` 与 `$Core::Cit::*` 的参数位 |
+| 使用 | 只允许出现在 `new t(...)` 与 `$Core::type::*` 的参数位 |
 | 其它用法 | `t.field`、`t + 1`、把 `t` 当普通值 → 编译期拒绝（未实现该检查，见 §5 Q2） |
 
 ---
@@ -113,7 +122,7 @@ cit 做的只是"按字段顺序把参数写进槽位"这一件事——**和引
 
 - `type t = Class;` / `type t = int;`
 - `new t(args)`（`t` 是**静态已知**的 type 变量）
-- `$Core::Cit::{name, kind, size, fields}`
+- `$Core::type::{name, kind, size, fields}`
 
 ### 未实现
 

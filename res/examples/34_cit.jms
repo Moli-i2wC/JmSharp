@@ -10,13 +10,13 @@ int main() {
     type t = Point;                   // 承接一个类
     type u = int;                     // 承接一个内建类型
 
-    str n = $Core::Cit::name(t);       // "Point"
-    int k = $Core::Cit::kind(t);       // 1 = 类
-    int s = $Core::Cit::size(t);       // 16 = 2 字段 × 8 字节
-    int f = $Core::Cit::fields(t);     // 2
+    str n = $Core::type::name(t);       // "Point"
+    int k = $Core::type::kind(t);       // 1 = 类
+    int s = $Core::type::size(t);       // 16 = 2 字段 × 8 字节
+    int f = $Core::type::fields(t);     // 2
 
-    int uk = $Core::Cit::kind(u);       // 2 = 内建类型
-    int us = $Core::Cit::size(u);       // 8
+    int uk = $Core::type::kind(u);       // 2 = 内建类型
+    int us = $Core::type::size(u);       // 8
 
     Point p = new t(3, 4);             // cit 按参数位置生成实例（与 new Point 等价）
     if (uk != 2 || us != 8) { return 1; }

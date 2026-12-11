@@ -702,10 +702,10 @@ type t = Point;                    // 承接类
 type u = int;                      // 承接内建类型
 Point p = new t(3, 4);             // cit 按字段顺序写参数
 
-$Core::Cit::name(t);               // "Point"
-$Core::Cit::kind(t);               // 1 = 类, 2 = 内建类型
-$Core::Cit::size(t);               // 16
-$Core::Cit::fields(t);             // 2
+$Core::type::name(t);               // "Point"
+$Core::type::kind(t);               // 1 = 类, 2 = 内建类型
+$Core::type::size(t);               // 16
+$Core::type::fields(t);             // 2
 ```
 
 | 规则 | 现状 |
@@ -717,6 +717,25 @@ $Core::Cit::fields(t);             // 2
 | 未实现 | 运行时改绑、作为参数/返回值、相等性、映像里的描述表（`docs/CIT.md` §5 Q1–Q5） |
 
 **完整规格与开放问题见 `docs/CIT.md`。**
+
+### 6.15.12 泛型容器库：`lib/vec.msh`（2026-12-11）
+
+```jms
+$include <vec.msh>
+
+Vec v = make_vec();          // 容量 16（alloc 只吃字面量）
+v.push(4); v.push(9); v.push(8);
+int sum = 0;
+for (int x : v) { sum = sum + x; }
+```
+
+| 能力 | 状态 |
+|---|---|
+| `push` / `get` / `set` / `size` / `capacity` / `clear` | ✅ |
+| 元素类型 `T` 由 `push` 的实参定 | ✅ |
+| `get` 的 `T` 由目标类型反推 | ✅ |
+| 显式元素类型迭代 | ✅ |
+| 容量可变 | ❌（`alloc` 只吃字面量，需要运行期长度分配） |
 
 ### 6.15.11 泛型容器的迭代（2026-12-11）
 

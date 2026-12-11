@@ -1,0 +1,19 @@
+// EXPECT 21
+// 泛型库：$include <vec.msh> 得到 `Vec<T>`。
+// 元素类型由 push 的实参定（int），get 返回的 T 由目标类型反推，
+// 迭代用显式元素类型（脱糖成 size()/get()）。
+$include <vec.msh>
+
+int main() {
+    Vec v = make_vec();
+    v.push(4);
+    v.push(9);
+    v.push(8);
+
+    int sum = 0;
+    for (int x : v) { sum = sum + x; }     // 21
+
+    int a = v.get(0);                      // 返回位反推
+    if (v.size() != 3 || a != 4) { return 1; }
+    return sum;
+}

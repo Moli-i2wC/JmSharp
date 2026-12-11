@@ -262,7 +262,8 @@ int v = Greeter(`bob`);        // 1
 |---|---|---|
 | `lib/mstring.msh` | 字符串 `+ < > ==` 绑定 | `$include <mstring.msh>` |
 | `lib/map.msh` | `str -> int` 映射 | `$include <map.msh>` + `make_map()` |
-| `lib/list.msh` | `int` 动态数组 | `$include <list.msh>` + `make_list()` |
+| `lib/list.msh` | `int` 动态数组（固定 16） | `$include <list.msh>` + `make_list()` |
+| `lib/vec.msh` | **泛型** `Vec<T>`（固定 16） | `$include <vec.msh>` + `make_vec()` |
 
 ```jms
 $include <map.msh>
@@ -402,10 +403,10 @@ class Point { int x; int y; }
 type t = Point;                    // 描述句柄（可以装类，也可以装 int 这类内建类型）
 Point p = new t(3, 4);             // 等价于 new Point(3, 4)
 
-$Core::Cit::name(t);               // "Point"
-$Core::Cit::kind(t);               // 1 类 / 2 内建类型
-$Core::Cit::size(t);               // 字节数（每字段 8）
-$Core::Cit::fields(t);             // 字段个数
+$Core::type::name(t);               // "Point"
+$Core::type::kind(t);               // 1 类 / 2 内建类型
+$Core::type::size(t);               // 字节数（每字段 8）
+$Core::type::fields(t);             // 字段个数
 ```
 
 `type` **不需要实例化**（不像 `@templete`），但也不能参与运算：只能用于 `new` 和查信息。

@@ -2204,16 +2204,16 @@ private:
 
     Val eval_call(const Expr& e, int base) {
         if (e.a && e.a->kind == ExprKind::Lambda) return eval_iife(e, base);
-        // `$Core::Cit::op(t)`: questions about a cit descriptor (`type` value).
-        if (e.name.rfind("$Core::Cit::", 0) == 0) {
-            const std::string op = e.name.substr(12);
+        // `$Core::type::op(t)`: questions about a cit descriptor (`type` value).
+        if (e.name.rfind("$Core::type::", 0) == 0) {
+            const std::string op = e.name.substr(13);
             if (e.args.size() != 1)
                 err({e.line, e.col}, ec::kArgs,
-                    "$Core::Cit::" + op + " expects one type value");
+                    "$Core::type::" + op + " expects one type value");
             Val v = eval(*e.args[0], base);
             if (v.type != JType::Type)
                 err({e.line, e.col}, ec::kType,
-                    "$Core::Cit::" + op + " expects a value of type 'type'");
+                    "$Core::type::" + op + " expects a value of type 'type'");
             const JClass* tc = class_of(v.cls);
             if (op == "name")   return emit_str(v.cls, e.line);
             if (op == "kind") {                 // 1 = class, 2 = builtin type
@@ -2237,7 +2237,7 @@ private:
                 return {d, JType::Int};
             }
             err({e.line, e.col}, ec::kCall,
-                "unknown $Core::Cit operation '" + op + "' (name / kind / size / fields)");
+                "unknown $Core::type operation '" + op + "' (name / kind / size / fields)");
         }
         // `$Core::FS::op(...)`: file access. The runtime picks the backend
         // (real disk or in-process fallback) on first use.

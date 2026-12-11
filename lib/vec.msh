@@ -1,0 +1,38 @@
+// Vec<T>：泛型动态数组（固定容量，容量进不去运行期——alloc 只吃字面量）。
+// 它检验的是"泛型容器能不能真的用起来"，而不是"数组实现有多好"。
+//
+//   $include <vec.msh>
+//   Vec v = make_vec();
+//   v.push(3);
+//   for (int x : v) { ... }        // 显式元素类型
+@templete
+class Vec {
+    mpit data;
+    int  n;
+    int  cap;
+
+    int push(T v) {
+        if (n >= cap) { return -1; }
+        data[n] = v;
+        n = n + 1;
+        return 0;
+    }
+
+    T get(int i) { return data[i]; }
+
+    int set(int i, T v) {
+        data[i] = v;
+        return 0;
+    }
+
+    int size() { return n; }
+    int capacity() { return cap; }
+
+    int clear() {
+        n = 0;
+        return 0;
+    }
+} ~> [typename T];
+
+// 容量是编译期常量，所以工厂只能给一个固定值；要别的容量就再加一个工厂。
+Vec make_vec() { return new Vec(alloc(16), 0, 16); }
