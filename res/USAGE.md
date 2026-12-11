@@ -263,7 +263,7 @@ int v = Greeter(`bob`);        // 1
 | `lib/mstring.msh` | 字符串 `+ < > ==` 绑定 | `$include <mstring.msh>` |
 | `lib/map.msh` | `str -> int` 映射 | `$include <map.msh>` + `make_map()` |
 | `lib/list.msh` | `int` 动态数组（固定 16） | `$include <list.msh>` + `make_list()` |
-| `lib/vec.msh` | **泛型** `Vec<T>`（固定 16） | `$include <vec.msh>` + `make_vec()` |
+| `lib/vec.msh` | **泛型** `Vec<T>`（容量运行期给，满了翻倍） | `$include <vec.msh>` + `make_vec(cap)` |
 
 ```jms
 $include <map.msh>
@@ -328,7 +328,8 @@ Box q = new Box(5, 6) ~> [nofrag];   // 连续、不降级
 
 - 没有裸指针，只有 `mpit` 句柄；
 - 句柄失效时访问抛 `JmsError`，不是未定义行为；
-- `alloc` 只接受**字面量**长度（编译期常量）；
+- `alloc(n)` 的 `n` 可以是变量（运行期长度）；元素必须是 8 字节整数/句柄，
+  浮点元素（`f64`）暂不支持（`data[i] = v` 走整数 STORE）；
 - `leaks()` 与真实闪存设备尚未实现，`flash_` 目前是进程内模拟存储。
 
 ---
@@ -407,6 +408,8 @@ $Core::type::name(t);               // "Point"
 $Core::type::kind(t);               // 1 类 / 2 内建类型
 $Core::type::size(t);               // 字节数（每字段 8）
 $Core::type::fields(t);             // 字段个数
+$Core::type::field_name(t, 0);      // "x"（索引必须是常量）
+$Core::type::field_type(t, 0);      // "int"
 ```
 
 `type` **不需要实例化**（不像 `@templete`），但也不能参与运算：只能用于 `new` 和查信息。

@@ -17,6 +17,7 @@
 ```jms
 $Core::type::name(t)     $Core::type::kind(t)
 $Core::type::size(t)     $Core::type::fields(t)
+$Core::type::field_name(t, i)    $Core::type::field_type(t, i)
 ```
 
 （`cit` 是系统名，`$Core::type` 是它在语言里的入口。两者不是两个东西。）

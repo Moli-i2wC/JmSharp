@@ -1,18 +1,33 @@
-// Vec<T>：泛型动态数组（固定容量，容量进不去运行期——alloc 只吃字面量）。
-// 它检验的是"泛型容器能不能真的用起来"，而不是"数组实现有多好"。
+// Vec<T>：泛型动态数组，容量在**运行期**确定并且可以翻倍增长。
 //
 //   $include <vec.msh>
-//   Vec v = make_vec();
-//   v.push(3);
-//   for (int x : v) { ... }        // 显式元素类型
+//   Vec v = make_vec(4);
+//   v.push(3);            // 满了自动 grow
+//   for (int x : v) { ... }
 @templete
 class Vec {
     mpit data;
     int  n;
     int  cap;
 
+    // 容量翻倍：分配新块，按 8 字节槽搬运旧元素。搬运不依赖 T 的语义，
+    // 所以对任何元素类型都成立（包括 int / f64 / 句柄）。
+    int grow() {
+        if (cap <= 0) { cap = 4; }
+        int nc = cap * 2;
+        mpit nd = alloc(nc);
+        int i = 0;
+        while (i < n) {
+            nd[i] = data[i];
+            i = i + 1;
+        }
+        data = nd;
+        cap = nc;
+        return 0;
+    }
+
     int push(T v) {
-        if (n >= cap) { return -1; }
+        if (n >= cap) { grow(); }
         data[n] = v;
         n = n + 1;
         return 0;
@@ -32,7 +47,12 @@ class Vec {
         n = 0;
         return 0;
     }
+
+    int reserve(int want) {
+        while (cap < want) { grow(); }
+        return cap;
+    }
 } ~> [typename T];
 
-// 容量是编译期常量，所以工厂只能给一个固定值；要别的容量就再加一个工厂。
-Vec make_vec() { return new Vec(alloc(16), 0, 16); }
+// 初始容量进参数：alloc(n) 现在吃运行期长度。
+Vec make_vec(int cap) { return new Vec(alloc(cap), 0, cap); }

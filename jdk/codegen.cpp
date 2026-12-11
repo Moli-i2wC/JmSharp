@@ -237,6 +237,66 @@ private:
         return name;
     }
 
+    // Call a method of a template record: bind `T` from the argument types
+    // (or, failing that, from the expected result type), monomorphise it with a
+    // hidden `this`, then marshal `this` + arguments like a written call.
+    Val call_template_method(const JClass* c, const std::string& mname,
+                             int this_reg, const std::vector<ExprPtr>& args,
+                             size_t line, int base) {
+        auto tpl = templates_.find(c->name);
+        if (tpl == templates_.end())
+            err({line, 1}, ec::kCall,
+                "class '" + c->name + "' has no method '" + mname + "'");
+        const JTemplate& jt = *tpl->second;
+        const JFunc* tf = nullptr;
+        for (const auto& m : jt.funcs)
+            if (m.name == mname) tf = &m;
+        if (!tf)
+            err({line, 1}, ec::kCall,
+                "template '" + c->name + "' has no method '" + mname + "'");
+        if (args.size() != tf->params.size())
+            err({line, 1}, ec::kArgs,
+                "method expects " + std::to_string(tf->params.size()) +
+                " arguments, got " + std::to_string(args.size()));
+        const uint32_t this_park = spill_value(this_reg);
+        std::vector<uint32_t> parked;
+        std::map<std::string, JType> bind;
+        for (size_t i = 0; i < args.size(); ++i) {
+            Val v = eval(*args[i], temp_base_);
+            parked.push_back(spill_value(v.reg));
+            if (tf->params[i].type == JType::Param)
+                bind[tf->params[i].type_name] = v.type;
+        }
+        const bool parametric =
+            tf->ret == JType::Param ||
+            std::any_of(tf->params.begin(), tf->params.end(),
+                        [](const JParam& p) { return p.type == JType::Param; });
+        if (parametric) {
+            const JType want = expected_;
+            for (const auto& p : jt.params) {
+                if (bind.count(p)) continue;
+                if (want != JType::Error && want != JType::Void)
+                    bind[p] = want;
+                else
+                    err({line, 1}, ec::kType,
+                        "cannot infer template parameter '" + p + "' for '" +
+                        c->name + "." + mname +
+                        "': it is not in the arguments, and the context gives "
+                        "no expected type");
+            }
+            expected_ = JType::Error;        // consume the hint once
+        }
+        const std::string iname = instantiate_method(jt, *tf, bind);
+        next_temp_ = 0;
+        reload_value(this_park, line);
+        for (const uint32_t pk : parked) reload_value(pk, line);
+        const int d0 = base;
+        emit(make_inst(IR_CALL, R(d0), 0, 0,
+                       static_cast<int64_t>(sigs_.at(iname).index)));
+        next_temp_ = d0 + 1;
+        return {d0, sigs_.at(iname).ret};
+    }
+
     // Compile one instance on demand; returns its function index and ret type.
     uint32_t instantiate(const JTemplate& jt, const JFunc& tf,
                          const std::map<std::string, JType>& bind,
@@ -1063,64 +1123,8 @@ private:
                             "method call needs an object");
                 const std::string fn = c->name + "$" + e.name;
                 if (!sigs_.count(fn)) {
-                    // A template record: `T` is bound from the ARGUMENT types,
-                    // then the method is monomorphised with a hidden `this`.
-                    auto tpl = templates_.find(c->name);
-                    if (tpl == templates_.end())
-                        err({e.line, e.col}, ec::kCall,
-                            "class '" + c->name + "' has no method '" + e.name + "'");
-                    const JTemplate& jt = *tpl->second;
-                    const JFunc* tf = nullptr;
-                    for (const auto& m : jt.funcs)
-                        if (m.name == e.name) tf = &m;
-                    if (!tf)
-                        err({e.line, e.col}, ec::kCall,
-                            "template '" + c->name + "' has no method '" + e.name + "'");
-                    if (e.args.size() != tf->params.size())
-                        err({e.line, e.col}, ec::kArgs,
-                            "method expects " + std::to_string(tf->params.size()) +
-                            " arguments, got " + std::to_string(e.args.size()));
-                    const uint32_t this_park = spill_value(b.reg);
-                    std::vector<uint32_t> parked;
-                    std::map<std::string, JType> bind;
-                    for (size_t i = 0; i < e.args.size(); ++i) {
-                        Val v = eval(*e.args[i], temp_base_);
-                        parked.push_back(spill_value(v.reg));
-                        if (tf->params[i].type == JType::Param)
-                            bind[tf->params[i].type_name] = v.type;
-                    }
-                    const bool parametric =
-                        tf->ret == JType::Param ||
-                        std::any_of(tf->params.begin(), tf->params.end(),
-                                    [](const JParam& p) { return p.type == JType::Param; });
-                    if (parametric) {
-                        // Anything still unbound is taken from the expected
-                        // type of this expression (`int x = v.get(0)`).
-                        const JType want = expected_;
-                        for (const auto& p : jt.params) {
-                            if (bind.count(p)) continue;
-                            if (want != JType::Error && want != JType::Void)
-                                bind[p] = want;
-                            else
-                                err({e.line, e.col}, ec::kType,
-                                    "cannot infer template parameter '" + p +
-                                    "' for '" + c->name + "." + e.name +
-                                    "': it is not in the arguments, and the "
-                                    "context gives no expected type");
-                        }
-                        expected_ = JType::Error;    // consume the hint once
-                    }
-                    const std::string iname = instantiate_method(jt, *tf, bind);
-                    // Marshal: this in r0, then the arguments (same order as a
-                    // written call; the callee binds this_ then params).
-                    next_temp_ = 0;
-                    reload_value(this_park, e.line);
-                    for (const uint32_t pk : parked) reload_value(pk, e.line);
-                    const int d0 = base;
-                    emit(make_inst(IR_CALL, R(d0), 0, 0,
-                                   static_cast<int64_t>(sigs_.at(iname).index)));
-                    next_temp_ = d0 + 1;
-                    return {d0, sigs_.at(iname).ret};
+                    return call_template_method(c, e.name, b.reg, e.args,
+                                                e.line, base);
                 }
                 return call_with_this(fn, b.reg, e.args, e.line, base);
             }
@@ -2204,17 +2208,57 @@ private:
 
     Val eval_call(const Expr& e, int base) {
         if (e.a && e.a->kind == ExprKind::Lambda) return eval_iife(e, base);
-        // `$Core::type::op(t)`: questions about a cit descriptor (`type` value).
+        // A bare call inside a method may name a SIBLING method of a template
+        // record (`grow()`); route it through the same monomorphiser instead of
+        // falling into the free-function template path, where `T` has no source.
+        if (cur_class_ && has_this_ && e.dispatch_seq < 0 &&
+            !sigs_.count(e.name)) {
+            // Only if the template really HAS such a method -- otherwise this
+            // is a builtin like alloc(), which must keep its own path.
+            auto tp = templates_.find(cur_class_->name);
+            bool has_method = false;
+            if (tp != templates_.end())
+                for (const auto& m : tp->second->funcs)
+                    if (m.name == e.name) has_method = true;
+            if (has_method) {
+                Val th = this_val(e.line);
+                return call_template_method(cur_class_, e.name, th.reg, e.args,
+                                            e.line, base);
+            }
+        }
+        // `$Core::type::op(...)`: questions about a cit descriptor (`type`).
+        // One-arg ops ask about the type itself; field_x(t, i) asks about one
+        // field, with the index a compile-time constant.
         if (e.name.rfind("$Core::type::", 0) == 0) {
             const std::string op = e.name.substr(13);
-            if (e.args.size() != 1)
+            const bool field_op = (op == "field_name" || op == "field_type");
+            const size_t want = field_op ? 2 : 1;
+            if (e.args.size() != want)
                 err({e.line, e.col}, ec::kArgs,
-                    "$Core::type::" + op + " expects one type value");
+                    "$Core::type::" + op + " expects " + std::to_string(want) +
+                    " argument(s)");
             Val v = eval(*e.args[0], base);
             if (v.type != JType::Type)
                 err({e.line, e.col}, ec::kType,
                     "$Core::type::" + op + " expects a value of type 'type'");
             const JClass* tc = class_of(v.cls);
+            if (field_op) {
+                if (!tc)
+                    err({e.line, e.col}, ec::kType,
+                        "'$Core::type::" + op + "' needs a class: '" + v.cls +
+                        "' is a builtin type");
+                if (e.args[1]->kind != ExprKind::IntLit)
+                    err({e.line, e.col}, ec::kType,
+                        "$Core::type::" + op + " takes a constant field index");
+                const int64_t i = e.args[1]->ival;
+                if (i < 0 || static_cast<size_t>(i) >= tc->fields.size())
+                    err({e.line, e.col}, ec::kType,
+                        "field index " + std::to_string(i) + " is out of range for '" +
+                        v.cls + "' (" + std::to_string(tc->fields.size()) + " fields)");
+                const JClassField& f = tc->fields[static_cast<size_t>(i)];
+                return emit_str(op == "field_name" ? f.name : jtype_name(f.type),
+                                e.line);
+            }
             if (op == "name")   return emit_str(v.cls, e.line);
             if (op == "kind") {                 // 1 = class, 2 = builtin type
                 const int d = temp(e.line);
@@ -2237,7 +2281,8 @@ private:
                 return {d, JType::Int};
             }
             err({e.line, e.col}, ec::kCall,
-                "unknown $Core::type operation '" + op + "' (name / kind / size / fields)");
+                "unknown $Core::type operation '" + op +
+                "' (name / kind / size / fields / field_name / field_type)");
         }
         // `$Core::FS::op(...)`: file access. The runtime picks the backend
         // (real disk or in-process fallback) on first use.
@@ -2387,15 +2432,33 @@ private:
         // 符号篇 7: alloc(n) returns a pool handle of n int64 elements.
         // Size is a compile-time fact (the IR POOL_ALLOC immediate).
         if (e.name == "alloc" && e.dispatch_seq < 0) {
-            if (e.args.size() != 1 || e.args[0]->kind != ExprKind::IntLit ||
-                e.args[0]->ival <= 0)
-                err({e.line, e.col}, ec::kBuiltin, "alloc expects a positive literal element count");
-            int d = temp(e.line);
-            emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0,
-                           static_cast<int64_t>(e.args[0]->ival) * 8));
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kBuiltin, "alloc expects one element count");
+            // A literal keeps the size in the instruction (fast path, no
+            // register). A runtime length goes through src2 with imm = -1, so
+            // containers can size themselves from a parameter.
+            if (e.args[0]->kind == ExprKind::IntLit) {
+                if (e.args[0]->ival <= 0)
+                    err({e.line, e.col}, ec::kBuiltin,
+                        "alloc expects a positive element count");
+                const int d = temp(e.line);
+                emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0,
+                               static_cast<int64_t>(e.args[0]->ival) * 8));
+                next_temp_ = d + 1;
+                return {d, JType::Mpit};
+            }
+            Val n = eval(*e.args[0], base);
+            if (n.type != JType::Int)
+                err({e.line, e.col}, ec::kBuiltin, "alloc expects an int element count");
+            const uint32_t sn = spill_value(n.reg);
+            const int rn = reload_value(sn, e.line);
+            const int three = temp(e.line);
+            emit_mov_imm(three, 3, false);          // elements -> bytes
+            const int bytes = temp(e.line);
+            emit(make_inst(IR_SHL, R(bytes), R(rn), R(three), 0));
+            const int d = temp(e.line);
+            emit(make_inst(IR_POOL_ALLOC, R(d), 4, R(bytes), -1));
             next_temp_ = d + 1;
-            // The result is a pool ENTRY ADDRESS, not an integer: it can be
-            // indexed, compared for identity, and handed to FFI, nothing else.
             return {d, JType::Mpit};
         }
         // argc() / argv(i): the runner's arguments, not the image's.

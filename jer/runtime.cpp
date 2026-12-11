@@ -1713,12 +1713,18 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 break;
 
             // ---- pool ----
-            case IR_POOL_ALLOC:
-                // src1 is the allocation FORM (4 = frag, 0 = nofrag), not a
-                // register code. Creation is always RAM (memory v2).
+            case IR_POOL_ALLOC: {
+                // src1 is the allocation FORM (4 = frag, 0 = nofrag); creation
+                // is always RAM. imm < 0 means the byte count is in src2, which
+                // is how a container sizes itself from a runtime length.
+                const int64_t bytes = in.imm < 0 ? slot_val(f, in.src2) : in.imm;
+                if (bytes <= 0 || bytes > (1 << 24))
+                    throw JmsError("pool allocation size out of range: " +
+                                   std::to_string(bytes));
                 slot_ref(f, in.dst) = pool_.alloc_ex(
-                    static_cast<uint32_t>(in.imm), in.src1 != 0);
+                    static_cast<uint32_t>(bytes), in.src1 != 0);
                 break;
+            }
             case IR_POOL_FREE:
                 pool_.free(slot_val(f, in.src1));
                 break;
