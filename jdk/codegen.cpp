@@ -306,6 +306,10 @@ private:
     std::vector<TryCtx> tries_;
     std::vector<Fixup>  fixups_;
     JType          ret_type_ = JType::Void;
+    // The type the surrounding context EXPECTS a value to have. A generic
+    // method whose `T` appears only in its return type (`T get(int i)`) is
+    // bound from this, because no argument carries it (ROADMAP G3).
+    JType          expected_ = JType::Error;
 
     // Diagnostics carry a source position and a stable code (see jdk/diag.h
     // and docs/ERRORS.md). Expression/statement sites pass the node's own
@@ -1053,13 +1057,23 @@ private:
                         tf->ret == JType::Param ||
                         std::any_of(tf->params.begin(), tf->params.end(),
                                     [](const JParam& p) { return p.type == JType::Param; });
-                    if (parametric)
-                        for (const auto& p : jt.params)
-                            if (!bind.count(p))
+                    if (parametric) {
+                        // Anything still unbound is taken from the expected
+                        // type of this expression (`int x = v.get(0)`).
+                        const JType want = expected_;
+                        for (const auto& p : jt.params) {
+                            if (bind.count(p)) continue;
+                            if (want != JType::Error && want != JType::Void)
+                                bind[p] = want;
+                            else
                                 err({e.line, e.col}, ec::kType,
                                     "cannot infer template parameter '" + p +
                                     "' for '" + c->name + "." + e.name +
-                                    "': it must appear in the argument types");
+                                    "': it is not in the arguments, and the "
+                                    "context gives no expected type");
+                        }
+                        expected_ = JType::Error;    // consume the hint once
+                    }
                     const std::string iname = instantiate_method(jt, *tf, bind);
                     // Marshal: this in r0, then the arguments (same order as a
                     // written call; the callee binds this_ then params).
@@ -2720,7 +2734,10 @@ private:
                     store_var(vi, {reload_value(hs, s.line), JType::Mpit}, s.line);
                     break;
                 }
+                const JType save_expected = expected_;
+                expected_ = decl;                 // hint for `T get(int)`
                 Val v = eval(*s.expr, temp_base_);
+                expected_ = save_expected;
                 v = coerce(v, decl, {s.line, s.col},
                            "initialiser of '" + s.name + "'");
                 VarInfo vi = alloc_var(decl, s.line);
@@ -2822,9 +2839,18 @@ private:
                             Val v = eval(*s.expr, temp_base_);
                             require_type(v.type, JType::Int, {s.line, s.col},
                                          "indexed assignment");
+                            const uint32_t sv = spill_value(v.reg);
                             const int rh = reload_value(sh, s.line);
                             const int ri = reload_value(si, s.line);
-                            emit(make_inst(IR_STORE, R(v.reg), R(rh), R(ri), -1));
+                            const int rv = reload_value(sv, s.line);
+                            // The dynamic STORE takes a BYTE offset: element
+                            // index must be shifted by 3 first (the local-variable
+                            // path below does the same).
+                            const int three = temp(s.line);
+                            emit_mov_imm(three, 3, false);
+                            const int off = temp(s.line);
+                            emit(make_inst(IR_SHL, R(off), R(ri), R(three), 0));
+                            emit(make_inst(IR_STORE, R(rv), R(rh), R(off), -1));
                         }
                         break;
                     }

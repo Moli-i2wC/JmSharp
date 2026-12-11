@@ -42,6 +42,7 @@ call :step 29_new_frag
 call :step 30_try
 call :step 31_fs
 call :step 32_tmpl_field
+call :step 33_tmpl_vec
 call :lib
 
 echo.
