@@ -1,0 +1,24 @@
+// EXPECT 17
+// cit 是统一的对象管理系统：`type` 是可以承接「类 / 内建类型」的描述句柄。
+// 它像模板但**不需要实例化**，且只能做两件事：`new` 生成对象、查信息。
+class Point {
+    int x;
+    int y;
+}
+
+int main() {
+    type t = Point;                   // 承接一个类
+    type u = int;                     // 承接一个内建类型
+
+    str n = $Core::Cit::name(t);       // "Point"
+    int k = $Core::Cit::kind(t);       // 1 = 类
+    int s = $Core::Cit::size(t);       // 16 = 2 字段 × 8 字节
+    int f = $Core::Cit::fields(t);     // 2
+
+    int uk = $Core::Cit::kind(u);       // 2 = 内建类型
+    int us = $Core::Cit::size(u);       // 8
+
+    Point p = new t(3, 4);             // cit 按参数位置生成实例（与 new Point 等价）
+    if (uk != 2 || us != 8) { return 1; }
+    return p.x + p.y + k + s / 8 + f + len(n);   // 3+4+1+2+2+5 = 17
+}

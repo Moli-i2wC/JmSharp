@@ -51,6 +51,7 @@ const char* jtype_name(JType t) {
         case JType::Full:  return "full";
         case JType::Mpit:  return "mpit";
         case JType::Str:   return "str";
+        case JType::Type:  return "type";
         case JType::Obj:   return "object";
         default:           return "<error>";
     }

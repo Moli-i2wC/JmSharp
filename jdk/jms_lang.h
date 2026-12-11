@@ -63,7 +63,10 @@ std::vector<Token> lex_jms(const std::string& source);
 // it with a concrete type before code generation.
 // `Obj` is a record handle; the class name travels in JParam::type_name /
 // Stmt::type_name, the same slot a template parameter uses.
-enum class JType : uint8_t { Int, Bool, Void, Error, Float, Float32, Full, Mpit, Str, Param, Obj };
+// `Type` is cit's outward type: a value that names a class or a builtin type.
+// It is only good for `new t(...)` and `$Core::Cit::*` queries.
+enum class JType : uint8_t { Int, Bool, Void, Error, Float, Float32, Full, Mpit,
+                             Str, Param, Obj, Type };
 const char* jtype_name(JType t);
 
 struct Expr;

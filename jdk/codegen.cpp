@@ -140,6 +140,28 @@ private:
     VarInfo       this_vi_;
     bool          has_this_ = false;
 
+    // A string constant from a compile-time std::string (data section).
+    Val emit_str(const std::string& s, size_t line) {
+        while (out_.data.size() % 8 != 0) out_.data.push_back(0);
+        const uint32_t off = static_cast<uint32_t>(out_.data.size());
+        out_.data.insert(out_.data.end(), s.begin(), s.end());
+        out_.data.push_back(0);
+        const int d = temp(line);
+        emit(make_inst(IR_STR_LIT, R(d), 0, 0, static_cast<int64_t>(off)));
+        next_temp_ = d + 1;
+        return {d, JType::Str};
+    }
+
+    // Evaluate with an expected result type, so a generic method whose `T`
+    // appears only in its return type can be bound (`x = v.get(0)`).
+    Val eval_want(const ExprPtr& e, JType want, int base, int forced = 0) {
+        const JType save = expected_;
+        expected_ = want;
+        Val v = forced ? eval(*e, base, forced) : eval(*e, base);
+        expected_ = save;
+        return v;
+    }
+
     Val this_val(size_t line) {
         if (!this_vi_.frame) return {static_cast<int>(this_vi_.slot),
                                      JType::Mpit, cur_class_ ? cur_class_->name
@@ -976,12 +998,26 @@ private:
                 return {d, JType::Str};
             }
             case ExprKind::New: {
-                const JClass* c = class_of(e.name);
+                // `new t(...)` where `t` is a `type` value: resolve the class
+                // name the descriptor holds (statically, for now).
+                std::string cls_name = e.name;
+                if (!class_of(cls_name) && e.dispatch_seq < 0) {
+                    auto tv = vars_.find(e.name);
+                    if (tv != vars_.end() && tv->second.type == JType::Type) {
+                        if (class_of(tv->second.cls))
+                            cls_name = tv->second.cls;
+                        else
+                            err({e.line, e.col}, ec::kType,
+                                "'" + tv->second.cls + "' is not a class: cit "
+                                "descriptors of builtin types cannot build objects");
+                    }
+                }
+                const JClass* c = class_of(cls_name);
                 if (!c) err({e.line, e.col}, ec::kUndecl,
                             "unknown class '" + e.name + "'");
                 if (e.args.size() > c->fields.size())
                     err({e.line, e.col}, ec::kArgs,
-                        "class '" + e.name + "' has " +
+                        "class '" + cls_name + "' has " +
                         std::to_string(c->fields.size()) + " fields");
                 // Arguments are evaluated and parked BEFORE the block exists:
                 // `eval` reuses the temporary window, so an argument evaluated
@@ -2168,6 +2204,41 @@ private:
 
     Val eval_call(const Expr& e, int base) {
         if (e.a && e.a->kind == ExprKind::Lambda) return eval_iife(e, base);
+        // `$Core::Cit::op(t)`: questions about a cit descriptor (`type` value).
+        if (e.name.rfind("$Core::Cit::", 0) == 0) {
+            const std::string op = e.name.substr(12);
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kArgs,
+                    "$Core::Cit::" + op + " expects one type value");
+            Val v = eval(*e.args[0], base);
+            if (v.type != JType::Type)
+                err({e.line, e.col}, ec::kType,
+                    "$Core::Cit::" + op + " expects a value of type 'type'");
+            const JClass* tc = class_of(v.cls);
+            if (op == "name")   return emit_str(v.cls, e.line);
+            if (op == "kind") {                 // 1 = class, 2 = builtin type
+                const int d = temp(e.line);
+                emit_mov_imm(d, tc ? 1 : 2, false);
+                next_temp_ = d + 1;
+                return {d, JType::Int};
+            }
+            if (op == "size") {                 // bytes of one instance
+                const int64_t sz = tc ? static_cast<int64_t>(tc->fields.size()) * 8 : 8;
+                const int d = temp(e.line);
+                emit_mov_imm(d, sz, false);
+                next_temp_ = d + 1;
+                return {d, JType::Int};
+            }
+            if (op == "fields") {
+                const int64_t n = tc ? static_cast<int64_t>(tc->fields.size()) : 0;
+                const int d = temp(e.line);
+                emit_mov_imm(d, n, false);
+                next_temp_ = d + 1;
+                return {d, JType::Int};
+            }
+            err({e.line, e.col}, ec::kCall,
+                "unknown $Core::Cit operation '" + op + "' (name / kind / size / fields)");
+        }
         // `$Core::FS::op(...)`: file access. The runtime picks the backend
         // (real disk or in-process fallback) on first use.
         if (e.name.rfind("$Core::FS::", 0) == 0) {
@@ -2734,10 +2805,18 @@ private:
                     store_var(vi, {reload_value(hs, s.line), JType::Mpit}, s.line);
                     break;
                 }
-                const JType save_expected = expected_;
-                expected_ = decl;                 // hint for `T get(int)`
-                Val v = eval(*s.expr, temp_base_);
-                expected_ = save_expected;
+                if (decl == JType::Type) {
+                    // A cit descriptor: compile-time name, no storage. It is
+                    // only usable in `new t(...)` and $Core::Cit::* queries.
+                    VarInfo tv;
+                    tv.type = JType::Type;
+                    tv.cls  = s.type_name;
+                    tv.frame = false;
+                    tv.slot = 0;
+                    vars_[s.name] = tv;
+                    break;
+                }
+                Val v = eval_want(s.expr, decl, temp_base_);
                 v = coerce(v, decl, {s.line, s.col},
                            "initialiser of '" + s.name + "'");
                 VarInfo vi = alloc_var(decl, s.line);
@@ -2784,7 +2863,8 @@ private:
                     if (fi >= 0) {
                         Val th = this_val(s.line);
                         const uint32_t hs = spill_value(th.reg);
-                        Val v = eval(*s.expr, temp_base_);
+                        Val v = eval_want(s.expr, cur_class_->fields[fi].type,
+                                          temp_base_);
                         v = coerce(v, cur_class_->fields[fi].type, {s.line, s.col},
                                    "field '" + s.name + "'");
                         const int hr = reload_value(hs, s.line);
@@ -2802,7 +2882,7 @@ private:
                 // operands are read before the destination is written.
                 const int forced = it->second.frame
                                        ? -1 : static_cast<int>(it->second.slot);
-                Val v = eval(*s.expr, temp_base_, forced);
+                Val v = eval_want(s.expr, it->second.type, temp_base_, forced);
                 v = coerce(v, it->second.type, {s.line, s.col},
                            "assignment to '" + s.name + "'");
                 store_var(it->second, v, s.line);
@@ -3049,7 +3129,7 @@ private:
                     emit(make_inst(IR_RET_VOID));
                 } else {
                     if (!s.expr) err({s.line, s.col}, ec::kReturn, "non-void function must return a value");
-                    Val v = eval(*s.expr, temp_base_);
+                    Val v = eval_want(s.expr, ret_type_, temp_base_);
                     v = coerce(v, ret_type_, {s.line, s.col}, "return");
                     if (ret_type_ == JType::Full) {
                         // Box the pair in a 16-byte pool block and return the

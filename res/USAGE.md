@@ -389,6 +389,23 @@ v.push(10);        // -> Vec$push$int
 int x = v.get(0);   // T = int
 ```
 
+## 6.5 对象系统：`type` 与 cit
+
+```jms
+class Point { int x; int y; }
+
+type t = Point;                    // 描述句柄（可以装类，也可以装 int 这类内建类型）
+Point p = new t(3, 4);             // 等价于 new Point(3, 4)
+
+$Core::Cit::name(t);               // "Point"
+$Core::Cit::kind(t);               // 1 类 / 2 内建类型
+$Core::Cit::size(t);               // 字节数（每字段 8）
+$Core::Cit::fields(t);             // 字段个数
+```
+
+`type` **不需要实例化**（不像 `@templete`），但也不能参与运算：只能用于 `new` 和查信息。
+详见 `docs/CIT.md`。
+
 ## 7. 已知限制
 
 | 限制 | 影响 |

@@ -43,6 +43,8 @@ call :step 30_try
 call :step 31_fs
 call :step 32_tmpl_field
 call :step 33_tmpl_vec
+call :step 34_cit
+call :step 35_widen
 call :lib
 
 echo.

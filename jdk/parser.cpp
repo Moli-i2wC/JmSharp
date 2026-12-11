@@ -414,6 +414,7 @@ private:
         if (n == "full")  return JType::Full;
         if (n == "mpit")  return JType::Mpit;
         if (n == "str")   return JType::Str;
+        if (n == "type")  return JType::Type;   // cit's outward handle
         return JType::Error;
     }
 
@@ -1038,6 +1039,31 @@ private:
             s->declared = ty;
             s->type_name = decl_type_name;
             s->name = n.text;
+            // `type t = Point;` / `type t = int;`: the initialiser is a TYPE
+            // NAME, not an expression. cit keeps it as a descriptor handle; for
+            // now only statically known names are accepted.
+            if (ty == JType::Type) {
+                if (at(Tok::Ident)) {
+                    s->type_name = take().text;
+                } else {
+                    const JType b = [&] {
+                        if (eat(Tok::KwInt))   return JType::Int;
+                        if (eat(Tok::KwBool))  return JType::Bool;
+                        if (eat(Tok::KwF64))   return JType::Float;
+                        if (eat(Tok::KwF32))   return JType::Float32;
+                        if (eat(Tok::KwFull))  return JType::Full;
+                        if (eat(Tok::KwMpit))  return JType::Mpit;
+                        if (eat(Tok::KwStr))   return JType::Str;
+                        return JType::Error;
+                    }();
+                    if (b == JType::Error)
+                        fail("'type' must be initialised with a class or a "
+                             "builtin type name");
+                    s->type_name = jtype_name(b);
+                }
+                expect(Tok::Semi, "';' after a type declaration");
+                return s;
+            }
             s->expr = parse_expr();
             expect(Tok::Semi, "';'");
             return s;

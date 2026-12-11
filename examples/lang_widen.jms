@@ -1,0 +1,21 @@
+// EXPECT 16
+@templete
+class V {
+    mpit d;
+    int n;
+    int push(T v) { d[n] = v; n = n + 1; return n; }
+    T get(int i) { return d[i]; }
+} ~> [typename T];
+
+int pick(V v) { return v.get(0); }          
+
+int main() {
+    mpit d = alloc(8);
+    V v = new V(d, 0);
+    v.push(7);
+    v.push(9);
+
+    int s = 0;
+    s = v.get(1);          // 赋值位置：s 的类型是 int
+    return s + pick(v);    // 9 + 7 = 16
+}
