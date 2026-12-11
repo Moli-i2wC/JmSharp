@@ -3176,6 +3176,91 @@ private:
                     err({s.line, s.col}, ec::kType,
                         "range-for names an unknown variable '" +
                         s.expr->name + "'");
+                const bool tpl_container = [&] {
+                    if (s.declared == JType::Error) return false;
+                    if (arr->second.type != JType::Obj) return false;
+                    auto t = templates_.find(arr->second.cls);
+                    if (t == templates_.end()) return false;
+                    bool has_size = false, has_get = false;
+                    for (const auto& m : t->second->funcs) {
+                        if (m.name == "size") has_size = true;
+                        if (m.name == "get")  has_get = true;
+                    }
+                    return has_size && has_get;
+                }();
+                if (tpl_container) {
+                    // `for (int x : v)` over a GENERIC container: an indexed loop
+                    // over `size()` / `get(i)`. The declared element type is what
+                    // binds `T`, and both calls go through the normal method
+                    // path, so this needs no new IR -- just three synthesized
+                    // expressions and a hand-rolled loop frame.
+                    auto mk_e = [&](ExprKind k, const std::string& nm) {
+                        auto e = std::make_unique<Expr>();
+                        e->kind = k; e->name = nm;
+                        e->line = s.line; e->col = s.col;
+                        return e;
+                    };
+                    const std::string idx = "__ri" + std::to_string(s.line) + "_" +
+                                            std::to_string(next_slot_) + "_idx";
+                    // The counter lives in a real variable, so it survives the
+                    // body (which may allocate its own temporaries).
+                    {
+                        VarInfo iv = alloc_var(JType::Int, s.line);
+                        const int t0 = temp(s.line);
+                        emit_mov_imm(t0, 0, false);
+                        store_var(iv, {t0, JType::Int}, s.line);
+                        vars_[idx] = iv;
+                    }
+                    const size_t l_loop = new_label(), l_end = new_label();
+                    mark(l_loop);
+                    // idx < v.size()
+                    {
+                        auto cond = std::make_unique<Expr>();
+                        cond->kind = ExprKind::Binary; cond->op = "<";
+                        cond->line = s.line; cond->col = s.col;
+                        cond->a = mk_e(ExprKind::Var, idx);
+                        auto sz = std::make_unique<Expr>();
+                        sz->kind = ExprKind::MethodCall; sz->name = "size";
+                        sz->line = s.line; sz->col = s.col;
+                        sz->a = mk_e(ExprKind::Var, s.expr->name);
+                        cond->b = std::move(sz);
+                        Val c = eval(*cond, temp_base_);
+                        emit_jump(IR_BRANCH_FALSE, R(c.reg), l_end);
+                    }
+                    // T x = v.get(idx);
+                    {
+                        auto decl = std::make_unique<Stmt>();
+                        decl->kind = StmtKind::VarDecl;
+                        decl->name = s.name; decl->declared = s.declared;
+                        decl->type_name = s.type_name;
+                        decl->line = s.line; decl->col = s.col;
+                        auto getc = std::make_unique<Expr>();
+                        getc->kind = ExprKind::MethodCall; getc->name = "get";
+                        getc->line = s.line; getc->col = s.col;
+                        getc->a = mk_e(ExprKind::Var, s.expr->name);
+                        getc->args.push_back(mk_e(ExprKind::Var, idx));
+                        decl->expr = std::move(getc);
+                        gen_stmt(*decl);
+                    }
+                    gen_scoped(s.body);
+                    // idx = idx + 1
+                    {
+                        auto upd = std::make_unique<Stmt>();
+                        upd->kind = StmtKind::Assign; upd->name = idx;
+                        upd->line = s.line; upd->col = s.col;
+                        auto add = std::make_unique<Expr>();
+                        add->kind = ExprKind::Binary; add->op = "+";
+                        add->line = s.line; add->col = s.col;
+                        add->a = mk_e(ExprKind::Var, idx);
+                        add->b = mk_e(ExprKind::IntLit, "");
+                        add->b->ival = 1;
+                        upd->expr = std::move(add);
+                        gen_stmt(*upd);
+                    }
+                    emit_jump(IR_JUMP, 0, l_loop);
+                    mark(l_end);
+                    break;
+                }
                 if (arr->second.type == JType::Obj) {
                     // Iterator protocol first: `begin`/`end` (function
                     // operators) plus `!=`/`++`/`*` (symbol operators). Every

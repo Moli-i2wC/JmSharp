@@ -1101,6 +1101,30 @@ private:
         if (eat(Tok::KwFor)) {
             // `for (auto x : arr) { ... }` -- range form over a fixed-length
             // array, whose size is known at compile time.
+            // `for (int x : c)`: an EXPLICIT element type. It is what makes a
+            // generic container iterable -- the element type gives the
+            // monomorphisation something to bind (see codegen).
+            if (at(Tok::LParen) && p_ + 3 < t_.size() &&
+                t_[p_ + 3].kind == Tok::Colon && t_[p_ + 2].kind == Tok::Ident) {
+                const bool type_start =
+                    t_[p_ + 1].kind == Tok::KwInt || t_[p_ + 1].kind == Tok::KwBool ||
+                    t_[p_ + 1].kind == Tok::KwF64 || t_[p_ + 1].kind == Tok::KwF32 ||
+                    t_[p_ + 1].kind == Tok::KwFull || t_[p_ + 1].kind == Tok::KwMpit ||
+                    t_[p_ + 1].kind == Tok::KwStr ||
+                    (t_[p_ + 1].kind == Tok::Ident && t_[p_ + 1].text != "auto");
+                if (type_start) {
+                    take();                              // '('
+                    auto s = ms(StmtKind::ForEach, line);
+                    s->declared = parse_type(false);
+                    s->type_name = last_type_name_;
+                    s->name = expect(Tok::Ident, "loop variable").text;
+                    expect(Tok::Colon, "':' in a range-for");
+                    s->expr = parse_expr();
+                    expect(Tok::RParen, "')' after the range");
+                    s->body = parse_block();
+                    return s;
+                }
+            }
             if (at(Tok::LParen) && p_ + 3 < t_.size() &&
                 t_[p_ + 1].kind == Tok::Ident && t_[p_ + 1].text == "auto" &&
                 t_[p_ + 2].kind == Tok::Ident && t_[p_ + 3].kind == Tok::Colon) {

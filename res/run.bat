@@ -45,6 +45,7 @@ call :step 32_tmpl_field
 call :step 33_tmpl_vec
 call :step 34_cit
 call :step 35_widen
+call :step 36_iter_generic
 call :lib
 
 echo.
