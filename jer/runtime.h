@@ -1,5 +1,6 @@
 #pragma once
 #include "common/jms_core.h"
+#include "jer/filesys.h"
 #include "jer/ffi.h"
 #include "jer/native.h"
 
@@ -327,6 +328,7 @@ private:
     std::deque<Frame> frames_;      // deque keeps references stable across push
     LogicStack        logic_;       // thread-local / per-invocation (6.1)
     MemoryPool&       pool_;        // JER-owned component (3.1)
+    FileSystem        fs_;          // REAL or VIRTUAL, probed once
     ChangeTable&      change_;      // JER-owned component (3.1 / 4.6)
     RunResult         result_;
     std::string       last_error_;  // service-stub error text (3.3)

@@ -62,6 +62,7 @@ enum IROpcode : uint8_t {
     IR_RAISE        = 0x4B,         // imm: error code, unwinds to a handler
     IR_AGAIN        = 0x4C,         // roll back allocations, rerun the try body
     IR_TRY_EXIT     = 0x4D,         // leave the catch block (== `break`)
+    IR_FS           = 0x4E,         // $Core::FS: imm = sub-op, operands are str handles
     IR_RET          = 0x45, IR_RET_VOID    = 0x46,
 
     IR_SHORT_CIRCUIT_TRUE  = 0x50,
@@ -726,6 +727,7 @@ inline const char* opcode_name(uint8_t op) {
         case IR_RAISE: return "RAISE";
         case IR_AGAIN: return "AGAIN";
         case IR_TRY_EXIT: return "TRY_EXIT";
+        case IR_FS: return "FS";
         case IR_DISPATCH: return "DISPATCH";
         case IR_RET: return "RET";
         case IR_RET_VOID: return "RET_VOID";

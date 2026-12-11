@@ -81,7 +81,7 @@ else()
 endif()
 
 # Minimal JER: read-only loader + interpreting runtime + libffi-driven bridge.
-add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp)
+add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp)
 target_link_libraries(jms_jer PUBLIC jms_core jms_libffi)
 
 # Unified CLI: build / dump / run / trace / selftest.

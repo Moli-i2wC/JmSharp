@@ -1,0 +1,27 @@
+// EXPECT 22
+// 模板类可以有**具体类型**的字段：容器状态（块句柄 + 计数）放字段，
+// 元素类型 T 只出现在方法里。方法按调用点的实参类型单态化，
+// 并带上隐藏的 `this`，所以 `data[n] = v` 能直接写字段。
+//
+// 限制：字段类型不能是 T（那需要"每个绑定一个类"，见 docs/ROADMAP §6.14 G1）。
+@templete
+class Vec {
+    mpit data;
+    int n;
+
+    int push(T v) {
+        data[n] = v;
+        n = n + 1;
+        return n;
+    }
+    int size() { return n; }
+} ~> [typename T];
+
+int main() {
+    mpit d = alloc(8);
+    Vec v = new Vec(d, 0);
+    int a = v.push(10);      // Vec$push$int, 1
+    int b = v.push(20);      // 复用同一实例, 2
+    if (a != 1 || v.size() != 2) { return 1; }
+    return v.n * 10 + b;     // 22
+}

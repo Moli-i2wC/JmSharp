@@ -355,6 +355,35 @@ try {
 - 不可捕获：步数超限、池耗尽、系统/驱动错误——这些走终止路径；
 - `again` 没有语言级次数上限，死循环最终由步数预算终止。
 
+## 6.3 文件：`$Core::FS`
+
+```jms
+$Core::FS::kind();                  // 1 真实磁盘 / 2 虚拟（无驱动）
+$Core::FS::write(`a.txt`, `hi`);    // 1 成功
+str t = $Core::FS::read(`a.txt`);   // 缺失 -> 空串
+$Core::FS::exists(`a.txt`);
+$Core::FS::remove(`a.txt`);
+```
+
+有真实磁盘时用 `std::filesystem`；探针失败（虚拟磁盘、无驱动、无写权限）时
+**自动降级为进程内存储**，此时数据不持久化。`JMS_FS=virtual` 可强制走降级路径。
+
+## 6.4 模板容器
+
+```jms
+@templete
+class Vec {
+    mpit data;
+    int n;
+    int push(T v) { data[n] = v; n = n + 1; return n; }
+} ~> [typename T];
+
+Vec v = new Vec(d, 0);
+v.push(10);        // -> Vec$push$int
+```
+
+字段必须是**具体类型**（`T` 字段尚不支持）；签名里不含 `T` 的方法只生成一个实例。
+
 ## 7. 已知限制
 
 | 限制 | 影响 |

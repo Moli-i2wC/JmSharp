@@ -1,0 +1,18 @@
+// EXPECT 55
+// 文件底层：有真实磁盘时走 std::filesystem/iostream；判定失败
+//（虚拟磁盘、无驱动、无写权限）时自动降级为进程内存储。
+// $Core::FS::kind() 返回 1（真实）/ 2（虚拟），两者行为一致。
+int main() {
+    str path = `jms_fs_example.txt`;
+    int k = $Core::FS::kind();
+    if (k != 1 && k != 2) { return 9; }
+
+    int w = $Core::FS::write(path, `hello`);   // 1
+    int e = $Core::FS::exists(path);           // 1
+    str s = $Core::FS::read(path);             // hello
+    int n = len(s);                            // 5
+    int r = $Core::FS::remove(path);           // 1
+
+    if (w == 1 && e == 1 && n == 5 && r == 1) { return 55; }
+    return 1;
+}

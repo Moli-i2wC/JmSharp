@@ -282,6 +282,10 @@ struct JEnv {
 struct JTemplate {
     std::string         name;
     std::vector<std::string> params;
+    // Fields make a template usable as a CONTAINER: `mpit data; int n;`.
+    // Their types must be concrete (a field of type `T` would need a separate
+    // class per binding, which is a later step).
+    std::vector<JClassField> fields;
     std::vector<JFunc>  funcs;
     // `@instantiate(int, str)`: a flat list of type names, grouped by the
     // template's parameter count (1 param -> one binding per name; 2 params ->

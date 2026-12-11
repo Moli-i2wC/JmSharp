@@ -1609,6 +1609,48 @@ Interpreter::StepOutcome Interpreter::step_once() {
             case IR_TRY_EXIT:
                 if (!f.handlers.empty()) f.handlers.pop_back();
                 break;
+            case IR_FS: {
+                // $Core::FS: operands are string handles (NUL-terminated blocks).
+                auto text_of = [&](uint8_t reg) {
+                    MemoryPool::Block* b = pool_.get(slot_val(f, reg));
+                    if (!b) throw JmsError("FS: invalid string handle");
+                    size_t n = 0;
+                    while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
+                    return std::string(reinterpret_cast<const char*>(b->bytes.data()), n);
+                };
+                auto make_str = [&](const std::string& s) -> int64_t {
+                    const int64_t h = pool_.alloc_ex(
+                        static_cast<uint32_t>(s.size()) + 1, true);
+                    MemoryPool::Block* b = pool_.get(h);
+                    std::memcpy(b->bytes.data(), s.data(), s.size());
+                    b->bytes[s.size()] = 0;
+                    return h;
+                };
+                switch (in.imm) {
+                    case 0:   // kind: 1 = real disk, 2 = virtual (no driver)
+                        slot_ref(f, in.dst) =
+                            fs_.kind() == FileSystem::REAL ? 1 : 2;
+                        break;
+                    case 1:   // write(path, text)
+                        slot_ref(f, in.dst) =
+                            fs_.write(text_of(in.src1), text_of(in.src2)) ? 1 : 0;
+                        break;
+                    case 2: { // read(path) -> str (empty when missing)
+                        std::string out;
+                        const bool ok = fs_.read(text_of(in.src1), out);
+                        slot_ref(f, in.dst) = make_str(ok ? out : std::string());
+                        break;
+                    }
+                    case 3:   // exists(path)
+                        slot_ref(f, in.dst) = fs_.exists(text_of(in.src1)) ? 1 : 0;
+                        break;
+                    case 4:   // remove(path)
+                        slot_ref(f, in.dst) = fs_.remove(text_of(in.src1)) ? 1 : 0;
+                        break;
+                    default: throw JmsError("unknown FS operation");
+                }
+                break;
+            }
             case IR_GC: {
                 // $Core::GC: cold demotion, never reclamation. imm selects the
                 // operation; src1 carries the handle (0 for pool-wide calls).

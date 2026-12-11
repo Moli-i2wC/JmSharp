@@ -162,6 +162,17 @@ public:
             in_template_ = true;
             tparams_ = jt.params;
             while (!at(Tok::RBrace) && !at(Tok::End)) {
+                // `int n;` / `mpit data;`: template fields (concrete types).
+                if (at_type_start() && peek().kind == Tok::Ident &&
+                    peek(2).kind == Tok::Semi) {
+                    JClassField fl;
+                    fl.type = parse_type(false);
+                    fl.line = here().line;
+                    fl.name = expect(Tok::Ident, "field name").text;
+                    expect(Tok::Semi, "';' after a field declaration");
+                    jt.fields.push_back(std::move(fl));
+                    continue;
+                }
                 JFunc f = parse_func();
                 f.owner = jt.name;
                 jt.funcs.push_back(std::move(f));
@@ -1404,13 +1415,16 @@ private:
         if (at(Tok::Dollar) && p_ + 7 < t_.size() &&
             t_[p_ + 1].kind == Tok::Ident && t_[p_ + 1].text == "Core" &&
             t_[p_ + 2].kind == Tok::Colon && t_[p_ + 3].kind == Tok::Colon &&
-            t_[p_ + 4].kind == Tok::Ident && t_[p_ + 4].text == "GC" &&
+            t_[p_ + 4].kind == Tok::Ident &&
             t_[p_ + 5].kind == Tok::Colon && t_[p_ + 6].kind == Tok::Colon &&
             t_[p_ + 7].kind == Tok::Ident) {
+            // `$Core::<NS>::op(...)`: the namespace is part of the name, so a
+            // new subsystem (GC, FS, ...) needs no parser change.
             DiagPos gl = here();
-            for (int i = 0; i < 7; ++i) take();            // $ Core : : GC : :
+            const std::string ns = t_[p_ + 4].text;
+            for (int i = 0; i < 7; ++i) take();            // $ Core : : NS : :
             auto call = mk(ExprKind::Call, gl);
-            call->name = "$Core::GC::" + take().text;
+            call->name = "$Core::" + ns + "::" + take().text;
             expect(Tok::LParen, "'(' after the GC operation");
             if (!at(Tok::RParen)) {
                 for (;;) {

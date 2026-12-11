@@ -128,6 +128,7 @@ private:
     };
     std::vector<Extra> extra_;
     std::vector<std::unique_ptr<JFunc>> lam_store_;   // owns lifted lambdas
+    std::vector<std::unique_ptr<JClass>> synth_classes_;  // template records
     std::unordered_map<std::string, std::map<std::string, JType>> subst_;
     std::string fn_name_;             // function being generated
     std::unordered_map<std::string, const JClass*> classes_;
@@ -184,6 +185,34 @@ private:
             s += (it == bind.end()) ? "?" : jtype_name(it->second);
         }
         return s;
+    }
+
+    // Monomorphise a METHOD: the instance's parameter list starts with the
+    // hidden `this`, exactly like a record method, so gen_func binds it.
+    std::string instantiate_method(const JTemplate& jt, const JFunc& tf,
+                                   const std::map<std::string, JType>& bind) {
+        // A method whose signature mentions no `T` needs exactly ONE instance:
+        // it only touches concrete state, so binding would be noise.
+        const bool parametric =
+            tf.ret == JType::Param ||
+            std::any_of(tf.params.begin(), tf.params.end(),
+                        [](const JParam& p) { return p.type == JType::Param; });
+        const std::string name = parametric
+            ? mangle(jt.name + "$" + tf.name, jt.params, bind)
+            : jt.name + "$" + tf.name;
+        if (sigs_.count(name)) return name;
+        FuncSig sig;
+        sig.ret = (tf.ret == JType::Param) ? bind.at(tf.ret_name) : tf.ret;
+        sig.params.push_back(JType::Mpit);              // this
+        for (const auto& p : tf.params) {
+            if (p.type == JType::Param) sig.params.push_back(bind.at(p.type_name));
+            else                        sig.params.push_back(p.type);
+        }
+        sig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
+        sigs_[name] = sig;
+        subst_[name] = bind;
+        extra_.push_back(Extra{&tf, name, jt.name});
+        return name;
     }
 
     // Compile one instance on demand; returns its function index and ret type.
@@ -519,6 +548,24 @@ private:
             out_.hooks.push_back(std::move(d));
         }
         for (const auto& jt : m_.templates) templates_[jt.name] = &jt;
+        // A template with fields is usable as a container: register a synthetic
+        // class so `new C(...)`, `c.field` and `c.method()` resolve. Its methods
+        // are monomorphised lazily (see instantiate_method).
+        for (const auto& jt : m_.templates) {
+            if (jt.fields.empty()) continue;
+            auto jc = std::make_unique<JClass>();
+            jc->name = jt.name;
+            for (const auto& fl : jt.fields) {
+                if (fl.type == JType::Param)
+                    err(fl.line, ec::kType,
+                        "template '" + jt.name + "' cannot have a field of type '" +
+                        "T': give the field a concrete type (container state is " +
+                        "mpit/int; the element type only appears in methods)");
+                jc->fields.push_back(fl);
+            }
+            classes_[jt.name] = jc.get();
+            synth_classes_.push_back(std::move(jc));
+        }
         // A record class compiles its methods once, as `Class$method`, with
         // the object handle as the implicit first argument.
         for (const auto& c : m_.classes) {
@@ -975,9 +1022,56 @@ private:
                 if (!c) err({e.line, e.col}, ec::kType,
                             "method call needs an object");
                 const std::string fn = c->name + "$" + e.name;
-                if (!sigs_.count(fn))
-                    err({e.line, e.col}, ec::kCall,
-                        "class '" + c->name + "' has no method '" + e.name + "'");
+                if (!sigs_.count(fn)) {
+                    // A template record: `T` is bound from the ARGUMENT types,
+                    // then the method is monomorphised with a hidden `this`.
+                    auto tpl = templates_.find(c->name);
+                    if (tpl == templates_.end())
+                        err({e.line, e.col}, ec::kCall,
+                            "class '" + c->name + "' has no method '" + e.name + "'");
+                    const JTemplate& jt = *tpl->second;
+                    const JFunc* tf = nullptr;
+                    for (const auto& m : jt.funcs)
+                        if (m.name == e.name) tf = &m;
+                    if (!tf)
+                        err({e.line, e.col}, ec::kCall,
+                            "template '" + c->name + "' has no method '" + e.name + "'");
+                    if (e.args.size() != tf->params.size())
+                        err({e.line, e.col}, ec::kArgs,
+                            "method expects " + std::to_string(tf->params.size()) +
+                            " arguments, got " + std::to_string(e.args.size()));
+                    const uint32_t this_park = spill_value(b.reg);
+                    std::vector<uint32_t> parked;
+                    std::map<std::string, JType> bind;
+                    for (size_t i = 0; i < e.args.size(); ++i) {
+                        Val v = eval(*e.args[i], temp_base_);
+                        parked.push_back(spill_value(v.reg));
+                        if (tf->params[i].type == JType::Param)
+                            bind[tf->params[i].type_name] = v.type;
+                    }
+                    const bool parametric =
+                        tf->ret == JType::Param ||
+                        std::any_of(tf->params.begin(), tf->params.end(),
+                                    [](const JParam& p) { return p.type == JType::Param; });
+                    if (parametric)
+                        for (const auto& p : jt.params)
+                            if (!bind.count(p))
+                                err({e.line, e.col}, ec::kType,
+                                    "cannot infer template parameter '" + p +
+                                    "' for '" + c->name + "." + e.name +
+                                    "': it must appear in the argument types");
+                    const std::string iname = instantiate_method(jt, *tf, bind);
+                    // Marshal: this in r0, then the arguments (same order as a
+                    // written call; the callee binds this_ then params).
+                    next_temp_ = 0;
+                    reload_value(this_park, e.line);
+                    for (const uint32_t pk : parked) reload_value(pk, e.line);
+                    const int d0 = base;
+                    emit(make_inst(IR_CALL, R(d0), 0, 0,
+                                   static_cast<int64_t>(sigs_.at(iname).index)));
+                    next_temp_ = d0 + 1;
+                    return {d0, sigs_.at(iname).ret};
+                }
                 return call_with_this(fn, b.reg, e.args, e.line, base);
             }
             case ExprKind::Index: {
@@ -2060,6 +2154,37 @@ private:
 
     Val eval_call(const Expr& e, int base) {
         if (e.a && e.a->kind == ExprKind::Lambda) return eval_iife(e, base);
+        // `$Core::FS::op(...)`: file access. The runtime picks the backend
+        // (real disk or in-process fallback) on first use.
+        if (e.name.rfind("$Core::FS::", 0) == 0) {
+            static const std::map<std::string, int64_t> ops = {
+                {"kind", 0}, {"write", 1}, {"read", 2},
+                {"exists", 3}, {"remove", 4}};
+            const std::string op = e.name.substr(11);
+            auto it = ops.find(op);
+            if (it == ops.end())
+                err({e.line, e.col}, ec::kCall, "unknown $Core::FS operation '" + op + "'");
+            const size_t want = (it->second == 1) ? 2 : (it->second == 0 ? 0 : 1);
+            if (e.args.size() != want)
+                err({e.line, e.col}, ec::kArgs,
+                    "$Core::FS::" + op + " expects " + std::to_string(want) +
+                    " argument(s), got " + std::to_string(e.args.size()));
+            int a1 = 0, a2 = 0;
+            std::vector<uint32_t> parked;
+            for (const auto& arg : e.args) {
+                Val v = eval(*arg, base);
+                if (v.type != JType::Str)
+                    err({e.line, e.col}, ec::kType,
+                        "$Core::FS::" + op + " expects str arguments");
+                parked.push_back(spill_value(v.reg));
+            }
+            if (parked.size() > 0) a1 = reload_value(parked[0], e.line);
+            if (parked.size() > 1) a2 = reload_value(parked[1], e.line);
+            const int d = temp(e.line);
+            emit(make_inst(IR_FS, R(d), R(a1), R(a2), it->second));
+            next_temp_ = d + 1;
+            return {d, it->second == 2 ? JType::Str : JType::Int};
+        }
         // `$Core::GC::op(...)`: one service instruction, imm = sub-op.
         if (e.name.rfind("$Core::GC::", 0) == 0) {
             static const std::map<std::string, int64_t> ops = {
@@ -2668,6 +2793,42 @@ private:
             }
             case StmtKind::IndexAssign: {
                 auto it = vars_.find(s.name);
+                if (it == vars_.end() && cur_class_ && has_this_) {
+                    // `data[n] = v` where `data` is a FIELD: load the handle out
+                    // of `this` first, then store through it.
+                    const int fi = field_index(cur_class_, s.name);
+                    if (fi >= 0) {
+                        if (cur_class_->fields[fi].type != JType::Mpit)
+                            err({s.line, s.col}, ec::kType,
+                                "indexed assignment needs an mpit field; '" +
+                                s.name + "' is " +
+                                jtype_name(cur_class_->fields[fi].type));
+                        const int hreg = temp(s.line);
+                        Val tv = this_val(s.line);          // register or RELOAD
+                        emit(make_inst(IR_LOAD, R(hreg), R(tv.reg), 0,
+                                       static_cast<int64_t>(fi) * 8));
+                        uint32_t sh = spill_value(hreg);
+                        if (s.index->kind == ExprKind::IntLit && s.index->ival >= 0) {
+                            Val v = eval(*s.expr, temp_base_);
+                            require_type(v.type, JType::Int, {s.line, s.col},
+                                         "indexed assignment");
+                            const int rh = reload_value(sh, s.line);
+                            emit(make_inst(IR_STORE, 0, R(rh), R(v.reg),
+                                           s.index->ival * 8));
+                        } else {
+                            Val idx = eval(*s.index, temp_base_);
+                            require_type(idx.type, JType::Int, {s.line, s.col}, "subscript");
+                            const uint32_t si = spill_value(idx.reg);
+                            Val v = eval(*s.expr, temp_base_);
+                            require_type(v.type, JType::Int, {s.line, s.col},
+                                         "indexed assignment");
+                            const int rh = reload_value(sh, s.line);
+                            const int ri = reload_value(si, s.line);
+                            emit(make_inst(IR_STORE, R(v.reg), R(rh), R(ri), -1));
+                        }
+                        break;
+                    }
+                }
                 if (it == vars_.end())
                     err({s.line, s.col}, ec::kUndecl, "index assignment to undeclared '" + s.name + "'");
                 if (it->second.type != JType::Mpit)

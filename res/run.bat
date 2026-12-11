@@ -40,6 +40,8 @@ call :step 27_closure_cap
 call :step 28_gc
 call :step 29_new_frag
 call :step 30_try
+call :step 31_fs
+call :step 32_tmpl_field
 call :lib
 
 echo.
