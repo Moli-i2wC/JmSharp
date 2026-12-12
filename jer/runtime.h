@@ -365,7 +365,19 @@ private:
         uint32_t func_index = 0;
         uint32_t pc = 0;
         int64_t  regs[SLOT_COUNT]{};
-        std::vector<int64_t> slots;
+        // Spill area: a FIXED array, not a std::vector. push_frame used to do
+        // `slots.assign(...)`, i.e. ONE heap allocation per call -- deep
+        // recursion paid it 46k times for fib(24), which dominated the call
+        // dimension. kInlineSpill covers every function in the corpus; the
+        // vector below exists only for the pathological overflow case.
+        // 8 covers every function in the corpus (dump shows spill=8). Keeping
+        // the inline area SMALL matters: Frame is moved into the frame stack on
+        // every call, so a 64-slot inline array (512 B) costs more memcpy than
+        // the allocation it replaces. Anything larger spills into the vector.
+        static constexpr uint32_t kInlineSpill = 8;
+        int64_t  spill[kInlineSpill]{};
+        uint32_t spill_n = 0;                 // spill slots the frame uses
+        std::vector<int64_t> spill_over;      // [] unless spill_n > kInlineSpill
         uint8_t  ret_dst = 0;
         bool     has_ret = false;
         std::vector<Handler> handlers;
@@ -391,6 +403,23 @@ private:
     // for every fault, so `err_kind(e)` reads this back to tell them apart.
     int64_t err_kind_ = EK_NONE;
     static int64_t& slot_ref(Frame& f, uint8_t reg);
+    // Spill area accessor: index < kInlineSpill lives inline, the rest in the
+    // overflow vector (allocated only when a function really needs that many).
+    static int64_t& spill_ref(Frame& f, size_t i) {
+        return i < Frame::kInlineSpill ? f.spill[i]
+                                       : f.spill_over[i - Frame::kInlineSpill];
+    }
+    static size_t spill_size(const Frame& f) { return f.spill_n; }
+    // Initialise the spill area for `n` slots: zero it and remember the size.
+    static void spill_init(Frame& f, size_t n, int64_t fill = 0) {
+        f.spill_n = static_cast<uint32_t>(n);
+        const size_t inl = std::min<size_t>(n, Frame::kInlineSpill);
+        for (size_t i = 0; i < inl; ++i) f.spill[i] = fill;
+        if (n > Frame::kInlineSpill)
+            f.spill_over.assign(n - Frame::kInlineSpill, fill);
+        else
+            f.spill_over.clear();
+    }
     static int64_t  slot_val(const Frame& f, uint8_t reg);
     // Right operand of an integer ALU instruction: `flags != 0` selects the
     // immediate field instead of a register (front-end constant folding).

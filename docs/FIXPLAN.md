@@ -177,6 +177,117 @@ main/
 | `.cls` + 布局指纹（P2 之前的 bundle） | 实例大小的**来源**：`base_size` 与各类型大小都从这里读 |
 | `IR_POOL_ALLOC` 的 HandleType | 流式创建的结果仍是一个带类型标签的句柄 |
 
+### P8 ABI 插件槽：C ABI 做底座，C++ ABI 作为插件降级（2026-12-13 定案）
+
+> 现有分层是 **`((JMS 内核) 插件层) 调试层`**。ABI 调用不兼容的根源是：
+> 每一层都直接假设了"某个具体 ABI"。解法不是在 FFI 里加 if，而是在
+> **插件层内部留一排 ABI 槽**，让"具体 ABI"成为可替换的填充物。
+
+#### P8.1 槽的形状
+
+```
+((JMS 内核) 插件层[ abi_slot_0 | abi_slot_1 | ... ] 调试层)
+```
+
+每个槽是一个 `AbiPlugin`：
+
+```cpp
+struct AbiPlugin {
+    const char* name;                     // "c" / "sysv" / "win64" / "cxx" ...
+    int  priority;                        // 高者优先匹配
+    bool (*matches)(const FfiSignature&); // 这个插件能否处理该签名
+    bool (*lower)(const FfiSignature&,    // 降到 C ABI：改签名 + 改调用序
+                  CAbiPlan& out);         //   返回 false = 不处理，交给下一个槽
+};
+```
+
+匹配顺序：**按 priority 从高到低试**，第一个 `matches && lower` 成功的槽负责这次调用。
+没有任何槽认领 → `EK_FFI` 报错，并列出"已注册的槽"，而不是静默按默认 ABI 调。
+
+#### P8.2 底座：C ABI 兼容（必做，先做）
+
+`libffi` 的 `ffi_cif` 本身就是 C ABI 的描述器，所以 C 槽几乎是直通：
+
+| 需要规范化的事 | 规则 |
+|---|---|
+| 整型提升 | `i8/i16/i32` → `int`，`u8/u16/u32` → `unsigned int`（C 默认实参提升） |
+| 小结构体按值 | ≤16 字节且字段都是标量 → 按寄存器传递；否则隐藏指针（各 ABI 不同，由槽内决定） |
+| 浮点分类 | `f32`/`f64` 分别进 `ffi_type_float`/`ffi_type_double`，不混同 |
+| 返回值 | 标量在 `rax/xmm0`；大结构体走 `sret` 隐藏首参 |
+| 可变参 | `ffi_prep_cif_var`，且不施加默认提升之外的转换 |
+
+这一层做完，"JMS ↔ C"就是**精确**的，不是"大概能跑"。
+
+#### P8.3 插件：C++ ABI → C ABI
+
+C++ ABI 有三处与 C 不兼容，插件逐个消化：
+
+| C++ ABI 特性 | 降级后的 C ABI 形态 |
+|---|---|
+| **名字修饰**（Itanium `_Z3fooi` / MSVC `?foo@@YAHH@Z`） | 插件解析修饰名得到参数类型，再交给 C 槽；对外仍用修饰名 `dlsym` |
+| **`this` 指针**（thiscall / 首个隐藏参数） | 变成 C 的**第一个显式参数**（`T* this`） |
+| **非平凡返回值**（`std::string` 等） | 变成 `sret` 隐藏指针 + 调用方提供的 **copy/dtor 回调**（C 函数指针） |
+| **引用**（`T&` / `const T&`） | 变成 `T*`，`const` 仅作编译期约束 |
+| **异常** | 禁止跨边界：C++ 侧必须导出 `try/catch` 包装（`extern "C"` thunk），错误经**返回码 + thread_local 错误槽**传回 |
+
+插件注册方式：
+
+```jms
+$Core::FFI::register_abi("cxx");                 // 启用 C++ 降级槽（默认关闭）
+
+// 声明一次 C++ 方法调用，插件负责 this/修饰名/sret
+$Core::FFI::cxx_call("_ZN3Foo3barEi", obj, 7);
+```
+
+#### P8.4 为什么放"插件槽"而不是"改 FFI"
+
+- 新增 ABI（`fastcall`、`vectorcall`、未来某平台）只是**再插一个槽**，内核不动；
+- 调试层可以**按槽名**开关/替换（"用 C 语义调这个 C++ 符号"用来定位 ABI 错位）；
+- `lower` 失败时能列出候选槽，诊断从"段错误"变成"没有槽能处理 `std::string` 返回值"。
+
+### P9 缓存行为：三处都做最优（2026-12-13 定案）
+
+> "缓存行为该作最优" —— 指的是**数据布局**与**翻译缓存**，不是 CPU 频率。
+
+#### P9.1 池块：从 `vector<unique_ptr<Block>>` 到 arena + 侧表
+
+现状（`MemoryPool`）：
+
+```
+blocks_ : vector<unique_ptr<Block>>      // 三级间接
+Block   : { vector<uint8_t> bytes; ... } // 每次 alloc 一次堆分配
+一次 LOAD: 句柄解码 -> blocks_[i] -> unique_ptr -> Block -> bytes.data() -> memcpy
+```
+
+目标布局：
+
+```
+arena  : 一整块连续内存，按 8 字节对齐切分
+side   : vector<Slot> { uint8_t* data; uint32_t len; uint8_t type; ... }  // 16 B
+一次 LOAD: 句柄解码 -> side[i] -> data/len 一次读到 -> memcpy
+```
+
+收益：
+- 从 **3 级间接**降到 **1 级**（`side[i]` 一次访存拿到 data+len+type）；
+- 相邻分配在物理内存上相邻 → 顺序访问命中同一批 cache line；
+- `alloc/free` 不再各自 malloc，arena 内用**空闲链表**（first-fit + 尾合并）。
+
+这是 §9.5「稀疏访存」和 §3「每次访存过句柄层」的结构性解法。
+
+#### P9.2 翻译缓存（`.ump`）：模块聚合
+
+现状：`<指纹>-<revision>-<msrt hash>-<func index>.ump`，**每函数一个文件** →
+一次加载要 N 次 `open`/`stat`，小模块被文件系统开销淹没。
+
+改为：`<指纹>-<revision>-<msrt hash>.ump`（**一模块一个文件**，内含 index 段）。
+收益：加载时 1 次 open，而不是函数数那么多。
+
+#### P9.3 指令缓存布局
+
+- `IRInst` 16 字节、`reserved[3]` 已被 origin 用掉 2 字节 → 保持 16 字节，指令流紧凑；
+- native 翻译结果按"函数连续"落盘，入口跳转表前置（一次间接跳转进入函数，不线性找）；
+- 热点循环体按 16 字节对齐发射（`nop` 填充），减少跨 cache line 的取指。
+
 ### P7 语法与命名空间
 
 - range-for 按"`:` 继承的数据"统一（不再有三套脱糖）；

@@ -1451,7 +1451,7 @@ void Interpreter::push_frame(uint32_t target, const Frame& caller, uint8_t ret_d
     nf.func_index = target;
     nf.pc = 0;
     std::copy(caller.regs, caller.regs + SLOT_COUNT, nf.regs);   // pass arguments by value
-    nf.slots.assign(std::max<size_t>(8, m_.functions[target].spill_count), 0);
+    spill_init(nf, std::max<size_t>(8, m_.functions[target].spill_count), 0);
     nf.ret_dst = ret_dst;
     nf.has_ret = true;
     frames_.push_back(std::move(nf));
@@ -1515,7 +1515,7 @@ RunResult Interpreter::run_loop(uint32_t start_func,
         fk(EK_RANGE, "entry function out of range");
     Frame f0;
     f0.func_index = start_func;
-    f0.slots.assign(std::max<size_t>(8, m_.functions[start_func].spill_count), 0);
+    spill_init(f0, std::max<size_t>(8, m_.functions[start_func].spill_count), 0);
     f0.has_ret = false;
     if (args)
         for (uint32_t i = 0; i < argc && i < SLOT_COUNT; ++i) f0.regs[i] = args[i];
@@ -1558,7 +1558,7 @@ bool Interpreter::handle_error(int64_t code, int64_t kind) {
             Handler& h = f.handlers.back();
             h.caught    = true;
             h.last_code = code;
-            if (h.code_slot < f.slots.size()) f.slots[h.code_slot] = code;
+            if (h.code_slot < spill_size(f)) spill_ref(f, h.code_slot) = code;
             f.pc = h.catch_pc;
             return true;
         }
@@ -1677,15 +1677,15 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 break;
             }
             case IR_SPILL: {
-                if (in.imm < 0 || static_cast<size_t>(in.imm) >= f.slots.size())
+                if (in.imm < 0 || static_cast<size_t>(in.imm) >= spill_size(f))
                     fk(EK_RANGE, "SPILL slot out of range");
-                f.slots[static_cast<size_t>(in.imm)] = slot_val(f, in.src1);
+                spill_ref(f, static_cast<size_t>(in.imm)) = slot_val(f, in.src1);
                 break;
             }
             case IR_RELOAD: {
-                if (in.imm < 0 || static_cast<size_t>(in.imm) >= f.slots.size())
+                if (in.imm < 0 || static_cast<size_t>(in.imm) >= spill_size(f))
                     fk(EK_RANGE, "RELOAD slot out of range");
-                slot_ref(f, in.dst) = f.slots[static_cast<size_t>(in.imm)];
+                slot_ref(f, in.dst) = spill_ref(f, static_cast<size_t>(in.imm));
                 break;
             }
 
@@ -1810,8 +1810,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     h.caught = false;
                     h.last_code = ERR_SYSTEM;
                     err_kind_ = EK_STEP;
-                    if (h.code_slot < f.slots.size())
-                        f.slots[h.code_slot] = ERR_SYSTEM;
+                    if (h.code_slot < spill_size(f))
+                        spill_ref(f, h.code_slot) = ERR_SYSTEM;
                     f.handlers.pop_back();
                     break;                     // fall through past the try
                 }
@@ -2604,7 +2604,9 @@ int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
         f.func_index = func_index;
         f.pc = pc;
         std::copy(slots, slots + SLOT_COUNT, f.regs);
-        f.slots.assign(frame, frame + frame_count);
+        spill_init(f, frame_count, 0);
+        for (uint32_t i = 0; i < frame_count; ++i)
+            spill_ref(f, i) = frame[i];
         f.has_ret = false;
         frames_.push_back(std::move(f));
 
@@ -2622,8 +2624,9 @@ int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
         if (!frames_.empty()) {
             const Frame& out = frames_.back();
             std::copy(out.regs, out.regs + SLOT_COUNT, slots);
-            const size_t n = std::min<size_t>(frame_count, out.slots.size());
-            std::copy(out.slots.begin(), out.slots.begin() + n, frame);
+            const size_t n = std::min<size_t>(frame_count, spill_size(out));
+            for (size_t i = 0; i < n; ++i) frame[i] = spill_ref(
+                const_cast<Frame&>(out), i);
         }
         service_steps_total_ += result_.steps;
         return 0;
