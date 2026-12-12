@@ -17,11 +17,21 @@ namespace jms {
 // `file` is only used for diagnostics; the default keeps existing callers and
 // tests working without a path.
 struct JEnv;
+
+// Which advanced subsystems this build allows. Default: all of them. Naming a
+// feature that is switched off is a compile error, not a silent omission — a
+// program must never discover at run time that a call it made is not there.
+struct CompileOptions {
+    uint32_t features = FEAT_ALL;
+    bool     features_explicit = false;
+};
+
 Program compile_jms(const std::string& source,
                     const std::string& file = "<source>",
                     JEnv* env_out = nullptr,
                     std::string* class_out = nullptr,
-                    bool library = false);
+                    bool library = false,
+                    const CompileOptions* opts = nullptr);
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -86,6 +96,9 @@ struct JParam {
     std::string name;
     size_t line = 1;
     std::string type_name;   // `T` when type == Param
+    // `type[] ts`: a COMPILE-TIME list of descriptors. It has no runtime
+    // representation, so the function is specialised per call-site list.
+    bool is_typelist = false;
 };
 
 struct Expr {
@@ -100,6 +113,10 @@ struct Expr {
     // differ only by the environment object passed at the call site.
     std::vector<std::string> caps;
     bool new_frag = true;             // New only: false => `~> [nofrag]`
+    // New only: `new ts[2](...)` builds from descriptor 2 of the type list
+    // `ts`. The index must be compile-time constant: there is no runtime
+    // descriptor table, by design (docs/CIT.md 4.1).
+    bool new_indexed = false;
     std::vector<JParam>      lparams;
     // Shared so that every occurrence of the same source position uses ONE
     // body -- the basis for "same code, one copy" (docs/CLOSURE.md 7.2).
@@ -305,8 +322,7 @@ struct JMetaEntry {
 };
 
 struct JModule {
-    std::vector<JFunc> funcs;
-    // Symbols pulled in by `$import <lib.msrt>`: signature only, index is a
+    std::vector<JFunc> funcs;    // Symbols pulled in by `$import <lib.msrt>`: signature only, index is a
     // virtual one a linker will replace.
     std::vector<ImportDecl> imports;
     std::vector<JTemplate> templates;
@@ -326,9 +342,13 @@ struct JModule {
     // `@templete class ... ~> [typename T];` parses, but instantiation is not
     // implemented: the compiler refuses rather than silently ignoring T.
     std::string template_class;
+    // Feature gates: `features_allowed` comes from the build, `features_used`
+    // is accumulated as constructs appear and ends up in the image.
+    uint32_t    features_allowed = FEAT_ALL;
+    uint32_t    features_used = 0;
 };
 
-JModule parse_jms(const std::vector<Token>& toks);
+JModule parse_jms(const std::vector<Token>& toks, uint32_t features = FEAT_ALL);
 
 // Strips '#' directives into `out` and returns source with those spans
 // blanked out (newlines kept, so diagnostics keep their original line).

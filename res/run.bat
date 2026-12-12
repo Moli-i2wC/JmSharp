@@ -47,6 +47,7 @@ call :step 34_cit
 call :step 35_widen
 call :step 36_iter_generic
 call :step 37_vec_lib
+call :step 38_typelist
 call :lib
 
 echo.

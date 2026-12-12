@@ -333,7 +333,8 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
                     FLAG_FFI_TABLE | FLAG_STRUCT_TABLE | FLAG_CALLBACK_TABLE |
                     FLAG_HOOK_TABLE | FLAG_SIG_TABLE | FLAG_MODULE_TABLE |
                     FLAG_IMPORT_TABLE | FLAG_EXPORT_TABLE | FLAG_DATA_SECTION |
-                    FLAG_CHANGE_SETS | FLAG_RUNTIME_SLOTS | FLAG_META_INIT))
+                    FLAG_CHANGE_SETS | FLAG_RUNTIME_SLOTS | FLAG_META_INIT |
+                    FLAG_FEATURE_TABLE))
         throw JmsError("unknown header flags");
     if (h.func_count > 4096 || h.placeholder_count > 65536 || h.abi_count > 1024)
         throw JmsError("implausible section count");
@@ -637,6 +638,21 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
             m.module.deps.push_back(take_string(l, "dependency"));
         }
     }
+    if (h.flags & FLAG_FEATURE_TABLE) {
+        m.module.features = take_u32("feature mask");
+        const uint32_t tlen = take_u32("feature text length");
+        if (tlen > 128) throw JmsError("implausible feature text");
+        m.feature_text = take_string(tlen, "feature text");
+        // An image that needs a subsystem this runtime was built without is
+        // refused HERE, with a name, instead of failing on an unknown opcode.
+        const uint32_t missing = m.module.features & ~host_features();
+        if (missing)
+            throw JmsError(
+                "image requires feature(s) this runtime was built without: " +
+                feature_list(missing) + " (image needs: " +
+                feature_list(m.module.features) + ", host has: " +
+                feature_list(host_features()) + ")");
+    }
     if (h.flags & FLAG_IMPORT_TABLE) {
         const uint32_t n = take_u32("import count");
         if (n > 65536) throw JmsError("implausible import table");
@@ -748,6 +764,15 @@ std::string dump_msrt(const LoadedMsrt& m) {
        << "  changes=" << m.changes.size()
        << "  runtime_slots=" << m.runtime_slots.size()
        << "  flags=0x" << std::hex << m.header.flags << std::dec << "\n";
+    // What this image REQUIRES: empty means it runs on a bare runtime.
+    if (m.header.flags & FLAG_FEATURE_TABLE)
+        os << "  features=" << (m.feature_text.empty() ? "-" : m.feature_text)
+           << "  host=" << feature_list(host_features()) << "\n";
+    if (!m.module.name.empty())
+        os << "  module=" << m.module.name
+           << " v" << m.module.version_major << "." << m.module.version_minor
+           << (m.module.platform.empty() ? "" : " platform=" + m.module.platform)
+           << "\n";
 
     // v4 contract surfaces: what the module exports, what still has holes, and
     // which operator bindings it carries.
@@ -1383,16 +1408,21 @@ RunResult Interpreter::run_loop(uint32_t start_func,
         for (uint32_t i = 0; i < argc && i < SLOT_COUNT; ++i) f0.regs[i] = args[i];
     frames_.push_back(std::move(f0));
 
-    while (!frames_.empty()) {
+    // The handler sits OUTSIDE the step loop: one landing pad per run instead
+    // of one per instruction. `handle_error` rewinds the frame's pc, so
+    // restarting the loop resumes exactly where the `catch` wants to continue.
+    for (;;) {
         try {
-            if (step_once() == StepOutcome::DONE) break;
+            for (;;) {
+                if (frames_.empty()) return result_;
+                if (step_once() == StepOutcome::DONE) return result_;
+            }
         } catch (const JmsError& e) {
             // Fatal errors bypass every handler (pool exhaustion, step budget,
             // internal faults). Everything else unwinds to the nearest `try`.
             if (e.fatal || !handle_error(e.code)) throw;
         }
     }
-    return result_;
 }
 
 bool Interpreter::handle_error(int64_t code) {
@@ -1575,6 +1605,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 advance = false;
                 break;
             }
+            #ifndef JMS_NO_TRY   // compiled out when the build has no exceptions
             case IR_TRY_BEGIN: {
                 Handler h;
                 h.catch_pc  = static_cast<uint32_t>(in.imm);
@@ -1609,6 +1640,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
             case IR_TRY_EXIT:
                 if (!f.handlers.empty()) f.handlers.pop_back();
                 break;
+            #endif
+            #ifndef JMS_NO_FS    // compiled out when the build has no file layer
             case IR_FS: {
                 // $Core::FS: operands are string handles (NUL-terminated blocks).
                 auto text_of = [&](uint8_t reg) {
@@ -1651,6 +1684,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 }
                 break;
             }
+            #endif
+            #ifndef JMS_NO_GC    // compiled out when the build has no demotion
             case IR_GC: {
                 // $Core::GC: cold demotion, never reclamation. imm selects the
                 // operation; src1 carries the handle (0 for pool-wide calls).
@@ -1672,6 +1707,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 slot_ref(f, in.dst) = r;
                 break;
             }
+            #endif
             case IR_DISPATCH: {
                 uint32_t owner = static_cast<uint32_t>(in.imm);
                 uint32_t impl  = change_.dispatch(owner, in.src1);   // src1 holds the di
@@ -2633,6 +2669,34 @@ void JER::verify_image_immutable() const {
         throw JmsError("INV-2 violated: the .msrt image was modified at runtime");
 }
 
+// The facts a `#ifdef(...)` hook may test about the machine it is running on.
+// One table, one place: a new platform costs one `#elif` here, and the OS /
+// architecture / word size / endianness names stay consistent everywhere.
+void seed_host_env(std::map<std::string, int64_t>& env) {
+#if defined(_WIN32)
+    env["___windows___"] = 10;
+#elif defined(__APPLE__)
+    env["___macos___"] = 13;
+#elif defined(__linux__)
+    env["___linux___"] = 6;
+#elif defined(__FreeBSD__)
+    env["___freebsd___"] = 13;
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    env["___x64___"] = 1;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    env["___arm64___"] = 1;
+#elif defined(__riscv)
+    env["___riscv___"] = 1;
+#endif
+    // Word size and byte order are part of the ABI the image is written for;
+    // a program that branches on them must be able to ask.
+    env["___pointer_bits___"] = static_cast<int64_t>(sizeof(void*) * 8);
+    env["___little_endian___"] =
+        ([]() -> int64_t { const uint16_t v = 1; return *reinterpret_cast<const uint8_t*>(&v) == 1 ? 1 : 0; })();
+    env["___jms___"] = 1;
+}
+
 RunResult JER::execute(RunOptions opt) {
     if (!msrt_ || !ffi_ || !comps_) throw JmsError("JER not initialized");
     verify_image_immutable();
@@ -2645,14 +2709,7 @@ RunResult JER::execute(RunOptions opt) {
     // process actually found.
     hooks_decision_.clear();
     if (!msrt_->hooks.empty()) {
-        if (env_.empty()) {
-#if defined(_WIN32)
-            env_["___windows___"] = 10;
-#elif defined(__linux__)
-            env_["___linux___"] = 6;
-#endif
-            env_["___jms___"] = 1;
-        }
+        if (env_.empty()) seed_host_env(env_);
         for (const auto& hk : msrt_->hooks) {
             bool applied = true;
             std::string detail;

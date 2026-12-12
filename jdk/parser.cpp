@@ -12,10 +12,12 @@ namespace {
 
 class Parser {
 public:
-    explicit Parser(const std::vector<Token>& toks) : t_(toks) {}
+    explicit Parser(const std::vector<Token>& toks, uint32_t features = FEAT_ALL)
+        : t_(toks), features_(features) {}
 
     JModule parse_module() {
         JModule m;
+        m.features_allowed = features_;
         while (!at(Tok::End)) {
             // `$typename name = type;` -- a compile-time alias, no runtime entity.
             if (at(Tok::Dollar)) {
@@ -70,6 +72,7 @@ public:
         }
         if (m.funcs.empty()) throw JmsError("no functions defined");
         m.hooks = hooks_;
+        m.features_used = used_;
         return m;
     }
 
@@ -98,8 +101,10 @@ public:
                              "(ignored)\n",
                              ann.text.c_str(), ann.line);
             if (m.label_handlers.count(ann.text)) pending_custom_ = ann.text;
-            if (ann.text == "templete" || ann.text == "template")
+            if (ann.text == "templete" || ann.text == "template") {
+                use_feature(FEAT_GEN, "@templete", DiagPos{ann.line, ann.col});
                 pending_template_ = true;
+            }
             if (ann.text == "edit") pending_edit_ = true;
             if (ann.text == "add")  pending_add_  = true;
             if (ann.text == "instantiate" && at(Tok::LParen)) {
@@ -376,6 +381,8 @@ public:
 private:
     const std::vector<Token>& t_;
     size_t p_ = 0;
+    uint32_t features_ = FEAT_ALL;   // subspaces this build allows
+    uint32_t used_ = 0;              // subspaces this module actually uses
 
     const Token& cur() const { return t_[p_]; }
     const Token& peek(size_t n = 1) const { return t_[p_ + n]; }
@@ -453,6 +460,17 @@ private:
     [[noreturn]] void fail_at(DiagPos p, const std::string& msg) const {
         diag_throw(p, ec::kSyntax, msg);
     }
+    // Record that a construct needs a subsystem, and refuse it if this build
+    // switched that subsystem off. A disabled feature is a hard error: silently
+    // compiling a call that has no runtime is exactly the failure mode gating
+    // exists to prevent.
+    void use_feature(uint32_t bit, const std::string& what, DiagPos p) {
+        if (features_ & bit) { used_ |= bit; return; }
+        std::string msg = what + " needs the '" + feature_name(bit) +
+                          "' feature, which is disabled in this build";
+        diag_throw(p, ec::kFeature, msg);
+    }
+
     [[noreturn]] void fail(const std::string& msg) const {
         const Token& x = cur();
         diag_throw(DiagPos{x.line, x.col}, ec::kSyntax,
@@ -534,6 +552,13 @@ private:
         s->kind = k; s->line = p.line; s->col = p.col;
         return s;
     }
+    // A Var node used as a TYPE NAME carrier (type lists, descriptor arrays).
+    static ExprPtr mk_var_name(const Token& t) {
+        auto e = mk(ExprKind::Var, DiagPos{t.line, t.col});
+        e->name = t.text;
+        return e;
+    }
+
     static ExprPtr binary(const char* op, ExprPtr a, ExprPtr b, DiagPos p) {
         auto e = mk(ExprKind::Binary, p);
         e->op = op; e->a = std::move(a); e->b = std::move(b);
@@ -747,8 +772,10 @@ private:
                              "(ignored)\n",
                              ann.text.c_str(), ann.line);
             if (ann.text == "entry") pending_entry_ = true;
-            if (ann.text == "templete" || ann.text == "template")
+            if (ann.text == "templete" || ann.text == "template") {
+                use_feature(FEAT_GEN, "@templete", DiagPos{ann.line, ann.col});
                 pending_template_ = true;
+            }
             if (ann.text == "edit") pending_edit_ = true;
             if (ann.text == "add")  pending_add_  = true;
             if (ann.text == "instantiate" && at(Tok::LParen)) {
@@ -801,11 +828,22 @@ private:
             for (;;) {
                 DiagPos pl = here();
                 JType pt = parse_type(false);
+                // `type[] ts`: the brackets come BEFORE the name, because the
+                // list has no length of its own (unlike `int a[3]`).
+                bool is_typelist = false;
+                if (pt == JType::Type && at(Tok::LBracket)) {
+                    take();
+                    expect(Tok::RBracket, "']' in a 'type[]' parameter");
+                    is_typelist = true;
+                    use_feature(FEAT_CIT, "type[] parameters",
+                                DiagPos{pl.line, pl.col});
+                }
                 const Token& pn = expect(Tok::Ident, "parameter name");
                 JParam jp;
                 jp.type = pt;
                 jp.name = pn.text;
                 jp.line = pl.line;
+                jp.is_typelist = is_typelist;
                 // Object parameters carry their class name too: without it a
                 // method body cannot resolve `x.field`.
                 if (pt == JType::Param || pt == JType::Obj)
@@ -886,6 +924,11 @@ private:
             for (const auto& tp : tparams_)
                 if (cur().text == tp) return true;
         }
+        // `type t = Point;` / `type[] ts = {...}`: the descriptor keyword is
+        // not a builtin token, so it is recognised by spelling.
+        if (at(Tok::Ident) && cur().text == "type")
+            return t_[p_ + 1].kind == Tok::Ident ||
+                   t_[p_ + 1].kind == Tok::LBracket;
         // `Point p` -- a class name used as a type.
         if (at(Tok::Ident) && t_[p_ + 1].kind == Tok::Ident) return true;
         return false;
@@ -985,6 +1028,16 @@ private:
         }
         if (at_type_start()) {
             JType ty = parse_type(false);
+            // `type[] ts`: a compile-time list of descriptors. Storage is
+            // unchanged -- `type` has none -- so the list lives in the
+            // compiler and the length comes from the initialiser. Tested
+            // BEFORE the C-style check below, because `type[]` has no length.
+            bool typelist_prefix = false;
+            if (ty == JType::Type && at(Tok::LBracket)) {
+                take();
+                expect(Tok::RBracket, "']' in 'type[]'");
+                typelist_prefix = true;
+            }
             // `int[3] a` is not the accepted form; the length goes after the
             // name, C style: `int a[3]`.
             if (at(Tok::LBracket))
@@ -994,6 +1047,36 @@ private:
             const std::string decl_type_name =
                 (ty == JType::Param || ty == JType::Obj) ? last_type_name_
                                                          : std::string();
+            if (typelist_prefix) {
+                if (at(Tok::LBracket))
+                    fail("'type[]' takes no length here: write 'type ts[3]' "
+                         "or leave it to the initialiser");
+                auto s = ms(StmtKind::VarDecl, line);
+                s->declared = JType::Type;
+                s->type_name = "type[]";
+                s->name = n.text;
+                s->array_len = -1;                 // length from the list
+                use_feature(FEAT_CIT, "type descriptors", DiagPos{line.line, 1});
+                if (eat(Tok::Assign)) {
+                    expect(Tok::LBrace, "'{' with the type list");
+                    if (!at(Tok::RBrace)) {
+                        for (;;) {
+                            // Each element is a TYPE NAME, never an expression.
+                            if (at(Tok::Ident))
+                                s->array_init.push_back(
+                                    mk_var_name(take()));
+                            else if (at_type_start())
+                                s->array_init.push_back(mk_var_name(take()));
+                            else
+                                fail("expected a type name in the type list");
+                            if (!eat(Tok::Comma)) break;
+                        }
+                    }
+                    expect(Tok::RBrace, "'}' after the type list");
+                }
+                expect(Tok::Semi, "';' after the type list declaration");
+                return s;
+            }
             int64_t array_len = 0;
             if (at(Tok::LBracket)) {
                 take();
@@ -1002,6 +1085,8 @@ private:
                 if (array_len <= 0) fail("array length must be positive");
                 expect(Tok::RBracket, "']' after the array length");
                 // `int a[3];`, `int a[3] = {};`, `int a[3] = {1,2,3};`
+                // `type ts[2] = {Point, int};` is the same shape with type
+                // names as elements: still compile-time only.
                 auto s = ms(StmtKind::VarDecl, line);
                 s->declared = ty;
                 s->type_name = decl_type_name;
@@ -1043,6 +1128,7 @@ private:
             // NAME, not an expression. cit keeps it as a descriptor handle; for
             // now only statically known names are accepted.
             if (ty == JType::Type) {
+                use_feature(FEAT_CIT, "type descriptors", DiagPos{line.line, 1});
                 if (at(Tok::Ident)) {
                     s->type_name = take().text;
                 } else {
@@ -1187,6 +1273,7 @@ private:
         }
         // `try { ... } catch (e) { ... again; / break; }`
         if (at(Tok::Ident) && cur().text == "try" && peek().kind == Tok::LBrace) {
+            use_feature(FEAT_TRY, "try/catch", DiagPos{line.line, 1});
             take();
             auto s = ms(StmtKind::Try, line);
             s->body = parse_block();
@@ -1575,6 +1662,19 @@ private:
                 const Token& cn = expect(Tok::Ident, "class name after 'new'");
                 auto e = mk(ExprKind::New, l);
                 e->name = cn.text;
+                // `new ts[2](...)`: build from descriptor 2 of the type list
+                // `ts`. Constant index only -- the choice is made at compile
+                // time, so no runtime descriptor table is needed.
+                if (at(Tok::LBracket)) {
+                    take();
+                    if (!at(Tok::IntLit))
+                        fail("'new t[i]' needs a constant descriptor index");
+                    e->new_indexed = true;
+                    e->ival = take().ival;
+                    expect(Tok::RBracket, "']' after the descriptor index");
+                    if (e->ival < 0)
+                        fail("descriptor index must not be negative");
+                }
                 expect(Tok::LParen, "'(' after the class name");
                 if (!at(Tok::RParen)) {
                     for (;;) {
@@ -1632,8 +1732,8 @@ private:
 
 } // namespace
 
-JModule parse_jms(const std::vector<Token>& toks) {
-    return Parser(toks).parse_module();
+JModule parse_jms(const std::vector<Token>& toks, uint32_t features) {
+    return Parser(toks, features).parse_module();
 }
 
 } // namespace jms

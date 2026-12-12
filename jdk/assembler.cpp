@@ -668,7 +668,10 @@ std::vector<uint8_t> build_image(const Program& p) {
                          | (p.data.empty() ? 0 : FLAG_DATA_SECTION)
                          | (p.change_sets.empty() ? 0 : FLAG_CHANGE_SETS)
                          | (p.runtime_slots.empty() ? 0 : FLAG_RUNTIME_SLOTS)
-                         | (p.meta_init == 0xFFFFFFFF ? 0 : FLAG_META_INIT);
+                         | (p.meta_init == 0xFFFFFFFF ? 0 : FLAG_META_INIT)
+                         // Always written, even when empty: "needs nothing" is
+                         // a fact worth stating, and it keeps dumps uniform.
+                         | FLAG_FEATURE_TABLE;
     h.content_hash       = 0;              // patched after the whole buffer is built
     put(&h, sizeof(h));
 
@@ -879,6 +882,14 @@ std::vector<uint8_t> build_image(const Program& p) {
             put_u32(static_cast<uint32_t>(d.size()));
             put(d.data(), d.size());
         }
+    }
+    // FLAG_FEATURE_TABLE: the subsystems this image NEEDS. Written as a mask
+    // plus its textual form, so a `dump` is readable and a linker can compare.
+    if (h.flags & FLAG_FEATURE_TABLE) {
+        const std::string text = feature_list(p.module.features);
+        put_u32(p.module.features);
+        put_u32(static_cast<uint32_t>(text.size()));
+        put(text.data(), text.size());
     }
     if (h.flags & FLAG_IMPORT_TABLE) {
         put_u32(static_cast<uint32_t>(p.imports.size()));

@@ -31,8 +31,85 @@ constexpr uint32_t FLAG_DATA_SECTION   = 0x800; // read-only data bytes (v6)
 constexpr uint32_t FLAG_CHANGE_SETS    = 0x1000; // $load/$unload slot writes
 constexpr uint32_t FLAG_RUNTIME_SLOTS  = 0x2000; // writable dispatch slots
 constexpr uint32_t FLAG_META_INIT      = 0x4000; // load-time label hook call
+constexpr uint32_t FLAG_FEATURE_TABLE  = 0x8000; // features the image REQUIRES
 constexpr uint8_t  HASH_FIELD_OFFSET = 0x20;
 constexpr uint8_t  HASH_FIELD_SIZE   = 0x08;
+
+// ---------------------------------------------------------------------------
+// Feature gates
+// ---------------------------------------------------------------------------
+// Every advanced subsystem can be switched off at build time:
+//
+//   jms build a.jms a.msrt --no-gc --no-try        (compiler side)
+//   g++ -DJMS_NO_GC ... jer/runtime.cpp            (runtime side)
+//
+// The compiler rejects any use of a disabled feature, and the image records
+// only the features it actually NEEDS — so a minimal runtime can refuse an
+// image honestly instead of failing at the first missing opcode.
+enum FeatureBits : uint32_t {
+    FEAT_GC  = 1u << 0,     // $Core::GC cold demotion
+    FEAT_TRY = 1u << 1,     // try / catch / again / break
+    FEAT_CIT = 1u << 2,     // `type` descriptors + `new t(...)`
+    FEAT_GEN = 1u << 3,     // @templete + monomorphisation
+    FEAT_FS  = 1u << 4,     // $Core::FS file layer
+    FEAT_FFI = 1u << 5,     // #extern / FFI bridge
+    FEAT_ALL = 0x3Fu,
+};
+
+struct FeatureName { uint32_t bit; const char* name; const char* what; };
+inline constexpr FeatureName kFeatureTable[] = {
+    {FEAT_GC,  "gc",  "$Core::GC (cold demotion to flash)"},
+    {FEAT_TRY, "try", "try / catch / again / break"},
+    {FEAT_CIT, "cit", "type descriptors and new t(...)"},
+    {FEAT_GEN, "gen", "@templete and monomorphisation"},
+    {FEAT_FS,  "fs",  "$Core::FS file layer"},
+    {FEAT_FFI, "ffi", "#extern / FFI bridge"},
+};
+
+inline const char* feature_name(uint32_t bit) {
+    for (const auto& f : kFeatureTable)
+        if (f.bit == bit) return f.name;
+    return "?";
+}
+inline uint32_t feature_bit(const std::string& name) {
+    for (const auto& f : kFeatureTable)
+        if (name == f.name) return f.bit;
+    return 0;
+}
+// "gc,try" — stable order, so images and diagnostics are comparable.
+inline std::string feature_list(uint32_t mask) {
+    std::string out;
+    for (const auto& f : kFeatureTable) {
+        if (!(mask & f.bit)) continue;
+        if (!out.empty()) out += ',';
+        out += f.name;
+    }
+    return out;
+}
+// What THIS runtime was built with. A subsystem compiled out is a feature the
+// host simply does not have; the loader rejects images that require it.
+inline constexpr uint32_t host_features() {
+    uint32_t m = 0;
+#ifndef JMS_NO_GC
+    m |= FEAT_GC;
+#endif
+#ifndef JMS_NO_TRY
+    m |= FEAT_TRY;
+#endif
+#ifndef JMS_NO_CIT
+    m |= FEAT_CIT;
+#endif
+#ifndef JMS_NO_GEN
+    m |= FEAT_GEN;
+#endif
+#ifndef JMS_NO_FS
+    m |= FEAT_FS;
+#endif
+#ifndef JMS_NO_FFI
+    m |= FEAT_FFI;
+#endif
+    return m;
+}
 
 // The loader rejects larger struct declarations and FfiRuntime::call uses a
 // fixed return buffer of exactly this size. Both sites must stay in sync.
@@ -436,6 +513,9 @@ struct ModuleDecl {
     uint32_t    requires_jms = MSRT_VERSION;
     std::string platform;              // "" = any host
     std::vector<std::string> deps;     // other modules this one needs
+    // Feature bits this image actually USES (FLAG_FEATURE_TABLE). The loader
+    // refuses an image whose required features the host was built without.
+    uint32_t    features = 0;
 };
 
 // A symbol this module calls but does not define. `virtual_index` is the

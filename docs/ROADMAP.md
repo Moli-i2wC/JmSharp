@@ -925,3 +925,101 @@ try(wundo) {
 | 9 | `list`/`map` 改用新内存（去掉固定 16） | 2、3 |
 
 **第 5 步可以立刻开工**：不依赖内存改造，纯 IR + 解释器，做完「出错不死」就是真的。
+
+---
+
+## 6.20 特性开关：`--features` / `-DJMS_NO_*`（2026-12-12 落地）
+
+> 核心主张：「**高级功能可以通过定义关闭**」。完整说明见 `docs/FEATURES.md`。
+
+### 6.20.1 两层开关
+
+| 层 | 手段 | 关掉之后 |
+|---|---|---|
+| 编译器 | `--no-gc` / `--features=none` | 源码里用到 → **编译期** E0700，带特性名 |
+| 运行时 | `-DJMS_NO_GC` 等宏 | 解释器里那段 `#ifndef` 包住，**不生成分支** |
+
+两层独立：带 GC 的编译器可以配一个不带 GC 的运行时，靠映像里的需求位对账。
+
+### 6.20.2 映像记录的是「需要」
+
+`FLAG_FEATURE_TABLE = 0x8000`，段内容是 `mask + 文本`（`gc,fs`）。
+只有**真正用到**的子系统才写进去：
+
+```
+$ jms dump build/x.msrt
+  features=-  host=gc,try,cit,gen,fs,ffi     # 这个程序一个高级特性都没用
+```
+
+加载时对账，缺了就**报名字**：
+
+```
+error: image requires feature(s) this runtime was built without: gc
+       (image needs: gc, host has: try,cit,gen,ffi)
+```
+
+而不是跑到一半遇到未知 opcode。
+
+### 6.20.3 已实测
+
+| 场景 | 结果 |
+|---|---|
+| `--no-cit` 编 `lang_cit.jms` | `E0700: type descriptors needs the 'cit' feature` |
+| `--no-gc` 编 `lang_gc.jms` | `E0700: $Core::GC needs the 'gc' feature` |
+| `--no-try` 编 `lang_try.jms` | `E0700: try/catch needs the 'try' feature` |
+| `--features=none` 编普通程序 | 通过，`features=-`，跑出 42 |
+| `-DJMS_NO_GC -DJMS_NO_FS` 的运行时跑普通程序 | 通过 |
+| 同一运行时跑 GC 程序 | 加载时拒绝，指名 `gc` |
+
+### 6.20.4 不受开关约束
+
+`alloc` / `mpit` / `str`、`$include`、`@edit` 钩子（其条件 `#ifdef` 是运行期判断）、
+变更分派（现阶段属 ABI）。清单与理由见 `docs/FEATURES.md` §6。
+
+---
+
+## 6.21 `type[]`：编译期类型列表（2026-12-12 落地）
+
+**`type` 的存储方式不变**：它仍然是编译期描述，不占寄存器、不占槽位、不进映像。
+数组也一样——`type[]` 是一张**名字表**，不是内存数组。
+
+```jms
+type[] kinds = {Point, Box};
+type   two[2] = {Point, Box};      // 显式长度也行
+
+Point p = new kinds[0](3, 4);      // 描述 0 -> Point
+str  n  = $Core::type::name(kinds[1]);
+```
+
+| 规则 | 实现 |
+|---|---|
+| 元素是类型名 | 不解析成表达式；每个名字必须能解析成类或内建类型 |
+| 下标必须常量 | `new t[i]` / `t[i]` 都拒非常量（没有运行时描述表） |
+| 越界 | 编译期报错并说明有几条 |
+| 内建类型 | 可以放进列表（`kind=2`），但不能 `new` |
+
+### 6.21.1 `type[]` 形参 = 按调用点特化
+
+```jms
+int sum_point(type[] kinds, int k) {
+    Point p = new kinds[0](k, k + 1);
+    return p.x + p.y;
+}
+int s = sum_point(kinds, 10);       // -> sum_point$tl$Point_Box
+```
+
+| 项 | 做法 |
+|---|---|
+| 调用点 | 实参必须是**类型列表变量**；生成实例名 `name$tl$Point_Box` |
+| 实例签名 | **去掉** `type[]` 参数（它没有运行期值），只留真实参数 |
+| 实例体 | `gen_func` 跳过该参数的寄存器绑定，把列表放进 `tlist` |
+| 原函数 | 保留一个**占位槽**（两条死指令），保证后续函数索引不变 |
+
+**为什么占位**：`FuncSig::index` 就是函数在映像里的位置，少发一个函数会让它之后的所有索引错位。
+占位是死代码，任何调用都会走特化体，所以不会被执行。
+
+### 6.21.2 没做的
+
+- 调用点写**字面**列表（`f({A, B})`）：现在只接受变量；
+- 单个 `type` 作参数/返回值（Q3）：那需要"编译期常量传播"，见 `docs/CIT.md`；
+- `type[]` 的迭代（`for (type t : kinds)`）：没有自然语义（元素不是值）。

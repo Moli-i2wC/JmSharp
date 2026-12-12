@@ -43,6 +43,7 @@
 | `E0502` | `ec::kDispatch` | `@root` / `@change` 分派 | `@change` 没有 `@root`、`tag(seq)` 越界 |
 | `E0601` | `ec::kConvert` | 显式数值转换 | `to_f64(true)`、对 `void` 值转换 |
 | `E0602` | `ec::kBuiltin` | 内建函数参数 | `alloc(0)`、`alloc` 传非常量 |
+| `E0700` | `ec::kFeature` | 特性在本构建中被关闭 | `--no-gc` 下调用 `$Core::GC`、`--no-try` 下写 `try`、`--no-cit` 下写 `type` |
 | `E0701` | `ec::kInternal` | 内部不变量 | 未展开的插值、未知 AST 种类、未解析标签 |
 
 ## 加码规则

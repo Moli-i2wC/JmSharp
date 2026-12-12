@@ -1,0 +1,26 @@
+// EXPECT 42
+// type[] 是**编译期名字表**：type 的存储方式不变，列表也不占内存。
+// 下标必须常量；`type[]` 形参按调用点的清单特化（sum_point$tl$Point_Box）。
+class Point { int x; int y; }
+class Box   { int v; }
+
+int sum_point(type[] kinds, int k) {
+    Point p = new kinds[0](k, k + 1);      // 用描述 0 造对象
+    return p.x + p.y;
+}
+
+int main() {
+    type[] kinds = {Point, Box};
+    Point p = new kinds[0](3, 4);
+    Box   b = new kinds[1](5);
+
+    str n0 = $Core::type::name(kinds[0]);   // "Point"
+    str n1 = $Core::type::name(kinds[1]);   // "Box"
+    int k0 = $Core::type::kind(kinds[0]);   // 1 = 类
+
+    int s = sum_point(kinds, 10);           // 21
+
+    // 3 + 4 + 5 + 5 + 3 + 1 + 21
+    if (p.x != 3 || b.v != 5 || len(n0) != 5 || k0 != 1) { return 1; }
+    return p.x + p.y + b.v + len(n0) + len(n1) + k0 + s;
+}

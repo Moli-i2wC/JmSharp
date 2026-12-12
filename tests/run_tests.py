@@ -804,13 +804,15 @@ def run_abi_check():
     io_img = invoke(["dump", str(BUILD / "lang_io.msrt")]).stdout
     if "STR_LIT" not in io_img:
         raise AssertionError("string literals are not using the data section: %s" % io_img)
-    if "flags=0xd80" not in io_img:
-        raise AssertionError("data/export sections missing from the header: %s" % io_img)
-    # v6: string literals live in the data section, referenced by offset.
-    io_img = invoke(["dump", str(BUILD / "lang_io.msrt")]).stdout
-    if "STR_LIT" not in io_img:
-        raise AssertionError("string literals are not using the data section: %s" % io_img)
-    if "flags=0xd80" not in io_img:
+    # The flags value grows with every new section (0x8000 is the feature
+    # table), so assert the BITS the check is about, not a frozen constant.
+    def _flags(text):
+        for line in text.splitlines():
+            if "flags=0x" in line:
+                return int(line.split("flags=0x")[1].split()[0], 16)
+        raise AssertionError("no flags line in the dump: %s" % text)
+    want = 0xd80        # FLAG_CHANGE_TABLE | SIG | MODULE | IMPORT | EXPORT | DATA
+    if _flags(io_img) & want != want:
         raise AssertionError("data/export sections missing from the header: %s" % io_img)
     print("  v4 sigs/exports/holes    OK  (holes + logic dictionary in image)")
     print("  v6 data section          OK  (STR_LIT offsets, no inline bytes)")
@@ -1034,6 +1036,66 @@ def run_inv1_platform_check():
     if info != again:
         raise AssertionError("INV-1: two translations produced different output")
     print("  %-24s OK  (C=8, deterministic descriptor)" % "INV-1 platform")
+    return 1
+
+
+def run_feature_gate_check():
+    """`--features` / `--no-X`: a disabled subsystem is a COMPILE error, and an
+    image that needs it is refused by a runtime built without it."""
+    src = BUILD / "_feat.jms"
+    msrt = BUILD / "_feat.msrt"
+    # One program touching gc, try and cit: all three must be refused when off.
+    src.write_text(
+        "class P { int a; }\n"
+        "int main() {\n"
+        "    type t = P;\n"
+        "    P p = new t(1);\n"
+        "    try { fail(3); } catch (e) { break; }\n"
+        "    int n = $Core::GC::ram_blocks();\n"
+        "    return p.a + n;\n"
+        "}\n", encoding="utf-8")
+    built = invoke(["build", str(src), str(msrt)], expect_ok=False)
+    if built.returncode != 0:
+        raise AssertionError("feature sample should compile with all features")
+    # Each gate rejects its own construct, by name.
+    for flag, needle in (("--no-gc", "'gc'"), ("--no-try", "'try'"),
+                         ("--no-cit", "'cit'")):
+        r = invoke(["build", str(src), str(msrt), flag], expect_ok=False)
+        if r.returncode == 0:
+            raise AssertionError("%s did not reject the sample" % flag)
+        if needle and needle not in (r.stdout + r.stderr).lower():
+            raise AssertionError("%s rejected without naming the feature://n%s"
+                                 % (flag, r.stdout + r.stderr))
+    # `gen` has its own sample: a template only exists where it is written.
+    tpl = BUILD / "_feat_gen.jms"
+    tpl.write_text(
+        "@templete\n"
+        "class V { mpit d; int n; int push(T v) { d[n] = v; n = n + 1; return n; } }"
+        " ~> [typename T];\n"
+        "int main() { V v = new V(alloc(2), 0); return v.push(7); }\n",
+        encoding="utf-8")
+    r = invoke(["build", str(tpl), str(BUILD / "_feat_gen.msrt"), "--no-gen"],
+               expect_ok=False)
+    if r.returncode == 0 or "'gen'" not in (r.stdout + r.stderr).lower():
+        raise AssertionError("--no-gen did not reject a template://n%s"
+                             % (r.stdout + r.stderr))
+    # A plain program compiles with everything off, and the image says so.
+    plain = BUILD / "_feat_plain.jms"
+    plain_msrt = BUILD / "_feat_plain.msrt"
+    plain.write_text("int main() { int a[2] = {1, 2}; return a[0] + a[1]; }\n",
+                     encoding="utf-8")
+    r = invoke(["build", str(plain), str(plain_msrt), "--features=none"],
+               expect_ok=False)
+    if r.returncode != 0:
+        raise AssertionError("a plain program must compile with no features://n%s"
+                             % (r.stdout + r.stderr))
+    d = invoke(["dump", str(plain_msrt)], expect_ok=False)
+    if "features=-" not in (d.stdout + d.stderr):
+        raise AssertionError("image should record no required features://n%s" % d.stdout)
+    r = invoke(["run", str(plain_msrt)], expect_ok=False)
+    if r.returncode != 0 or "result = 3" not in r.stdout:
+        raise AssertionError("plain image should run: %s" % (r.stdout + r.stderr))
+    print("  %-24s OK  (gc/try/cit gates + features=none)" % "feature gates")
     return 1
 
 
@@ -1294,7 +1356,8 @@ def main():
                + run_inv1_platform_check()
                + run_platform_rejection_check()
                + run_useffi_conformance_check()
-               + run_inline_call_check())
+               + run_inline_call_check()
+               + run_feature_gate_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

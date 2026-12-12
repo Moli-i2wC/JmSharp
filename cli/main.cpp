@@ -54,7 +54,9 @@ int usage(bool ok) {
        << "usage:\n"
        << "  jms build <input.jms|.msa> <out.msrt> compile .jms source or assemble .msa\n"
        << "  jms dump  <file.msrt>                  inspect a .msrt image\n"
+       << "  jms build <input.jms> <out.msrt> [--features=list] [--no-gc ...]\n"
        << "  jms run   <file.msrt> [--trace] [--engine=auto|native|template]\n"
+       << "            [--max-steps=N]\n"
        << "            [--platform=win64|sysv|arm64|riscv]\n"
        << "  jms native <file.msrt>                 show 3.7 tracks and code hashes\n"
        << "  jms stress <file.msrt> [--threads=N] [--iters=M]\n"
@@ -63,6 +65,38 @@ int usage(bool ok) {
        << "            [--json]                     in-process timing (no startup cost)\n"
        << "  jms selftest                           built-in end-to-end smoke test\n";
     return ok ? 0 : 1;
+}
+
+// `all` / `none` set the baseline; `-name` subtracts and `+name` adds on top of
+// a comma list. Anything unknown is an error, never a silent no-op: a typo like
+// `--no-fss` must not leave the feature on.
+static bool parse_feature_list(const std::string& spec, uint32_t& mask, bool* explicit_) {
+    if (explicit_) *explicit_ = true;
+    size_t i = 0;
+    while (i <= spec.size()) {
+        size_t comma = spec.find(',', i);
+        std::string tok = spec.substr(i, comma == std::string::npos ? std::string::npos
+                                                                   : comma - i);
+        while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
+        while (!tok.empty() && tok.back() == ' ') tok.pop_back();
+        if (!tok.empty()) {
+            if (tok == "all")       mask = FEAT_ALL;
+            else if (tok == "none") mask = 0;
+            else if (tok[0] == '-') {
+                const uint32_t b = feature_bit(tok.substr(1));
+                if (!b) return false;
+                mask &= ~b;
+            } else {
+                const uint32_t b = feature_bit(tok[0] == '+' ? tok.substr(1) : tok);
+                if (!b) return false;
+                if (tok[0] == '+') mask |= b;
+                else               mask = b;   // a bare name selects only itself
+            }
+        }
+        if (comma == std::string::npos) break;
+        i = comma + 1;
+    }
+    return true;
 }
 
 int cmd_build(int argc, char** argv) {
@@ -75,16 +109,36 @@ int cmd_build(int argc, char** argv) {
     // has no runnable entry.
     bool as_lib = false;
     uint32_t requires_jms = 0;
+    CompileOptions copts;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--lib") as_lib = true;
         else if (a.rfind("--requires-jms=", 0) == 0)
             requires_jms = static_cast<uint32_t>(std::stoul(a.substr(15)));
+        else if (a.rfind("--features=", 0) == 0) {
+            if (!parse_feature_list(a.substr(11), copts.features, &copts.features_explicit)) {
+                std::cerr << "error: unknown --features list '" << a.substr(11)
+                          << "' (use all, none, or gc,fs,...; '-name' subtracts)\n";
+                return 1;
+            }
+        } else if (a.rfind("--no-", 0) == 0) {
+            const uint32_t bit = feature_bit(a.substr(5));
+            if (!bit) {
+                std::cerr << "error: unknown feature '" << a.substr(5) << "'"
+                             " (gc, try, cit, gen, fs, ffi)\n";
+                return 1;
+            }
+            copts.features &= ~bit;
+            copts.features_explicit = true;
+        } else if (a.rfind("--", 0) == 0 && a != "--") {
+            std::cerr << "error: unknown build option '" << a << "'\n";
+            return 1;
+        }
     }
     JEnv env;
     std::string cls;
     Program p = (ext == ".jms")
-                    ? compile_jms(read_text(input), input, &env, &cls, as_lib)
+                    ? compile_jms(read_text(input), input, &env, &cls, as_lib, &copts)
                     : assemble(read_text(input));
     if (requires_jms) p.module.requires_jms = requires_jms;
     if (as_lib) {
@@ -111,7 +165,9 @@ int cmd_build(int argc, char** argv) {
               << " ffi_structs=" << p.ffi_structs.size()
               << " ffi_callbacks=" << p.ffi_callbacks.size()
               << " mono=" << p.template_instances.size()
-              << " hooks=" << p.hooks.size();
+              << " hooks=" << p.hooks.size()
+              << " features=" << (feature_list(p.module.features).empty()
+                                      ? "-" : feature_list(p.module.features));
     if (!p.template_instances.empty()) {
         // The instantiations this module already carries. A linker can hand
         // these bodies over and monomorphise only the unseen bindings.
@@ -389,6 +445,12 @@ int cmd_bench(int argc, char** argv) {
         if (a.rfind("--iters=", 0) == 0) { iters = std::atoi(a.c_str() + 8); continue; }
         if (a.rfind("--warmup=", 0) == 0) { warmup = std::atoi(a.c_str() + 9); continue; }
         if (a.rfind("--platform=", 0) == 0) { platform_name = a.substr(11); continue; }
+        if (a.rfind("--max-steps=", 0) == 0) {
+            const long long n = std::atoll(a.c_str() + 12);
+            if (n <= 0) { std::cerr << "--max-steps must be > 0\n"; return 1; }
+            opt.max_steps = static_cast<uint64_t>(n);
+            continue;
+        }
         if (a.rfind("--engine=", 0) == 0) {
             const std::string e = a.substr(9);
             if (e == "native")        opt.engine = Engine::NATIVE;
@@ -580,6 +642,13 @@ int cmd_run(int argc, char** argv) {
             else { std::cerr << "unknown engine: " << e << "\n"; return 1; }
         }
         else if (a.rfind("--entry=", 0) == 0) opt.entry = a.substr(8);
+        else if (a.rfind("--max-steps=", 0) == 0) {
+            // The default budget exists to catch runaway loops, not to cap
+            // honest work: a long batch job may legitimately need more.
+            const long long n = std::atoll(a.c_str() + 12);
+            if (n <= 0) { std::cerr << "--max-steps must be > 0\n"; return 1; }
+            opt.max_steps = static_cast<uint64_t>(n);
+        }
         else if (a == "--hooks") opt.show_hooks = true;
         else if (a.rfind("--define=", 0) == 0) {
             // `--define=___windows___=7`: pretend a runtime symbol has a value.

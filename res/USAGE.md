@@ -413,7 +413,61 @@ $Core::type::field_type(t, 0);      // "int"
 ```
 
 `type` **不需要实例化**（不像 `@templete`），但也不能参与运算：只能用于 `new` 和查信息。
-详见 `docs/CIT.md`。
+
+### 6.5.1 类型列表 `type[]`
+
+```jms
+type[] kinds = {Point, Box};        // 编译期名字表，不占内存
+Point p = new kinds[0](3, 4);       // 下标必须是常量
+str   n = $Core::type::name(kinds[1]);
+
+int sum(type[] kinds, int k) {      // 形参：按调用点的清单特化
+    Point q = new kinds[0](k, k);
+    return q.x;
+}
+```
+
+| 规则 | 说明 |
+|---|---|
+| 元素 | 类型名，不是表达式 |
+| 下标 | **必须是常量**（没有运行时描述表） |
+| 形参 | 调用点必须传类型列表变量，函数被特化成 `f$tl$Point_Box` |
+| 存储 | **没有**：不进栈、不进堆、不进映像 |
+
+详见 `docs/CIT.md` §4.2。
+
+## 6.6 特性开关：`--features` / `--no-X`
+
+高级子系统可以**在构建时关掉**：用到就报编译错误，运行时里那段代码也不生成。
+
+```bash
+jms build a.jms a.msrt --no-gc --no-try      # 关掉 GC 与异常
+jms build a.jms a.msrt --features=none       # 全关（最小运行时）
+jms build a.jms a.msrt --features=fs,ffi     # 只留这两个
+```
+
+| 特性 | 关掉后消失 |
+|---|---|
+| `gc` | `$Core::GC::*`、降级/载入 |
+| `try` | `try / catch / again / break` |
+| `cit` | `type`、`type[]`、`new t(...)`、`$Core::type::*` |
+| `gen` | `@templete` |
+| `fs` | `$Core::FS::*` |
+| `ffi` | `#extern` / FFI |
+
+映像只记录**真正用到**的特性，`jms dump` 能看到：
+
+```
+  features=cit  host=gc,try,cit,gen,fs,ffi
+```
+
+运行时也能裁剪（`-DJMS_NO_GC` 等），缺特性时**加载即拒绝**并指名：
+
+```
+error: image requires feature(s) this runtime was built without: gc
+```
+
+详见 `docs/FEATURES.md`。
 
 ## 7. 已知限制
 

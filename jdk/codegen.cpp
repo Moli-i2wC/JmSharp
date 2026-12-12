@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <cstring>
+#include <cctype>
 #include <map>
 #include <utility>
 
@@ -49,11 +50,18 @@ struct VarInfo {
     uint32_t slot = 0;
     bool     frame = false;
     size_t   array_len = 0;   // `int[3] a` -- 0 for a scalar
+    // `type[]` / `type ts[2]`: descriptors, no storage. The list lives here and
+    // in the specialisation key, never in a register or a pool block.
+    bool     is_typelist = false;
+    std::vector<std::string> tlist;
 };
 struct FuncSig {
     uint32_t index = 0;
     JType ret = JType::Void;
     std::vector<JType> params;
+    // Indices of `type[]` parameters. They are compile-time only, so a call
+    // site specialises the callee and the runtime signature drops them.
+    std::vector<uint8_t> tlist_params;
     bool is_extern = false;        // #extern: lowers to IR_FFI_CALL (10.1)
     bool is_import = false;        // $import: defined in another module
     uint32_t ffi_sym_index = 0;
@@ -75,6 +83,11 @@ public:
         // reference valid across a reallocation.
         for (size_t i = 0; i < m_.funcs.size(); ++i) {
             const JFunc& f = m_.funcs[i];   // the module never grows
+            // A function with a `type[]` parameter has no single body: it is
+            // generated once per call-site list. It still needs a slot, so the
+            // function indices of everything after it stay correct -- the stub
+            // is dead code that no call can reach.
+            if (has_typelist_param(f)) { emit_typelist_stub(f); continue; }
             gen_func(f);
         }
         // `@instantiate(...)`: bindings a library ships even without a call
@@ -106,6 +119,9 @@ public:
             cur_class_ = nullptr;
         }
         out_.entry_index = entry_;
+        // The image records what it NEEDS, not what was available: a program
+        // that never touches GC must stay loadable on a GC-less runtime.
+        out_.module.features = m_.features_used | used_features_;
         fold_identical_functions();
         build_sig_table();
         return std::move(out_);
@@ -130,6 +146,9 @@ private:
     std::vector<std::unique_ptr<JFunc>> lam_store_;   // owns lifted lambdas
     std::vector<std::unique_ptr<JClass>> synth_classes_;  // template records
     std::unordered_map<std::string, std::map<std::string, JType>> subst_;
+    // `type[]` bindings per specialisation: instance -> parameter -> list.
+    std::map<std::string, std::map<std::string, std::vector<std::string>>>
+        typelist_subst_;
     std::string fn_name_;             // function being generated
     std::unordered_map<std::string, const JClass*> classes_;
     std::string entry_name_;              // name of the chosen entry, if any
@@ -235,6 +254,75 @@ private:
         subst_[name] = bind;
         extra_.push_back(Extra{&tf, name, jt.name});
         return name;
+    }
+
+    // Mangle a descriptor so an instance name stays a stable identifier.
+    static std::string sanitize_type_name(const std::string& n) {
+        std::string o;
+        for (char c : n) o += (std::isalnum(static_cast<unsigned char>(c)) ? c : '_');
+        return o;
+    }
+
+    // The list bound to `param` inside instance `inst` (empty if unknown).
+    std::vector<std::string> typelist_binding(const std::string& inst,
+                                              const std::string& param) const {
+        auto it = typelist_subst_.find(inst);
+        if (it == typelist_subst_.end()) return {};
+        auto p = it->second.find(param);
+        return p == it->second.end() ? std::vector<std::string>{} : p->second;
+    }
+
+    // Specialise a callee for the concrete `type[]` arguments at this call
+    // site. The descriptors are compile-time only, so the instance signature
+    // keeps just the real parameters and the body reads the list from
+    // `typelist_subst_` (see gen_func).
+    FuncSig instantiate_typelist_call(const Expr& e, const FuncSig& base) {
+        if (base.is_extern || base.is_import)
+            err({e.line, e.col}, ec::kType,
+                "'" + e.name + "' is external; a type[] parameter has no ABI form");
+        if (base.index >= m_.funcs.size())
+            err({e.line, e.col}, ec::kInternal,
+                "type[] specialisation of '" + e.name + "' has no source body");
+        const JFunc& f = m_.funcs[base.index];
+        std::vector<std::vector<std::string>> lists;
+        std::string key = e.name + "$tl";
+        for (uint8_t pi : base.tlist_params) {
+            if (pi >= e.args.size())
+                err({e.line, e.col}, ec::kArgs,
+                    "missing type list for parameter " + std::to_string(pi + 1) +
+                    " of '" + e.name + "'");
+            const Expr& a = *e.args[pi];
+            if (a.kind != ExprKind::Var)
+                err({a.line, a.col}, ec::kType,
+                    "a type[] argument must be a type list variable, not an expression");
+            auto it = vars_.find(a.name);
+            if (it == vars_.end() || !it->second.is_typelist)
+                err({a.line, a.col}, ec::kType,
+                    "'" + a.name + "' is not a type[] list");
+            lists.push_back(it->second.tlist);
+            key += "$";
+            for (size_t j = 0; j < it->second.tlist.size(); ++j) {
+                if (j) key += "_";
+                key += sanitize_type_name(it->second.tlist[j]);
+            }
+        }
+        auto found = sigs_.find(key);
+        if (found != sigs_.end()) return found->second;
+
+        FuncSig sig;
+        sig.ret = f.ret;
+        sig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
+        size_t k = 0;
+        for (const auto& p : f.params) {
+            if (p.is_typelist) {
+                typelist_subst_[key][p.name] = lists[k++];
+                continue;
+            }
+            sig.params.push_back(p.type);
+        }
+        sigs_[key] = sig;
+        extra_.push_back(Extra{&f, key, std::string(), Function{}, false});
+        return sig;
     }
 
     // Call a method of a template record: bind `T` from the argument types
@@ -392,6 +480,7 @@ private:
     // method whose `T` appears only in its return type (`T get(int i)`) is
     // bound from this, because no argument carries it (ROADMAP G3).
     JType          expected_ = JType::Error;
+    uint32_t       used_features_ = 0;   // features this codegen actually used
 
     // Diagnostics carry a source position and a stable code (see jdk/diag.h
     // and docs/ERRORS.md). Expression/statement sites pass the node's own
@@ -403,6 +492,14 @@ private:
     [[noreturn]] static void err(size_t line, const char* code,
                                  const std::string& msg) {
         diag_throw(DiagPos{line, 1}, code, msg);
+    }
+    // A construct that needs a subsystem: mark it used, or refuse it when this
+    // build switched that subsystem off.
+    void use_feature(uint32_t bit, const std::string& what, DiagPos p) {
+        if (m_.features_allowed & bit) { used_features_ |= bit; return; }
+        err(p, ec::kFeature,
+            what + " needs the '" + feature_name(bit) +
+            "' feature, which is disabled in this build (--features=...)");
     }
     // A `str` IS a pool-backed address: the representation is the 64-bit mpit
     // value, so the two are interchangeable wherever a pool address is what
@@ -490,6 +587,14 @@ private:
     // guess. Template methods appear with `kHoles` and NO body: the image says
     // "this name exists, its types are symbolic, instantiate it".
     static uint8_t code_of(JType t) { return static_cast<uint8_t>(t); }
+
+    // The builtin type names a descriptor list may hold (`type[] ts =
+    // {int, Point};`). Classes are resolved through `class_of` instead.
+    static bool is_builtin_type_name(const std::string& n) {
+        return n == "int" || n == "bool" || n == "str" || n == "f64" ||
+               n == "double" || n == "f32" || n == "float" || n == "full" ||
+               n == "mpit";
+    }
 
     JType type_from_name(const std::string& n, const std::string& tmpl) const {
         if (n == "int")   return JType::Int;
@@ -583,7 +688,11 @@ private:
                             std::to_string(MAX_PARAMS) + " parameters");
             FuncSig s;
             s.index = i; s.ret = f.ret;
-            for (const auto& p : f.params) s.params.push_back(p.type);
+            for (size_t pi = 0; pi < f.params.size(); ++pi) {
+                s.params.push_back(f.params[pi].type);
+                if (f.params[pi].is_typelist)
+                    s.tlist_params.push_back(static_cast<uint8_t>(pi));
+            }
             sigs_[f.name] = std::move(s);
             if (f.change == JChangeKind::Root) root_by_name_[f.name] = i;
         }
@@ -1058,12 +1167,30 @@ private:
                 return {d, JType::Str};
             }
             case ExprKind::New: {
+                // `new ts[2](...)`: descriptor 2 of the type list `ts`. The
+                // index is a compile-time constant, so this resolves to a plain
+                // `new Class(...)` and needs no descriptor table.
+                std::string cls_name = e.name;
+                if (e.new_indexed) {
+                    use_feature(FEAT_CIT, "new on a type list", {e.line, e.col});
+                    auto tv = vars_.find(e.name);
+                    if (tv == vars_.end() || !tv->second.is_typelist)
+                        err({e.line, e.col}, ec::kType,
+                            "'new " + e.name + "[...]' needs a type[] list");
+                    const auto& list = tv->second.tlist;
+                    if (e.ival < 0 || static_cast<size_t>(e.ival) >= list.size())
+                        err({e.line, e.col}, ec::kType,
+                            "descriptor index " + std::to_string(e.ival) +
+                            " is out of range for '" + e.name + "' (" +
+                            std::to_string(list.size()) + " entries)");
+                    cls_name = list[static_cast<size_t>(e.ival)];
+                }
                 // `new t(...)` where `t` is a `type` value: resolve the class
                 // name the descriptor holds (statically, for now).
-                std::string cls_name = e.name;
                 if (!class_of(cls_name) && e.dispatch_seq < 0) {
                     auto tv = vars_.find(e.name);
                     if (tv != vars_.end() && tv->second.type == JType::Type) {
+                        use_feature(FEAT_CIT, "new on a type value", {e.line, e.col});
                         if (class_of(tv->second.cls))
                             cls_name = tv->second.cls;
                         else
@@ -1074,7 +1201,7 @@ private:
                 }
                 const JClass* c = class_of(cls_name);
                 if (!c) err({e.line, e.col}, ec::kUndecl,
-                            "unknown class '" + e.name + "'");
+                            "unknown class '" + cls_name + "'");
                 if (e.args.size() > c->fields.size())
                     err({e.line, e.col}, ec::kArgs,
                         "class '" + cls_name + "' has " +
@@ -1129,6 +1256,28 @@ private:
                 return call_with_this(fn, b.reg, e.args, e.line, base);
             }
             case ExprKind::Index: {
+                // `ts[1]` where `ts` is a type list: the result is a descriptor,
+                // not a value, so it folds at compile time and never touches a
+                // register. Only a constant index can name a type.
+                if (e.a && e.a->kind == ExprKind::Var) {
+                    auto tl = vars_.find(e.a->name);
+                    if (tl != vars_.end() && tl->second.is_typelist) {
+                        if (e.b->kind != ExprKind::IntLit)
+                            err({e.b->line, e.b->col}, ec::kType,
+                                "a type list needs a constant index (there is no "
+                                "runtime descriptor table)");
+                        const auto& list = tl->second.tlist;
+                        if (e.b->ival < 0 || static_cast<size_t>(e.b->ival) >= list.size())
+                            err({e.line, e.col}, ec::kType,
+                                "descriptor index " + std::to_string(e.b->ival) +
+                                " is out of range for '" + e.a->name + "' (" +
+                                std::to_string(list.size()) + " entries)");
+                        Val t;
+                        t.type = JType::Type;
+                        t.cls = list[static_cast<size_t>(e.b->ival)];
+                        return t;
+                    }
+                }
                 Val a = eval(*e.a, base);
                 require_type(a.type, JType::Mpit, {e.line, e.col}, "index base");
                 int d = temp(e.line);
@@ -2230,6 +2379,7 @@ private:
         // One-arg ops ask about the type itself; field_x(t, i) asks about one
         // field, with the index a compile-time constant.
         if (e.name.rfind("$Core::type::", 0) == 0) {
+            use_feature(FEAT_CIT, "$Core::type", {e.line, e.col});
             const std::string op = e.name.substr(13);
             const bool field_op = (op == "field_name" || op == "field_type");
             const size_t want = field_op ? 2 : 1;
@@ -2287,6 +2437,7 @@ private:
         // `$Core::FS::op(...)`: file access. The runtime picks the backend
         // (real disk or in-process fallback) on first use.
         if (e.name.rfind("$Core::FS::", 0) == 0) {
+            use_feature(FEAT_FS, "$Core::FS", {e.line, e.col});
             static const std::map<std::string, int64_t> ops = {
                 {"kind", 0}, {"write", 1}, {"read", 2},
                 {"exists", 3}, {"remove", 4}};
@@ -2317,6 +2468,7 @@ private:
         }
         // `$Core::GC::op(...)`: one service instruction, imm = sub-op.
         if (e.name.rfind("$Core::GC::", 0) == 0) {
+            use_feature(FEAT_GC, "$Core::GC", {e.line, e.col});
             static const std::map<std::string, int64_t> ops = {
                 {"track", 0},      {"untrack", 1},  {"pin", 2},   {"unpin", 3},
                 {"demote", 4},     {"collect", 5},  {"ram_blocks", 6},
@@ -2671,11 +2823,33 @@ private:
             }
             err({e.line, e.col}, ec::kCall, "unknown function '" + e.name + "'");
         }
-        const FuncSig& sig = it->second;
-        if (e.args.size() != sig.params.size())
+        const FuncSig& base_sig = it->second;
+        if (e.args.size() != base_sig.params.size())
             err({e.line, e.col}, ec::kDecl, "function '" + e.name + "' expects " +
-                        std::to_string(sig.params.size()) + " arguments, got " +
+                        std::to_string(base_sig.params.size()) + " arguments, got " +
                         std::to_string(e.args.size()));
+        // A `type[]` parameter has no runtime value: the call site specialises
+        // the callee with the concrete list, and the instance signature carries
+        // only the real arguments.
+        FuncSig spec;
+        const FuncSig* sigp = &base_sig;
+        if (!base_sig.tlist_params.empty()) {
+            spec = instantiate_typelist_call(e, base_sig);
+            sigp = &spec;
+        }
+        const FuncSig& sig = *sigp;
+        // Positions of the arguments that actually reach the callee.
+        std::vector<size_t> argv;
+        argv.reserve(e.args.size());
+        for (size_t i = 0; i < base_sig.params.size(); ++i) {
+            if (base_sig.params[i] == JType::Type) continue;
+            argv.push_back(i);
+        }
+        if (argv.size() != sig.params.size())
+            err({e.line, e.col}, ec::kInternal,
+                "specialised call to '" + e.name + "' expects " +
+                std::to_string(sig.params.size()) + " runtime arguments, the call " +
+                "site supplies " + std::to_string(argv.size()));
         // Arguments are evaluated one at a time into the SAME register window
         // and parked in frame slots, then reloaded into r0..r(n-1). This keeps
         // a nested call from clobbering live temporaries. A `full` argument is
@@ -2688,31 +2862,32 @@ private:
                         std::to_string(REG_BUDGET));
         uint32_t parked = slots(arg_regs);
         uint32_t off = 0;
-        for (size_t i = 0; i < e.args.size(); ++i) {
+        for (size_t k = 0; k < argv.size(); ++k) {
+            const size_t i = argv[k];
             Val v = eval(*e.args[i], base);
             // The ABI only sees 64-bit words, so an mpit may be handed to an
             // extern that declares i64. It stays an error everywhere else.
             if (!(sig.is_extern && v.type == JType::Mpit &&
-                  sig.params[i] == JType::Int))
-                v = coerce(v, sig.params[i], {e.args[i]->line, e.args[i]->col},
-                           "argument " + std::to_string(i + 1) + " of '" + e.name + "'");
+                  sig.params[k] == JType::Int))
+                v = coerce(v, sig.params[k], {e.args[i]->line, e.args[i]->col},
+                           "argument " + std::to_string(k + 1) + " of '" + e.name + "'");
             else
                 v.type = JType::Int;
             emit(make_inst(IR_SPILL, 0, R(v.reg), 0,
                            static_cast<int64_t>(parked + off)));
-            if (sig.params[i] == JType::Full)
+            if (sig.params[k] == JType::Full)
                 emit(make_inst(IR_SPILL, 0, R(v.reg + 1), 0,
                                static_cast<int64_t>(parked + off + 1)));
-            off += (sig.params[i] == JType::Full ? 2u : 1u);
+            off += (sig.params[k] == JType::Full ? 2u : 1u);
         }
         off = 0;
-        for (size_t i = 0; i < e.args.size(); ++i) {
+        for (size_t k = 0; k < argv.size(); ++k) {
             emit(make_inst(IR_RELOAD, R(static_cast<int>(off)), 0, 0,
                            static_cast<int64_t>(parked + off)));
-            if (sig.params[i] == JType::Full)
+            if (sig.params[k] == JType::Full)
                 emit(make_inst(IR_RELOAD, R(static_cast<int>(off + 1)), 0, 0,
                                static_cast<int64_t>(parked + off + 1)));
-            off += (sig.params[i] == JType::Full ? 2u : 1u);
+            off += (sig.params[k] == JType::Full ? 2u : 1u);
         }
         int d = base;
         if (e.dispatch_seq >= 0) {
@@ -2830,6 +3005,38 @@ private:
                                 "' in this scope");
                 const JType decl = resolve_param(s.declared, s.type_name,
                                                  fn_name_, s.line);
+                // `type[] ts = {...}` / `type ts[2] = {...}`: a compile-time
+                // list of descriptors. Storage is unchanged -- `type` still has
+                // none -- so this declares a name, not a slot.
+                if (decl == JType::Type && s.array_len != 0) {
+                    std::vector<std::string> list;
+                    for (const auto& el : s.array_init) {
+                        if (el->kind != ExprKind::Var)
+                            err({el->line, el->col}, ec::kType,
+                                "a type list holds type names, not expressions");
+                        if (!class_of(el->name) && !is_builtin_type_name(el->name))
+                            err({el->line, el->col}, ec::kUndecl,
+                                "unknown type '" + el->name +
+                                "' in the type list of '" + s.name + "'");
+                        list.push_back(el->name);
+                    }
+                    if (s.array_len > 0 &&
+                        static_cast<size_t>(s.array_len) != list.size())
+                        err({s.line, s.col}, ec::kType,
+                            "type list '" + s.name + "' declares " +
+                            std::to_string(s.array_len) + " entries but lists " +
+                            std::to_string(list.size()));
+                    if (list.empty())
+                        err({s.line, s.col}, ec::kType,
+                            "type list '" + s.name + "' is empty");
+                    VarInfo tv;
+                    tv.type = JType::Type;
+                    tv.cls = "type[]";
+                    tv.is_typelist = true;
+                    tv.tlist = std::move(list);
+                    vars_[s.name] = std::move(tv);
+                    break;
+                }
                 // `int[3] pos = {1,2,3};` -- one pool block plus one STORE per
                 // element; the variable itself is the block handle (mpit), so
                 // the existing `pos[i]` path works unchanged.
@@ -3651,6 +3858,21 @@ private:
         return false;
     }
 
+    static bool has_typelist_param(const JFunc& f) {
+        for (const auto& p : f.params)
+            if (p.is_typelist) return true;
+        return false;
+    }
+
+    // One slot for a function that only exists as specialisations.
+    void emit_typelist_stub(const JFunc& f) {
+        Function fn;
+        fn.name = f.name;
+        fn.insts.push_back(make_inst(IR_MOV_IMM, R(0), 0, 0, 0));
+        fn.insts.push_back(make_inst(IR_RET, R(0), 0, 0, 0));
+        out_.functions.push_back(std::move(fn));
+    }
+
     void gen_func(const JFunc& f, const std::string& as_name = std::string()) {
         fn_name_ = as_name.empty() ? f.name : as_name;
         Function fn;
@@ -3678,6 +3900,18 @@ private:
             arg_reg = 1;
         }
         for (size_t i = 0; i < f.params.size(); ++i) {
+            // A `type[]` parameter is a descriptor list: it has no runtime
+            // value and takes no argument register. The specialisation name
+            // carries the list, and the body reads it from `tlist`.
+            if (f.params[i].is_typelist) {
+                VarInfo tv;
+                tv.type = JType::Type;
+                tv.is_typelist = true;
+                tv.cls = "type[]";
+                tv.tlist = typelist_binding(fn_name_, f.params[i].name);
+                vars_[f.params[i].name] = tv;
+                continue;
+            }
             // A monomorphised instance sees its parameter types bound.
             const JType ptype = resolve_param(f.params[i].type,
                                               f.params[i].type_name,
@@ -3846,7 +4080,9 @@ void collect_include_text(const std::string& source, const std::string& file,
 } // namespace
 
 Program compile_jms(const std::string& source, const std::string& file,
-                    JEnv* env_out, std::string* class_out, bool library) {
+                    JEnv* env_out, std::string* class_out, bool library,
+                    const CompileOptions* opts) {
+    const uint32_t features_allowed = opts ? opts->features : FEAT_ALL;
     // `$include <lib.msh>` is expanded before anything else; the libraries are
     // appended after the program text (declaration order is irrelevant).
     std::vector<std::string> libs;
@@ -3863,7 +4099,19 @@ Program compile_jms(const std::string& source, const std::string& file,
     JDecls decls;
     const std::string body = strip_jms_directives(merged, decls);
     std::vector<Token> toks = lex_jms(body);
-    JModule module = parse_jms(toks);
+    JModule module = parse_jms(toks, features_allowed);
+    // `#extern` / FFI declarations: the bridge is a feature like any other.
+    const bool has_ffi_decls =
+        !decls.externs.empty() || !decls.syms.empty() ||
+        !decls.fields.empty() || !decls.structs.empty() ||
+        !decls.callbacks.empty();
+    if (has_ffi_decls) {
+        if (!(features_allowed & FEAT_FFI))
+            throw JmsError(
+                "#extern / FFI needs the 'ffi' feature, which is disabled in "
+                "this build (--features=...)");
+        module.features_used |= FEAT_FFI;
+    }
     // Library mode is known before code generation: it decides whether an entry
     // point is required at all.
     module.library_mode = library;

@@ -63,6 +63,7 @@ struct LoadedMsrt {
     std::vector<SigDecl>           sigs;       // v4
     std::vector<LogicDecl>         logic;      // v4
     ModuleDecl                     module;     // v5
+    std::string                    feature_text; // human form of module.features
     std::vector<ExportEntry>       exports;    // v6 export directory
     std::vector<ChangeSetSpec>     change_sets; // v6 $load/$unload
     uint32_t                       meta_init = 0xFFFFFFFF;  // v6 label hook

@@ -46,6 +46,7 @@ inline constexpr const char* kDir      = "E0501";   // # directive / FFI declara
 inline constexpr const char* kDispatch = "E0502";   // @root / @change dispatch
 inline constexpr const char* kConvert  = "E0601";   // to_int / to_f64 / ...
 inline constexpr const char* kBuiltin  = "E0602";   // alloc and other builtins
+inline constexpr const char* kFeature  = "E0700";   // feature disabled in this build
 inline constexpr const char* kInternal = "E0701";   // internal invariant
 }  // namespace ec
 
