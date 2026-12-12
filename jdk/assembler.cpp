@@ -673,7 +673,8 @@ std::vector<uint8_t> build_image(const Program& p) {
                          // Always written, even when empty: "needs nothing" is
                          // a fact worth stating, and it keeps dumps uniform.
                          | FLAG_FEATURE_TABLE
-                         | (p.classes.empty() ? 0 : FLAG_CLASS_LAYOUT);
+                         | (p.classes.empty() ? 0 : FLAG_CLASS_LAYOUT)
+                         | (p.origins.empty() ? 0 : FLAG_ORIGIN_TABLE);
     h.content_hash       = 0;              // patched after the whole buffer is built
     put(&h, sizeof(h));
 
@@ -899,6 +900,17 @@ std::vector<uint8_t> build_image(const Program& p) {
     // what a field offset means.
     if (h.flags & FLAG_CLASS_LAYOUT)
         put_u32(class_layout_hash(p.classes));
+    // FLAG_ORIGIN_TABLE: "IR + package name". Each IRInst carries a u16 origin
+    // id in reserved[0..1]; this table maps the id to the qualified name and
+    // line the programmer actually wrote.
+    if (h.flags & FLAG_ORIGIN_TABLE) {
+        put_u32(static_cast<uint32_t>(p.origins.size()));
+        for (const auto& o : p.origins) {
+            put_u32(static_cast<uint32_t>(o.name.size()));
+            put_u32(o.line);
+            put(o.name.data(), o.name.size());
+        }
+    }
     if (h.flags & FLAG_IMPORT_TABLE) {
         put_u32(static_cast<uint32_t>(p.imports.size()));
         for (const auto& im : p.imports) {

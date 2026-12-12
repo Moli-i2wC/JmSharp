@@ -344,7 +344,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
                     FLAG_HOOK_TABLE | FLAG_SIG_TABLE | FLAG_MODULE_TABLE |
                     FLAG_IMPORT_TABLE | FLAG_EXPORT_TABLE | FLAG_DATA_SECTION |
                     FLAG_CHANGE_SETS | FLAG_RUNTIME_SLOTS | FLAG_META_INIT |
-                    FLAG_FEATURE_TABLE | FLAG_CLASS_LAYOUT))
+                    FLAG_FEATURE_TABLE | FLAG_CLASS_LAYOUT | FLAG_ORIGIN_TABLE))
         fk(EK_INTERNAL, "unknown header flags");
     if (h.func_count > 4096 || h.placeholder_count > 65536 || h.abi_count > 1024)
         fk(EK_INTERNAL, "implausible section count");
@@ -667,6 +667,17 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
         m.class_layout_hash = take_u32("class layout hash");
         m.has_class_layout = true;
     }
+    if (h.flags & FLAG_ORIGIN_TABLE) {
+        const uint32_t n = take_u32("origin count");
+        if (n > 70000) fk(EK_INTERNAL, "implausible origin count");
+        for (uint32_t i = 0; i < n; ++i) {
+            Origin o;
+            const uint32_t nl = take_u32("origin name length");
+            o.line = take_u32("origin line");
+            o.name = take_string(nl, "origin name");
+            m.origins.push_back(std::move(o));
+        }
+    }
     if (h.flags & FLAG_IMPORT_TABLE) {
         const uint32_t n = take_u32("import count");
         if (n > 65536) fk(EK_INTERNAL, "implausible import table");
@@ -784,6 +795,12 @@ std::string dump_msrt(const LoadedMsrt& m) {
            << "  host=" << feature_list(host_features()) << "\n";
     // Class descriptions live in the bundle, not in the image; when the loader
     // was handed them, a dump shows the layout a field offset refers to.
+    if (!m.origins.empty()) {
+        os << "  origins=" << m.origins.size() << "\n";
+        for (size_t i = 0; i < m.origins.size(); ++i)
+            os << "    [" << (i + 1) << "] " << m.origins[i].name
+               << ":" << m.origins[i].line << "\n";
+    }
     if (!m.classes.empty() || m.has_class_layout) {
         os << "  classes=" << m.classes.size();
         if (m.has_class_layout)
@@ -891,6 +908,10 @@ std::string dump_msrt(const LoadedMsrt& m) {
                << " imm=" << in.imm;
             // Comparison relation / STR_FMT format kind live in flags.
             if (in.flags) os << " f=" << static_cast<int>(in.flags);
+            // origin id ("IR + package name")
+            const uint32_t oid = static_cast<uint32_t>(in.reserved[0]) |
+                                 (static_cast<uint32_t>(in.reserved[1]) << 8);
+            if (oid) os << " o=" << oid;
             os << "\n";
         }
     }
@@ -1449,6 +1470,20 @@ void Interpreter::finish_frame(int64_t value) {
     ++caller.pc;   // step over the CALL / DISPATCH instruction
 }
 
+// "name:line" for the instruction at (func, pc), or "" when the image carries
+// no origin table or this instruction has no origin.
+std::string Interpreter::origin_text(uint32_t func, uint32_t pc) const {
+    if (func >= m_.functions.size()) return {};
+    const LoadedFunction& fn = m_.functions[func];
+    if (pc >= fn.insts.size()) return {};
+    const IRInst& in = fn.insts[pc];
+    const uint32_t id = static_cast<uint32_t>(in.reserved[0]) |
+                        (static_cast<uint32_t>(in.reserved[1]) << 8);
+    if (id == 0 || id > m_.origins.size()) return {};
+    const Origin& o = m_.origins[id - 1];
+    return o.name + ":" + std::to_string(o.line);
+}
+
 void Interpreter::trace(const Frame& f, const IRInst& in) {
     std::ostringstream os;
     os << "[" << f.func_index << ":" << f.pc << "] "
@@ -1496,9 +1531,21 @@ RunResult Interpreter::run_loop(uint32_t start_func,
                 if (step_once() == StepOutcome::DONE) return result_;
             }
         } catch (const JmsError& e) {
+            // Where were we? Snapshot BEFORE unwinding: handle_error pops
+            // frames, so the failing frame is gone by the time we rethrow.
+            const uint32_t at_func =
+                frames_.empty() ? 0u : frames_.back().func_index;
+            const uint32_t at_pc = frames_.empty() ? 0u : frames_.back().pc;
             // Fatal errors bypass every handler (pool exhaustion, step budget,
             // internal faults). Everything else unwinds to the nearest `try`.
-            if (e.fatal || !handle_error(e.code, e.kind)) throw;
+            if (e.fatal || !handle_error(e.code, e.kind)) {
+                // Unhandled: report "IR + package name", so the message names
+                // the `$Core::*` entry rather than only a byte offset.
+                const std::string where = origin_text(at_func, at_pc);
+                if (where.empty()) throw;
+                throw JmsError(std::string(e.what()) + "\n  at " + where,
+                               e.code, e.fatal, e.kind);
+            }
         }
     }
 }

@@ -1222,3 +1222,48 @@ try { risky(); } catch (e) { again; }          // 只回滚分配（默认）
 
 `examples/lang_wundo.jms`（EXPECT 7）：第一次失败把 `b.v` 改成 999，`again(wundo)`
 后必须读回 7。94 examples + 87 guards 全绿。
+
+
+---
+
+## 6.27 `valt` 与「IR + 包名」（2026-12-12 落地）
+
+### 6.27.1 `mpit` 退出类型系统
+
+| 项 | 变化 |
+|---|---|
+| 值类型 | `valt`（value type）：块句柄 / int64 槽数组 |
+| `mpit` | **不是关键字**，是运行时内核（JER）的内存管理器名；`int mpit = 5;` 合法 |
+| 内存操作 | `$Core::mpit::alloc` / `free` / `alen`（裸名仍可用） |
+| 误用 | `mpit a` → "'mpit' 是运行时内核的内存管理器（JER），类型请写 valt" |
+
+`JType::Mpit` 内部改名为 `JType::Valt`；示例/库/文档 100+ 处同步。
+
+### 6.27.2 `$Core` 是 `$` 系列标识符
+
+`$Core` 下的条目只有两种归宿：**编译器折叠成值**（`$Core::err::*`）或
+**JER 执行**（`$Core::mpit::*` / `$Core::GC::*`）。解析器保留完整限定名，
+所以诊断自带包信息：
+
+```
+error[E0201]: $Core::mpit::alen expects valt, got int
+error[E0002]: unknown operation '$Core::mpit::aloc' (alloc, free, alen)
+```
+
+### 6.27.3 编译产物 = IR + 包名
+
+- `IRInst.reserved[0..1]` 存 u16 来源 id（指令仍是 16 字节）；
+- 映像新增 `FLAG_ORIGIN_TABLE` 段：id → `{全限定名, 行号}`；
+- codegen 的 `OriginScope` + `emit()` 自动打标；
+- JER 重新包装未捕获错误：
+
+```
+error: free on an invalid or already-freed handle
+  at $Core::mpit::free:5
+```
+
+`dump` 显示 `origins=3` / `[1] $Core::mpit::alloc:2` / 指令行尾 `o=1`。
+
+### 6.27.4 验证
+
+95 examples + 88 guards（新增 `origin table`）；res ALL EXAMPLES OK。

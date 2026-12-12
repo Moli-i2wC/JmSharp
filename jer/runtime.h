@@ -64,6 +64,9 @@ struct LoadedMsrt {
     std::vector<LogicDecl>         logic;      // v4
     ModuleDecl                     module;     // v5
     std::string                    feature_text; // human form of module.features
+    // "IR + package name": origin id -> qualified name / line, read from the
+    // image's origin table (FLAG_ORIGIN_TABLE). Index 0 means "no origin".
+    std::vector<Origin>            origins;
     // Class descriptions: never read from the IR file (it does not carry
     // them), always attached from the bundle's `classes/*.cls`.
     std::vector<ClassDesc>         classes;
@@ -380,7 +383,10 @@ private:
     std::string       last_error_;  // service-stub error text (3.3)
     uint64_t          service_steps_total_ = 0;
 
-    bool handle_error(int64_t code, int64_t kind);   // unwind to the nearest handler
+    // Unwind to the nearest handler; false when the error escapes the program.
+    bool handle_error(int64_t code, int64_t kind);
+    // "name:line" of the instruction at (func, pc), or "" when unknown.
+    std::string origin_text(uint32_t func, uint32_t pc) const;
     // Kind of the most recent system fault. `catch (e)` sees one negative code
     // for every fault, so `err_kind(e)` reads this back to tell them apart.
     int64_t err_kind_ = EK_NONE;

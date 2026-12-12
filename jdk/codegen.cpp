@@ -489,6 +489,27 @@ private:
 
     struct TryCtx { size_t exit_label; size_t loop_depth; };
     std::vector<TryCtx> tries_;
+    // Origin table (`out_.origins`) + the id currently being emitted.
+    uint16_t cur_origin_ = 0;
+    uint16_t add_origin(const std::string& name, size_t line) {
+        // Ids start at 1; 0 means "no origin". Deduplicate identical pairs so
+        // a `$Core::mpit::alloc` in a loop contributes one table entry.
+        for (size_t i = 0; i < out_.origins.size(); ++i)
+            if (out_.origins[i].line == line && out_.origins[i].name == name)
+                return static_cast<uint16_t>(i + 1);
+        if (out_.origins.size() >= 0xFFFE) return 0;
+        out_.origins.push_back(Origin{name, static_cast<uint32_t>(line)});
+        return static_cast<uint16_t>(out_.origins.size());
+    }
+    // RAII: set the origin for a region, restore the previous one on exit.
+    struct OriginScope {
+        Codegen* g;
+        uint16_t prev;
+        OriginScope(Codegen* gen, uint16_t id) : g(gen), prev(gen->cur_origin_) {
+            g->cur_origin_ = id;
+        }
+        ~OriginScope() { g->cur_origin_ = prev; }
+    };
     std::vector<Fixup>  fixups_;
     JType          ret_type_ = JType::Void;
     // The type the surrounding context EXPECTS a value to have. A generic
@@ -918,7 +939,15 @@ private:
     }
 
     // ---- emission helpers ----
-    void emit(IRInst i) { fn_->insts.push_back(i); }
+    // Every instruction carries the package entry it came from (0 = none),
+    // packed into IRInst::reserved[0..1]. That is the "IR + package name"
+    // contract: the image stays a flat instruction stream, and a runtime fault
+    // can still say which `$Core::*` entry it happened in.
+    void emit(IRInst i) {
+        i.reserved[0] = static_cast<uint8_t>(cur_origin_ & 0xFF);
+        i.reserved[1] = static_cast<uint8_t>((cur_origin_ >> 8) & 0xFF);
+        fn_->insts.push_back(i);
+    }
     uint32_t here() const { return static_cast<uint32_t>(fn_->insts.size()); }
 
     size_t new_label() { labels_.push_back(Label{}); return labels_.size() - 1; }
@@ -2661,6 +2690,8 @@ private:
         // Size is a compile-time fact (the IR POOL_ALLOC immediate).
         if (e.dispatch_seq < 0 &&
             (e.name == "alloc" || e.name == "$Core::mpit::alloc")) {
+            // Tag every instruction here with the package entry that made it.
+            OriginScope os(this, add_origin(e.name, e.line));
             if (e.args.size() != 1)
                 err({e.line, e.col}, ec::kBuiltin, e.name + " expects one element count");
             // A literal keeps the size in the instruction (fast path, no
@@ -2785,6 +2816,7 @@ private:
         // caller's job, and until now the language had no way to say it.
         if (e.dispatch_seq < 0 &&
             (e.name == "free" || e.name == "$Core::mpit::free")) {
+            OriginScope os(this, add_origin(e.name, e.line));
             if (e.args.size() != 1)
                 err({e.line, e.col}, ec::kArgs, e.name + " expects 1 argument");
             Val v = eval(*e.args[0], base);
@@ -2834,6 +2866,7 @@ private:
         }
         if (e.dispatch_seq < 0 &&
             (e.name == "alen" || e.name == "$Core::mpit::alen")) {
+            OriginScope os(this, add_origin(e.name, e.line));
             if (e.args.size() != 1)
                 err({e.line, e.col}, ec::kArgs, e.name + " expects 1 argument");
             Val v = eval(*e.args[0], base);

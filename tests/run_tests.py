@@ -1042,6 +1042,36 @@ def run_inv1_platform_check():
     return 1
 
 
+def run_origin_check():
+    """`IR + package name`: an unhandled fault names the `$Core::*` entry.
+
+    The image carries an origin table (FLAG_ORIGIN_TABLE) and each instruction
+    a u16 origin id in reserved[0..1]; the JER turns that into
+    "at $Core::mpit::free:<line>" on the error it reports."""
+    src = BUILD / "_origin.jms"
+    src.write_text(
+        "int main() {\n"
+        "    valt a = $Core::mpit::alloc(4);\n"
+        "    $Core::mpit::free(a);\n"
+        "    $Core::mpit::free(a);   // double free: unhandled, must name the entry\n"
+        "    return 0;\n"
+        "}\n", encoding="utf-8")
+    img = BUILD / "_origin.msrt"
+    invoke(["-build", str(src), str(img)])
+    r = invoke(["-run", str(img)], expect_ok=False)
+    text = r.stdout + r.stderr
+    if r.returncode == 0:
+        raise AssertionError("double free was accepted")
+    if "at $Core::mpit::free:" not in text:
+        raise AssertionError("error lacks the package name://n%s" % text)
+    # The table is in the image, not only in the compiler.
+    d = invoke(["dump", str(img)]).stdout
+    if "origins=" not in d or "$Core::mpit::alloc" not in d:
+        raise AssertionError("image carries no origin table://n%s" % d)
+    print("  %-24s OK  (IR + package name)" % "origin table")
+    return 1
+
+
 def run_bundle_check():
     """Multi-file output: `.ir` + `classes/*.cls` in a folder, packable to .irp.
 
@@ -1473,7 +1503,8 @@ def main():
                + run_useffi_conformance_check()
                + run_inline_call_check()
                + run_feature_gate_check()
-               + run_bundle_check())
+               + run_bundle_check()
+               + run_origin_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

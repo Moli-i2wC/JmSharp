@@ -104,6 +104,27 @@ int mpit = 5;                        // 合法：mpit 不是关键字
   解析器保留全名（不再剥成裸 `alen`），codegen 对 `alloc/free/alen`
   同时认裸名与 `$Core::mpit::*` 全名，错误消息一律用调用点写的那个名字。
 
+#### P5.2 「IR + 包名」：包名跟着指令进映像（已完成）
+
+用户的模型是：`$Core::mpit::alloc` 被编译成 **IR 指令 + 包名**。落地方式：
+
+| 位置 | 内容 |
+|---|---|
+| `IRInst.reserved[0..1]` | u16 来源 id（0 = 无）——指令大小不变，仍是 16 字节 |
+| `Program::origins` / 映像新段 `FLAG_ORIGIN_TABLE` | id → `{全限定名, 行号}` |
+| codegen | `OriginScope` 在 `$Core::mpit::*` 分支内设置；`emit()` 自动把 id 写进 reserved |
+| JER | 未捕获的错误被重新包装：`<原消息>\n  at <全名>:<行号>` |
+
+实测：
+
+```
+error: free on an invalid or already-freed handle
+  at $Core::mpit::free:5
+```
+
+`dump` 会列出 `origins=N` 与每条 `[i] $Core::mpit::alloc:2`，指令行尾显示 `o=<id>`。
+守卫 `origin table` 锁住这一契约（编译 → 重复 free → 断言报错含包名 + 映像含表）。
+
 ### P6 增强 `type`：模板 = 创建期固化 type（2026-12-12 定案）
 
 > 模板/泛型在 JMS 里不是两套机制，而是**同一件事**：用 `type` 处理"任何类型"，

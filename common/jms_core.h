@@ -33,6 +33,10 @@ constexpr uint32_t FLAG_RUNTIME_SLOTS  = 0x2000; // writable dispatch slots
 constexpr uint32_t FLAG_META_INIT      = 0x4000; // load-time label hook call
 constexpr uint32_t FLAG_FEATURE_TABLE  = 0x8000; // features the image REQUIRES
 constexpr uint32_t FLAG_CLASS_LAYOUT   = 0x10000; // 4-byte class layout fingerprint
+// 0x20000: an ORIGIN table. Every instruction may name the package entry it
+// came from (`$Core::mpit::alloc`, `hello::main`), so a runtime fault reports
+// "IR + package name" instead of a bare offset into the image.
+constexpr uint32_t FLAG_ORIGIN_TABLE   = 0x20000;
 constexpr uint8_t  HASH_FIELD_OFFSET = 0x20;
 constexpr uint8_t  HASH_FIELD_SIZE   = 0x08;
 
@@ -587,6 +591,14 @@ struct ModuleDecl {
     uint32_t    features = 0;
 };
 
+// Where an instruction came from: the qualified name the programmer wrote
+// (a `$Core::*` entry or a user function) plus its source line. The compiler
+// emits "IR + package name"; the JER attaches this to a runtime fault.
+struct Origin {
+    std::string name;
+    uint32_t    line = 0;
+};
+
 // One field of a described class. `offset` is where it starts, `size` is how
 // many bytes it occupies, and `pad_before` is the filler inserted between the
 // previous field and this one -- the layout is fields PLUS the holes.
@@ -706,6 +718,9 @@ struct Program {
     std::vector<SigDecl>          sigs;       // v4
     std::vector<LogicDecl>        logic;      // v4
     ModuleDecl                    module;     // v5
+    // Instruction origins (see Origin / FLAG_ORIGIN_TABLE). Index 0 is
+    // reserved for "no origin", so an instruction's u16 id is 0 when unknown.
+    std::vector<Origin>            origins;
     // Complete type descriptions, one per emitted class. Not part of the IR
     // image: they are written as `.cls` files next to it (docs/BUNDLE.md).
     std::vector<ClassDesc>        classes;
@@ -918,6 +933,8 @@ inline const char* opcode_name(uint8_t op) {
         case IR_MOV_REG: return "MOV_REG";
         case IR_LOAD: return "LOAD";
         case IR_LOAD_BYTE: return "LOAD_BYTE";
+        case IR_FREE: return "FREE";
+        case IR_ERR_KIND: return "ERR_KIND";
         case IR_STORE: return "STORE";
         case IR_SPILL: return "SPILL";
         case IR_RELOAD: return "RELOAD";
