@@ -27,6 +27,10 @@ res/_bundle.irp
 # native translation cache
 *.ump
 
+# the packer drop the vendored copy came from (third_party/i2wC keeps the header)
+temp-cpack/*.a
+temp-cpack/*.h
+
 # the release tree keeps its own binaries on purpose (see res/)
 !res/*.exe
 !res/examples/*.msrt
