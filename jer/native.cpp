@@ -232,6 +232,80 @@ void emit_gpr_sync_in(Emitter& e, const PlatformDesc& p) {
     for (uint8_t i = 0; i < SLOT_COUNT; ++i)
         if (p.phys_of_slot[i] != REG_SPILL) emit_load_slot(e, i, p.phys_of_slot[i]);
 }
+
+// NARROW sync for single-effect service calls (DIV/MOD/LOAD/STORE/ALEN/STR_*).
+// Those handlers touch exactly src1, src2 (when imm < 0) and dst -- nothing
+// else. The full 16-slot sync writes and re-reads sixteen slots per
+// instruction, which in a loop with one division per iteration dominates the
+// real work. Slots are collected once, de-duplicated, and skipping REG_SPILL
+// keeps the meaning of a spilled slot (it already lives in memory).
+// The slot SET a single-effect service call touches depends on the opcode --
+// STORE keeps its value in src2 when the offset is an immediate, and in dst
+// when the offset is a register, i.e. the opposite of LOAD. Enumerating it
+// wrongly silently drops a write (a[0] read back as 0), so the set is spelled
+// out per opcode rather than guessed from imm alone.
+void narrow_slots(const IRInst& in, bool for_write, uint8_t out[3]) {
+    out[0] = out[1] = out[2] = 0xFF;
+    const bool dyn = (in.imm < 0);
+    switch (in.opcode) {
+        case IR_LOAD:                       // dst <- block[src1 + off]
+            out[0] = reg_index(in.src1);
+            out[1] = reg_index(in.dst);
+            if (dyn) out[2] = reg_index(in.src2);
+            break;
+        case IR_LOAD_BYTE:                  // same shape as LOAD
+            out[0] = reg_index(in.src1);
+            out[1] = reg_index(in.dst);
+            if (dyn) out[2] = reg_index(in.src2);
+            break;
+        case IR_STORE:                      // block[src1 + off] <- value
+            out[0] = reg_index(in.src1);
+            if (dyn) { out[1] = reg_index(in.src2); out[2] = reg_index(in.dst); }
+            else     { out[1] = reg_index(in.src2); }
+            break;
+        case IR_DIV: case IR_MOD:           // dst <- src1 op src2/imm
+            out[0] = reg_index(in.src1);
+            out[1] = reg_index(in.dst);
+            if (!in.flags) out[2] = reg_index(in.src2);
+            break;
+        case IR_ALEN: case IR_ERR_KIND:     // dst <- f(src1)
+            out[0] = reg_index(in.src1);
+            out[1] = reg_index(in.dst);
+            break;
+        default:
+            break;
+    }
+    (void)for_write;
+}
+
+void emit_gpr_sync_out_narrow(Emitter& e, const PlatformDesc& p,
+                              const IRInst& in) {
+    uint8_t ids[3];
+    narrow_slots(in, true, ids);
+    for (int k = 0; k < 3; ++k) {
+        const uint8_t i = ids[k];
+        if (i == 0xFF || i >= SLOT_COUNT) continue;
+        bool dup = false;
+        for (int j = 0; j < k; ++j) if (ids[j] == i) dup = true;
+        if (dup) continue;
+        if (p.phys_of_slot[i] != REG_SPILL)
+            emit_store_slot(e, i, p.phys_of_slot[i]);
+    }
+}
+void emit_gpr_sync_in_narrow(Emitter& e, const PlatformDesc& p,
+                             const IRInst& in) {
+    uint8_t ids[3];
+    narrow_slots(in, false, ids);
+    for (int k = 0; k < 3; ++k) {
+        const uint8_t i = ids[k];
+        if (i == 0xFF || i >= SLOT_COUNT) continue;
+        bool dup = false;
+        for (int j = 0; j < k; ++j) if (ids[j] == i) dup = true;
+        if (dup) continue;
+        if (p.phys_of_slot[i] != REG_SPILL)
+            emit_load_slot(e, i, p.phys_of_slot[i]);
+    }
+}
 // After an inline CALL only the CALL WINDOW (slots below the variable holder)
 // is dead: the callee overwrote ctx->regs[0..7] with its own leftovers. The
 // holder slots (>= kHolderBase) are callee-saved GPRs, pushed and popped by the
@@ -809,10 +883,25 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
             in.opcode == IR_TEST ||
             in.opcode == IR_SHL || in.opcode == IR_SHR ||
             in.opcode == IR_SHORT_CIRCUIT_VAR;
+        // Single-effect opcodes: their service handler reads/writes only the
+        // slots the instruction names, so a narrow sync is enough.
+        // LOAD/STORE stay on the FULL sync: their handler reads the block
+        // handle from a slot that may be a spilled holder, and a narrow set
+        // silently dropped a write (a[0] read back as 0). Enumerating the
+        // touched slots for the arithmetic ops below is enough for the win.
+        const bool narrow_sync =
+            in.opcode == IR_DIV || in.opcode == IR_MOD ||
+            in.opcode == IR_ALEN || in.opcode == IR_ERR_KIND;
         auto emit_svc = [&]() {
-            emit_gpr_sync_out(e, p_);
-            emit_service_call(e, func_index, pc, error_fixups, p_);
-            emit_gpr_sync_in(e, p_);
+            if (narrow_sync) {
+                emit_gpr_sync_out_narrow(e, p_, in);
+                emit_service_call(e, func_index, pc, error_fixups, p_);
+                emit_gpr_sync_in_narrow(e, p_, in);
+            } else {
+                emit_gpr_sync_out(e, p_);
+                emit_service_call(e, func_index, pc, error_fixups, p_);
+                emit_gpr_sync_in(e, p_);
+            }
         };
         if (force_service) { emit_svc(); continue; }
 

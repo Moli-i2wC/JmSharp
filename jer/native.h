@@ -92,7 +92,9 @@ public:
     // Bump this whenever the emitter can produce different machine code for
     // the same IR. The cache path embeds it, so a stale `.ump` from an older
     // emitter can never be served to a newer one.
-    static const char* revision() { return "r3"; }
+    // r4: narrow (per-slot) sync for arithmetic service calls -- the emitted
+    // code for DIV/MOD/ALEN/ERR_KIND changed, so r3 cache entries are invalid.
+    static const char* revision() { return "r4"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never
