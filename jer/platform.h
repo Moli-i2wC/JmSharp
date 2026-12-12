@@ -133,10 +133,21 @@ inline const PlatformDesc& riscv_desc() {
 // the emitted prologue MUST use rdi/rsi (SysV), not Win64's rcx/rdx.
 inline const PlatformDesc& current_platform() {
 #ifdef _WIN32
+    // Windows on ARM64 is deliberately NOT mapped to arm64_desc: its ABI
+    // differs from AAPCS64 in the details that matter here. Say so instead of
+    // emitting a prologue that only looks right.
     return x64_desc();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return arm64_desc();          // macOS / Linux on ARM64
 #else
     return x64_sysv_desc();
 #endif
+}
+// Unknown names must not fall back silently: a typo in --platform= would
+// otherwise run the wrong backend and look like a codegen bug.
+inline bool platform_name_known(const std::string& name) {
+    return name.empty() || name == "win64" || name == "sysv" ||
+           name == "arm64" || name == "riscv";
 }
 inline const PlatformDesc& platform_by_name(const std::string& name) {
     if (name == "sysv")  return x64_sysv_desc();

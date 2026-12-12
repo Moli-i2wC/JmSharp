@@ -444,7 +444,15 @@ int cmd_bench(int argc, char** argv) {
         if (a == "--json") { json = true; continue; }
         if (a.rfind("--iters=", 0) == 0) { iters = std::atoi(a.c_str() + 8); continue; }
         if (a.rfind("--warmup=", 0) == 0) { warmup = std::atoi(a.c_str() + 9); continue; }
-        if (a.rfind("--platform=", 0) == 0) { platform_name = a.substr(11); continue; }
+        if (a.rfind("--platform=", 0) == 0) {
+            platform_name = a.substr(11);
+            if (!platform_name_known(platform_name)) {
+                std::cerr << "unknown platform: " << platform_name
+                          << " (win64, sysv, arm64, riscv)\n";
+                return 1;
+            }
+            continue;
+        }
         if (a.rfind("--max-steps=", 0) == 0) {
             const long long n = std::atoll(a.c_str() + 12);
             if (n <= 0) { std::cerr << "--max-steps must be > 0\n"; return 1; }
@@ -633,7 +641,14 @@ int cmd_run(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         const std::string a(argv[i]);
         if (a == "--trace") opt.trace = true;
-        else if (a.rfind("--platform=", 0) == 0) platform_name = a.substr(11);
+        else if (a.rfind("--platform=", 0) == 0) {
+            platform_name = a.substr(11);
+            if (!platform_name_known(platform_name)) {
+                std::cerr << "unknown platform: " << platform_name
+                          << " (win64, sysv, arm64, riscv)\n";
+                return 1;
+            }
+        }
         else if (a.rfind("--engine=", 0) == 0) {
             const std::string e = a.substr(9);
             if (e == "native")        opt.engine = Engine::NATIVE;
@@ -719,8 +734,14 @@ int cmd_run(int argc, char** argv) {
 int cmd_native(int argc, char** argv) {
     if (argc < 3) return usage(false);
     std::string platform_name;
-    if (argc > 3 && std::string(argv[3]).rfind("--platform=", 0) == 0)
+    if (argc > 3 && std::string(argv[3]).rfind("--platform=", 0) == 0) {
         platform_name = std::string(argv[3]).substr(11);
+        if (!platform_name_known(platform_name)) {
+            std::cerr << "unknown platform: " << platform_name
+                      << " (win64, sysv, arm64, riscv)\n";
+            return 1;
+        }
+    }
     if (platform_name.empty()) {
         const std::string env_platform = env_platform_name();
         if (!env_platform.empty()) platform_name = env_platform;
