@@ -2,13 +2,13 @@
 // protocol: begin/end (function operators) + !=/++/* (symbol operators).
 // No compiler special case -- the same five bindings any container needs.
 class List {
-    mpit data;
+    valt data;
     int  n;
     int  cap;
 
     int push(int v) {
         if (n >= cap) { return -1; }
-        mpit d = data;
+        valt d = data;
         d[n] = v;
         n = n + 1;
         return 0;
@@ -17,17 +17,17 @@ class List {
     int pop() {
         if (n <= 0) { return -1; }
         n = n - 1;
-        mpit d = data;
+        valt d = data;
         return d[n];
     }
 
     int get(int i) {
-        mpit d = data;
+        valt d = data;
         return d[i];
     }
 
     int set(int i, int v) {
-        mpit d = data;
+        valt d = data;
         d[i] = v;
         return 0;
     }

@@ -10,8 +10,8 @@ class MapEntry {
 }
 
 class MapStrInt {
-    mpit keys;      // string handles
-    mpit vals;      // int values
+    valt keys;      // string handles
+    valt vals;      // int values
     int  n;         // entries in use
     int  cap;       // capacity
 
@@ -28,14 +28,14 @@ class MapStrInt {
     int put(str key, int val) {
         // A bare field reads through `this`, but a field cannot be the base of
         // an indexed assignment, so the blocks are copied into locals first.
-        mpit vs = vals;
+        valt vs = vals;
         int at = find(key);
         if (at >= 0) {
             vs[at] = val;
             return 0;
         }
         if (n >= cap) { return -1; }        // full: no growth yet
-        mpit ks = keys;
+        valt ks = keys;
         sset(ks, n, key);
         vs[n] = val;
         n = n + 1;

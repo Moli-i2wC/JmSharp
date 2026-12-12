@@ -6,7 +6,7 @@
 //   for (int x : v) { ... }
 @templete
 class Vec {
-    mpit data;
+    valt data;
     int  n;
     int  cap;
 
@@ -15,7 +15,7 @@ class Vec {
     int grow() {
         if (cap <= 0) { cap = 4; }
         int nc = cap * 2;
-        mpit nd = alloc(nc);
+        valt nd = alloc(nc);
         int i = 0;
         while (i < n) {
             nd[i] = data[i];

@@ -540,7 +540,7 @@ private:
         else if (eat(Tok::KwValt)) ty = JType::Valt;
 
         else if (eat(Tok::KwStr))  ty = JType::Str;
-        else fail("expected a type (int / bool / float / double / full / mpit / str / void)");
+        else fail("expected a type (int / bool / f32 / f64 / full / valt / str / void)");
         (void)eat(Tok::Amp);        // `T&` reference marker (treated as a copy)
         if (ty == JType::Void && !allow_void) fail("void is only a return type");
         return ty;
