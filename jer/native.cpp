@@ -131,6 +131,9 @@ void emit_error_return(Emitter& e, int32_t code) {
 }
 void emit_step_guard(Emitter& e, std::vector<size_t>& limit_fixups) {
     // ++ctx->steps; if (steps > max_steps) goto limit
+    // r15 holds slot 9 once the register file is inline (native.h), NOT
+    // max_steps, so the limit has to be reloaded here. Buying one memory read
+    // back per back edge is not worth misreading a program slot.
     e.seq({0x41, 0xFF, 0x45, 0x14});    // inc dword [r13+20]
     e.seq({0x45, 0x8B, 0x55, 0x18});    // mov r10d, [r13+24] (max_steps)
     e.seq({0x45, 0x39, 0x55, 0x14});    // cmp [r13+20], r10d
