@@ -10,7 +10,7 @@ int sum_point(type[] kinds, int k) {
 }
 
 int main() {
-    type[] kinds = {Point, Box};
+    type kinds[2] = {Point, Box};
     Point p = new kinds[0](3, 4);
     Box   b = new kinds[1](5);
 

@@ -94,7 +94,8 @@ enum class ExprKind : uint8_t {
     New,        // `new Point(1, 2)` -- `a` = args
     Member,     // `p.x`              -- a = object, name = field
     MethodCall, // `p.move(3)`        -- a = object, name = method, args
-    Lambda      // `[x](int a) { ... }` -- caps, params, body (closure)
+    Lambda,     // `[x](int a) { ... }` -- caps, params, body (closure)
+    ArrayLit    // `{1, 2, 3}` as an argument -- args = elements
 };
 struct JParam {
     JType type = JType::Int;

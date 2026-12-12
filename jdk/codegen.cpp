@@ -1164,6 +1164,27 @@ private:
                 // it be resolved through the @logic table.
                 return {d, JType::Str};
             }
+            case ExprKind::ArrayLit: {
+                // `{1, 2, 3}` as an argument: an int64 slot array, allocated
+                // fresh and filled element by element. Its type is `mpit` and
+                // its length is the number of elements (alen reads it back).
+                // Element type is int64 (the only array element kind today).
+                const int h = temp(e.line);
+                emit(make_inst(IR_POOL_ALLOC, R(h), alloc_src1(4, HT_INT), 0,
+                               static_cast<int64_t>(e.args.size()) * 8));
+                next_temp_ = h + 1;
+                const uint32_t hs = spill_value(h);
+                for (size_t i = 0; i < e.args.size(); ++i) {
+                    Val v = eval(*e.args[i], temp_base_);
+                    v = coerce(v, JType::Int, {e.args[i]->line, e.args[i]->col},
+                               "array element " + std::to_string(i + 1));
+                    const int rh = reload_value(hs, e.line);
+                    emit(make_inst(IR_STORE, 0, R(rh), R(v.reg),
+                                   static_cast<int64_t>(i) * 8));
+                }
+                const int rd = reload_value(hs, e.line);
+                return {rd, JType::Mpit};
+            }
             case ExprKind::New: {
                 // `new ts[2](...)`: descriptor 2 of the type list `ts`. The
                 // index is a compile-time constant, so this resolves to a plain

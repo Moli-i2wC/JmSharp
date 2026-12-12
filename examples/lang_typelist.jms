@@ -1,5 +1,5 @@
 // EXPECT 42
-// type[] 是**编译期名字表**：type 的存储方式不变，列表也不占内存。
+// `type ts[N]` 是**编译期名字表**：type 的存储方式不变，列表也不占内存。
 // 下标必须常量；`type[]` 形参按调用点的清单特化（sum_point$tl$Point_Box）。
 class Point { int x; int y; }
 class Box   { int v; }
@@ -10,7 +10,7 @@ int sum_point(type[] kinds, int k) {
 }
 
 int main() {
-    type[] kinds = {Point, Box};
+    type kinds[2] = {Point, Box};
     Point p = new kinds[0](3, 4);
     Box   b = new kinds[1](5);
 

@@ -1158,3 +1158,25 @@ $ jms -run build/litcache.msrt   # 1000 次循环，块数稳定，result=0
 ### 6.24.7 验证
 
 94 examples + 87 guards（`index base must be mpit` 守卫改为 `mpit or str`）；res ALL EXAMPLES OK。
+
+
+---
+
+## 6.25 数组收敛：只留 `T a[N]` + `{..}` 实参（2026-12-12 落地）
+
+> 修 SUSPECTS D3。决定见 FIXPLAN（数组只留一种写法；`{...}` 作实参；`type[]` 仅形参）。
+
+### 6.25.1 变更
+
+| 写法 | 状态 |
+|---|---|
+| `int a[3]` | 唯一形式（长度在名字后） |
+| `int[3] a` | **报错**：`array length goes after the name` |
+| `type[] ts = {...}` | **报错**（`type[]` 仅是形参拼写） |
+| `type ts[2] = {Point, int}` | 唯一形式；元素是**类型名** |
+| `f({1, 2, 3})` | **新**：数组字面量实参，分配 int64 槽数组，`alen` 读长度 |
+
+### 6.25.2 数组字面量
+
+`ExprKind::ArrayLit`：`{...}` 在实参位置解析，codegen 分配 `HT_INT` 块、逐元素
+`coerce` 成 int64 存储。`sum({1,2,3,4})` → `result=10`。

@@ -1040,55 +1040,17 @@ private:
         }
         if (at_type_start()) {
             JType ty = parse_type(false);
-            // `type[] ts`: a compile-time list of descriptors. Storage is
-            // unchanged -- `type` has none -- so the list lives in the
-            // compiler and the length comes from the initialiser. Tested
-            // BEFORE the C-style check below, because `type[]` has no length.
-            bool typelist_prefix = false;
-            if (ty == JType::Type && at(Tok::LBracket)) {
-                take();
-                expect(Tok::RBracket, "']' in 'type[]'");
-                typelist_prefix = true;
-            }
-            // `int[3] a` is not the accepted form; the length goes after the
-            // name, C style: `int a[3]`.
+            // `int[3] a` / `type[] ts` are not accepted forms: the length goes
+            // after the name, C style -- `int a[3]`, `type ts[3]`. A `type[]`
+            // is a PARAMETER spelling only (a descriptor list with no length),
+            // not a variable declaration.
             if (at(Tok::LBracket))
-                fail("array length goes after the name: write 'int a[3]', "
-                     "not 'int[3] a'");
+                fail("array length goes after the name: write 'int a[3]' / "
+                     "'type ts[3]', not 'int[3] a' / 'type[] ts'");
             const Token& n = expect(Tok::Ident, "variable name");
             const std::string decl_type_name =
                 (ty == JType::Param || ty == JType::Obj) ? last_type_name_
                                                          : std::string();
-            if (typelist_prefix) {
-                if (at(Tok::LBracket))
-                    fail("'type[]' takes no length here: write 'type ts[3]' "
-                         "or leave it to the initialiser");
-                auto s = ms(StmtKind::VarDecl, line);
-                s->declared = JType::Type;
-                s->type_name = "type[]";
-                s->name = n.text;
-                s->array_len = -1;                 // length from the list
-                use_feature(FEAT_CIT, "type descriptors", DiagPos{line.line, 1});
-                if (eat(Tok::Assign)) {
-                    expect(Tok::LBrace, "'{' with the type list");
-                    if (!at(Tok::RBrace)) {
-                        for (;;) {
-                            // Each element is a TYPE NAME, never an expression.
-                            if (at(Tok::Ident))
-                                s->array_init.push_back(
-                                    mk_var_name(take()));
-                            else if (at_type_start())
-                                s->array_init.push_back(mk_var_name(take()));
-                            else
-                                fail("expected a type name in the type list");
-                            if (!eat(Tok::Comma)) break;
-                        }
-                    }
-                    expect(Tok::RBrace, "'}' after the type list");
-                }
-                expect(Tok::Semi, "';' after the type list declaration");
-                return s;
-            }
             int64_t array_len = 0;
             if (at(Tok::LBracket)) {
                 take();
@@ -1107,8 +1069,19 @@ private:
                 if (eat(Tok::Assign)) {
                     expect(Tok::LBrace, "'{' to initialise the array");
                     if (!at(Tok::RBrace)) {
-                        s->array_init.push_back(parse_expr());
-                        while (eat(Tok::Comma)) s->array_init.push_back(parse_expr());
+                        for (;;) {
+                            // A `type ts[N] = {Point, int}` holds TYPE NAMES,
+                            // not expressions -- each element is a descriptor.
+                            if (ty == JType::Type) {
+                                if (at(Tok::Ident) || at_type_start())
+                                    s->array_init.push_back(mk_var_name(take()));
+                                else
+                                    fail("expected a type name in the type list");
+                            } else {
+                                s->array_init.push_back(parse_expr());
+                            }
+                            if (!eat(Tok::Comma)) break;
+                        }
                     }
                     expect(Tok::RBrace, "'}' after the initialiser list");
                     if (static_cast<int64_t>(s->array_init.size()) > array_len)
@@ -1363,7 +1336,26 @@ private:
     }
 
     // ---- expressions: lowest precedence first ----
-    ExprPtr parse_expr() { return parse_or(); }
+    ExprPtr parse_expr() {
+        // `{1, 2, 3}` is an ARRAY LITERAL, only meaningful as an argument. It
+        // parses here so `f({1,2,3})` works; its element type comes from the
+        // callee's parameter (codegen infers it). A bare `{...}` outside an
+        // argument list is a syntax error, caught by the caller.
+        if (at(Tok::LBrace)) {
+            DiagPos l = here();
+            take();                          // '{'
+            auto e = mk(ExprKind::ArrayLit, l);
+            if (!at(Tok::RBrace)) {
+                for (;;) {
+                    e->args.push_back(parse_expr());
+                    if (!eat(Tok::Comma)) break;
+                }
+            }
+            expect(Tok::RBrace, "'}' after array literal");
+            return e;
+        }
+        return parse_or();
+    }
     ExprPtr parse_or() {
         auto a = parse_and();
         while (at(Tok::OrOr)) {
