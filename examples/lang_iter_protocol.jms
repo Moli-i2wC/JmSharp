@@ -2,14 +2,14 @@
 // 容器协议：类只要实现 `__len()` 和 `__get(int)` 就能被 `for (auto x : c)` 迭代。
 // 这样容器可以是纯库代码，编译器不需要为每种容器开特例。
 class Bag {
-    mpit data;
+    valt data;
 
     int __len() { return alen(data); }
     int __get(int i) { return data[i]; }
 }
 
 int main() {
-    mpit d = alloc(4);
+    valt d = alloc(4);
     d[0] = 3; d[1] = 6; d[2] = 9; d[3] = 12;
 
     Bag b = new Bag(d);

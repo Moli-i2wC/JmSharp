@@ -1,12 +1,13 @@
 // EXPECT 1
-// `mpit` is the resource-pool entry type: the ADDRESS of one entry inside a
-// pool block. It is a declared type, not an int convention:
-//   * alloc(n) produces mpit; backquoted strings produce str
+// `valt` is the VALUE TYPE: a handle to one pool block (an int64 slot array).
+// It is a declared type, not an int convention -- and it is NOT `mpit`, which
+// is the memory manager ($Core::mpit::alloc / free / alen):
+//   * alloc(n) produces valt; backquoted strings produce str
 //   * p[i] reads/writes one 8-byte entry through it (static or dynamic index)
 //   * only == / != are defined; arithmetic and ordering are compile errors
-//   * it is a legal parameter and local, and to_int(mpit) is the explicit
+//   * it is a legal parameter and local, and to_int(valt) is the explicit
 //     escape hatch for FFI (the ABI only ever sees the 64-bit word)
-int sum_entries(mpit p, int n) {
+int sum_entries(valt p, int n) {
     int i = 0;
     int acc = 0;
     while (i < n) {
@@ -16,7 +17,7 @@ int sum_entries(mpit p, int n) {
     return acc;
 }
 
-int fill(mpit p, int n, int base) {
+int fill(valt p, int n, int base) {
     int i = 0;
     while (i < n) {
         p[i] = base + i;
@@ -26,23 +27,23 @@ int fill(mpit p, int n, int base) {
 }
 
 int main() {
-    mpit p = alloc(4);
+    valt p = alloc(4);
     if (fill(p, 4, 10) != 4) { return 2; }
     if (sum_entries(p, 4) != 46) { return 3; }    // 10 + 11 + 12 + 13
 
-    // dynamic subscript through an mpit
+    // dynamic subscript through an valt
     int k = 2;
     if (p[k] != 12) { return 4; }
     p[k] = 99;
     if (p[2] != 99) { return 5; }
 
     // identity, not arithmetic: two allocations are two addresses
-    mpit q = alloc(4);
+    valt q = alloc(4);
     if (p == q) { return 6; }
     if (!(p != q)) { return 7; }
     if (p != p) { return 8; }
 
-    // a backquoted string is a `str`, NOT an mpit (2026-12-12): str != mpit.
+    // a backquoted string is a `str`, NOT an valt (2026-12-12): str != valt.
     // `s[i]` reads the i-th BYTE (0..255); `p[i]` reads an 8-byte slot.
     str s = `ok`;
     if (s[0] != 111) { return 9; }                // 'o'

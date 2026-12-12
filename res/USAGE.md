@@ -81,12 +81,12 @@ class App {
 | `bool` | 布尔（**不能**隐式转 int） |
 | `f32` / `f64` | 单 / 双精度 |
 | `full` | Q64.64 定点 |
-| `str` | 字符串（UTF-8 字节，**≠ mpit**） |
-| `mpit` | 池块句柄（int64 槽数组） |
+| `str` | 字符串（UTF-8 字节，**≠ valt**） |
+| `valt` | 池块句柄（int64 槽数组） |
 
 ### 4.3 字符串
 
-`str` 与 `mpit` 是**两种句柄**（2026-12-12）：句柄带类型标签，混用在运行期报
+`str` 与 `valt` 是**两种句柄**（2026-12-12）：句柄带类型标签，混用在运行期报
 `err_kind == type`。
 
 ```jms
@@ -98,8 +98,8 @@ bool eq = (a == b);        // 内容比较（str_cmp），不需要 @logic 库
 // L"..." / u"..." 前缀已取消：写它会报词法错误
 ```
 
-`mpit` 是 **8 字节槽数组**：`p[i]` 读写第 i 个 8 字节槽，`alen(p)` 取槽数。
-`len(p)` 是错的（`len` 只收 `str`，`alen` 只收 `mpit`）。
+`valt` 是 **8 字节槽数组**：`p[i]` 读写第 i 个 8 字节槽，`alen(p)` 取槽数。
+`len(p)` 是错的（`len` 只收 `str`，`alen` 只收 `valt`）。
 
 ### 4.4 数组
 
@@ -186,7 +186,7 @@ int base = 10;
 int b = [base](int x) { return x + base; }(5);     // 15
 
 // 逃逸：存进变量再调用
-mpit f = [base](int x) { return x + base; };
+valt f = [base](int x) { return x + base; };
 f(5);                                              // 15
 ```
 
@@ -194,7 +194,7 @@ f(5);                                              // 15
 
 ```jms
 int base = 100;
-mpit f = [base](int x) { return x + base; };
+valt f = [base](int x) { return x + base; };
 f(5);        // 105
 base = 0;
 f(5);        // 仍是 105
@@ -227,7 +227,7 @@ class pair2 { T first(U a, T b) { return a; } } ~> [typename T, typename U];
 | 限制 | 说明 |
 |---|---|
 | 只能是**类模板** | 独立泛型函数（`@template T max(T a, T b)`）不支持 |
-| **不支持字段** | 模板类只有方法；容器状态要由调用方用 `mpit` + 计数维护 |
+| **不支持字段** | 模板类只有方法；容器状态要由调用方用 `valt` + 计数维护 |
 | 只从**参数类型**推断 | 类型只出现在返回位置时无法推断（`get(a, 1)` 这种） |
 
 现阶段的泛型容器写法（状态外置）：
@@ -235,10 +235,10 @@ class pair2 { T first(U a, T b) { return a; } } ~> [typename T, typename U];
 ```jms
 @template
 class VecOps {
-    int push(mpit d, int n, T v) { d[n] = v; return n + 1; }
+    int push(valt d, int n, T v) { d[n] = v; return n + 1; }
 } ~> [typename T];
 
-mpit buf = alloc(8);
+valt buf = alloc(8);
 int n = 0;
 n = push(buf, n, 10);        // 推断出 T=int
 ```
@@ -298,7 +298,7 @@ RAM 像 C++：**分配即定址，不搬移、不压缩**。`$Core::GC` 不是�
 它只做一件事——把长期滞留且不常用的数据**降级到闪存**，访问时透明载回。
 
 ```jms
-mpit b = alloc(4);        // 4 个元素，每个 8 字节（RAM）
+valt b = alloc(4);        // 4 个元素，每个 8 字节（RAM）
 b[0] = 7;
 alen(b);                  // 4
 
@@ -335,7 +335,7 @@ Box q = new Box(5, 6) ~> [nofrag];   // 连续、不降级
 
 **创建一律在 RAM**：闪存对象由磁盘系统载入，不经过 `new`。
 
-- 没有裸指针，只有 `mpit` 句柄；
+- 没有裸指针，只有 `valt` 句柄；
 - 句柄失效时访问抛 `JmsError`，不是未定义行为；
 - `alloc(n)` 的 `n` 可以是变量（运行期长度）；元素必须是 8 字节整数/句柄，
   浮点元素（`f64`）暂不支持（`data[i] = v` 走整数 STORE）；
@@ -387,7 +387,7 @@ $Core::FS::remove(`a.txt`);
 ```jms
 @template
 class Vec {
-    mpit data;
+    valt data;
     int n;
     int push(T v) { data[n] = v; n = n + 1; return n; }
 } ~> [typename T];
@@ -451,7 +451,7 @@ int sum(type[] kinds, int k) {      // 形参：按调用点的清单特化
 ## 6.5.2 释放与错误分类
 
 ```jms
-mpit a = alloc(4);
+valt a = alloc(4);
 a[0] = 7;
 free(a);                       // 语言层唯一的释放手段（内存 v2：回收靠调用者）
 

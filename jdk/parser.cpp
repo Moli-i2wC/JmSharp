@@ -48,7 +48,7 @@ public:
                     std::string target;
                     if (at(Tok::KwInt) || at(Tok::KwBool) || at(Tok::KwStr) ||
                         at(Tok::KwF64) || at(Tok::KwF32) || at(Tok::KwFull) ||
-                        at(Tok::KwMpit) || at(Tok::KwVoid) || at(Tok::Ident))
+                        at(Tok::KwValt) || at(Tok::KwVoid) || at(Tok::Ident))
                         target = take().text;
                     else
                         fail("expected a type in $typename");
@@ -119,7 +119,7 @@ public:
                     if (at(Tok::Comma)) { take(); continue; }
                     if (at(Tok::Ident) || at(Tok::KwInt) || at(Tok::KwBool) ||
                         at(Tok::KwStr) || at(Tok::KwF64) || at(Tok::KwF32) ||
-                        at(Tok::KwFull) || at(Tok::KwMpit)) {
+                        at(Tok::KwFull) || at(Tok::KwValt)) {
                         pending_inst_.push_back(take().text);
                         continue;
                     }
@@ -427,7 +427,7 @@ private:
         if (n == "f64" || n == "double") return JType::Float;
         if (n == "f32" || n == "float")  return JType::Float32;
         if (n == "full")  return JType::Full;
-        if (n == "mpit")  return JType::Mpit;
+        if (n == "mpit")  return JType::Valt;
         if (n == "str")   return JType::Str;
         if (n == "type")  return JType::Type;   // cit's outward handle
         return JType::Error;
@@ -537,7 +537,8 @@ private:
         else if (eat(Tok::KwF64))  ty = JType::Float;
         else if (eat(Tok::KwF32))  ty = JType::Float32;
         else if (eat(Tok::KwFull)) ty = JType::Full;
-        else if (eat(Tok::KwMpit)) ty = JType::Mpit;
+        else if (eat(Tok::KwValt)) ty = JType::Valt;
+
         else if (eat(Tok::KwStr))  ty = JType::Str;
         else fail("expected a type (int / bool / float / double / full / mpit / str / void)");
         (void)eat(Tok::Amp);        // `T&` reference marker (treated as a copy)
@@ -649,7 +650,7 @@ private:
                     ty = parse_type(false);
                     expect(Tok::Gt, "'>' after the logic type");
                 } else if (at(Tok::KwInt) || at(Tok::KwBool) ||
-                           at(Tok::KwMpit) || at(Tok::KwStr) ||
+                           at(Tok::KwValt) || at(Tok::KwStr) ||
                            at(Tok::KwF64) || at(Tok::KwF32) || at(Tok::KwFull)) {
                     ty = parse_type(false);
                 }
@@ -798,7 +799,7 @@ private:
                     if (at(Tok::Comma)) { take(); continue; }
                     if (at(Tok::Ident) || at(Tok::KwInt) || at(Tok::KwBool) ||
                         at(Tok::KwStr) || at(Tok::KwF64) || at(Tok::KwF32) ||
-                        at(Tok::KwFull) || at(Tok::KwMpit)) {
+                        at(Tok::KwFull) || at(Tok::KwValt)) {
                         pending_inst_.push_back(take().text);
                         continue;
                     }
@@ -929,7 +930,7 @@ private:
 
     bool at_type_start() const {
         if (at(Tok::KwInt) || at(Tok::KwBool) || at(Tok::KwF64) ||
-            at(Tok::KwF32) || at(Tok::KwFull) || at(Tok::KwMpit) ||
+            at(Tok::KwF32) || at(Tok::KwFull) || at(Tok::KwValt) ||
             at(Tok::KwStr))
             return true;
         if (in_template_ && at(Tok::Ident)) {
@@ -948,6 +949,15 @@ private:
 
     StmtPtr parse_stmt() {
         DiagPos line = here();
+        // `mpit` is NOT a keyword: it is the runtime kernel's name (JER's
+        // memory manager). Using it where a TYPE belongs is the one mistake
+        // worth a dedicated message, since a bare identifier there would
+        // otherwise fail with "expected ';'".
+        if (at(Tok::Ident) && cur().text == "mpit" &&
+            (peek().kind == Tok::Ident || peek().kind == Tok::LBracket))
+            fail("'mpit' is the runtime kernel's memory manager (JER), not a "
+                 "type; write 'valt' for a value handle and call "
+                 "$Core::mpit::alloc/free/alen");
         // `cout << a << b;` / `cout(a, b)`: the stream form of output. Each
         // term becomes its own Cout statement, wrapped in a block so the
         // caller sees one statement.
@@ -1123,7 +1133,7 @@ private:
                         if (eat(Tok::KwF64))   return JType::Float;
                         if (eat(Tok::KwF32))   return JType::Float32;
                         if (eat(Tok::KwFull))  return JType::Full;
-                        if (eat(Tok::KwMpit))  return JType::Mpit;
+                        if (eat(Tok::KwValt))  return JType::Valt;
                         if (eat(Tok::KwStr))   return JType::Str;
                         return JType::Error;
                     }();
@@ -1180,7 +1190,7 @@ private:
                 const bool type_start =
                     t_[p_ + 1].kind == Tok::KwInt || t_[p_ + 1].kind == Tok::KwBool ||
                     t_[p_ + 1].kind == Tok::KwF64 || t_[p_ + 1].kind == Tok::KwF32 ||
-                    t_[p_ + 1].kind == Tok::KwFull || t_[p_ + 1].kind == Tok::KwMpit ||
+                    t_[p_ + 1].kind == Tok::KwFull || t_[p_ + 1].kind == Tok::KwValt ||
                     t_[p_ + 1].kind == Tok::KwStr ||
                     (t_[p_ + 1].kind == Tok::Ident && t_[p_ + 1].text != "auto");
                 if (type_start) {
@@ -1574,7 +1584,20 @@ private:
             const std::string ns = t_[p_ + 4].text;
             for (int i = 0; i < 7; ++i) take();            // $ Core : : NS : :
             auto call = mk(ExprKind::Call, gl);
-            call->name = "$Core::" + ns + "::" + take().text;
+            const std::string op = take().text;
+            // `$Core::mpit::*` is the MEMORY MANAGER. Its operations are the
+            // allocation builtins themselves, so the prefix is stripped and
+            // they dispatch exactly like the bare `alloc` / `free` / `alen`.
+            // Anything else under that namespace is a typo and is reported
+            // here rather than as a mysterious "undeclared function".
+            // The FULL name is kept: `$Core::*` entries are either folded to
+            // a value by the compiler ($Core::err::*) or executed by the JER
+            // kernel ($Core::mpit::*), and diagnostics must name the exact
+            // package entry that failed -- never a stripped bare word.
+            if (ns == "mpit" && op != "alloc" && op != "free" && op != "alen")
+                fail("unknown operation '$Core::mpit::" + op +
+                     "' (alloc, free, alen)");
+            call->name = "$Core::" + ns + "::" + op;
             expect(Tok::LParen, "'(' after the GC operation");
             if (!at(Tok::RParen)) {
                 for (;;) {

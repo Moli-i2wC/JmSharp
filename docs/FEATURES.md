@@ -95,7 +95,7 @@ error: image requires feature(s) this runtime was built without: gc
 
 | 项 | 为什么不门禁 |
 |---|---|
-| `alloc` / `mpit` / `str` | 它们是语言的底座，不是「高级功能」 |
+| `alloc` / `valt` / `str` | 它们是语言的底座，不是「高级功能」 |
 | `$include` | 纯文本拼合，编译期就结束了 |
 | `@edit` / `@add` 钩子 | 它们的条件 `#ifdef(___windows___)` 是**运行期**判断，与编译期开关是两件事 |
 | 变更分派（`@root`/`@change`） | 现阶段是 ABI 的一部分，拆开会让映像格式分叉 |

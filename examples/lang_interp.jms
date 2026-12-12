@@ -1,7 +1,7 @@
 // EXPECT 1
 // 符号篇 5: ${} interpolation is folded into STR_FMT / STR_APPEND service
 // calls that concatenate decimal text into a pool-backed byte block. The
-// result is a `str` (2026-12-12: str != mpit), inspected byte by byte.
+// result is a `str` (2026-12-12: str != valt), inspected byte by byte.
 int main() {
     int x = 42;
     str s = `value=${x}`;                   // "value=42"

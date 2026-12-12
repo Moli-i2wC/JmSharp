@@ -39,7 +39,7 @@ int b = [base](int x) { return x + base; }(5);   // 15
 
 ```
 隐藏函数签名：  ret __lambda@L:C(env, p0, p1, ...)
-                      ↑ 环境对象（mpit）   ↑ 用户写的参数
+                      ↑ 环境对象（valt）   ↑ 用户写的参数
 ```
 
 体里对捕获变量的引用，编译成 `env[i]`（i 是捕获列表里的位置）。
@@ -86,7 +86,7 @@ helper(100, 5);   // 105
 |---|---|
 | `m_` 只读 | 隐藏函数必须由 codegen 自己持有，发射时拼接。改动会碰到函数索引分配（`sigs_` 的 index）。 |
 | 环境对象的释放 | 池块谁释放？如果闭包逃逸，必须进入 GC 视野——**闭包和 GC 必须一起设计**，不能只做一半。 |
-| 捕获 `mpit` | 捕获一个池块句柄时，拷贝的是句柄；环境对象存的是句柄，不复制数据。要写进文档，否则用户会以为深拷贝。 |
+| 捕获 `valt` | 捕获一个池块句柄时，拷贝的是句柄；环境对象存的是句柄，不复制数据。要写进文档，否则用户会以为深拷贝。 |
 
 ---
 
@@ -170,7 +170,7 @@ CALL_INDIRECT d=r0 a=r0 imm=0
 
 ### 处理
 
-**撤回 codegen 侧的两处改动**（lambda 作为值、mpit 变量的间接调用），
+**撤回 codegen 侧的两处改动**（lambda 作为值、valt 变量的间接调用），
 只保留 IR 指令定义。理由：半成品比没有更危险——它看起来能编译，跑起来却是错的。
 
 ### 下一步要先确认的事
@@ -181,7 +181,7 @@ CALL_INDIRECT d=r0 a=r0 imm=0
 | b | `POOL_ALLOC` 写入 dst 的是句柄还是别的值？`slot_ref(f,dst) = pool_.alloc(...)` 的返回值含义 |
 | c | 池块句柄的编号是否为 1-based，而 `pool_.get` 期望 0-based |
 
-一条对照实验就能定性：写 `mpit b = alloc(1); b[0] = 7; return b[0];`，
+一条对照实验就能定性：写 `valt b = alloc(1); b[0] = 7; return b[0];`，
 看 `STORE` + `LOAD` 这一对是否自洽。
 
 ---
@@ -199,10 +199,10 @@ CALL_INDIRECT d=r0 a=r0 imm=0
 
 | 位置 | 内容 |
 |---|---|
-| `add_lambda` | 参数表最前面插入 `__env`（mpit） |
+| `add_lambda` | 参数表最前面插入 `__env`（valt） |
 | iife 调用点 | 传一个空块作为环境 |
 | `CALL_INDIRECT` | 句柄在 r0，显式参数从 r1 起 |
-| lambda 作为值 | `POOL_ALLOC` + **静态 STORE（值在 src2）** + 返回 mpit |
+| lambda 作为值 | `POOL_ALLOC` + **静态 STORE（值在 src2）** + 返回 valt |
 
 ### 一个值得记住的坑
 
@@ -216,7 +216,7 @@ CALL_INDIRECT d=r0 a=r0 imm=0
 
 ### 仍不支持
 
-有捕获的逃逸闭包（`mpit f = [x](int a){...}`）仍报错。原因：捕获值必须在**创建时**求值并存进环境块，
+有捕获的逃逸闭包（`valt f = [x](int a){...}`）仍报错。原因：捕获值必须在**创建时**求值并存进环境块，
 而当前"捕获作为前置参数"是在**调用时**传值。要做它，需要把捕获打包进闭包块（真正意义上的环境对象）。
 
 ---
@@ -234,7 +234,7 @@ CALL_INDIRECT d=r0 a=r0 imm=0
 
 | 时机 | 动作 |
 |---|---|
-| **创建**（`mpit f = [base](int x){...};`） | 立即求值 `base`，写进 `block[1]` |
+| **创建**（`valt f = [base](int x){...};`） | 立即求值 `base`，写进 `block[1]` |
 | **调用**（`f(5)`） | 只传显式参数；函数体从 `__env[1]` 读回 `base` |
 
 这是"闭包"与"参数"的分水岭：**参数在调用时求值，捕获在创建时求值**。
@@ -243,7 +243,7 @@ CALL_INDIRECT d=r0 a=r0 imm=0
 
 ```jms
 int base = 100;
-mpit f = [base](int x) { return x + base; };
+valt f = [base](int x) { return x + base; };
 
 f(5);        // 105
 base = 0;    // 改外层

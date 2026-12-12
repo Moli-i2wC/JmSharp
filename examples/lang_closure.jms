@@ -4,10 +4,10 @@
 int double_it(int x) { return x * 2; }
 
 int main() {
-    mpit f = [](int x) { return x * 3; };
+    valt f = [](int x) { return x * 3; };
     int a = f(5);              // 15
 
-    mpit g = [](int x) { return x + 100; };
+    valt g = [](int x) { return x + 100; };
     int b = g(5);              // 105
 
     int c = double_it(5);      // 10：普通函数不受影响

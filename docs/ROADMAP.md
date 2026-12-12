@@ -6,20 +6,20 @@
 
 ## 0. 两条硬约束（先于一切实现选择）
 
-### 0.1 `mpit` 是资源池条目的一等类型
+### 0.1 `valt` 是资源池条目的一等类型
 
-`mpit` = **资源池条目的地址类型**，即池块中某一条目的地址。它不是"用 int
+`valt` = **资源池条目的地址类型**，即池块中某一条目的地址。它不是"用 int
 装句柄的约定"，而是语言里声明得出来的类型：
 
 | 规则 | 表现 |
 |---|---|
-| 产出 | `alloc(n)` 与反引号字符串/插值的结果类型是 `mpit` |
-| 访问 | `p[i]`（静态或动态下标）读/写一个 8 字节条目；**下标基址必须是 `mpit`** |
+| 产出 | `alloc(n)` 与反引号字符串/插值的结果类型是 `valt` |
+| 访问 | `p[i]`（静态或动态下标）读/写一个 8 字节条目；**下标基址必须是 `valt`** |
 | 运算 | 只定义 `==` / `!=`（地址同一性）；`+ - * / % << >>` 与 `< >` 一律编译期拒绝（`E0202`） |
 | 混用 | 与 `int` 混用直接拒绝（`E0201`），**不做隐式转换** |
 | 参数/局部 | 合法；可作函数参数与局部变量，寄存器/帧槽按 1 个槽承载 |
-| 逃生口 | `to_int(p)` 是唯一显式转换，仅用于 FFI/诊断；`to_f64/to_f32/to_full` 拒绝 `mpit` |
-| FFI | `#extern` 的 `i64` 形参接受 `mpit`（ABI 只看见 64 位字），其余位置不接受 |
+| 逃生口 | `to_int(p)` 是唯一显式转换，仅用于 FFI/诊断；`to_f64/to_f32/to_full` 拒绝 `valt` |
+| FFI | `#extern` 的 `i64` 形参接受 `valt`（ABI 只看见 64 位字），其余位置不接受 |
 | 格式化 | `${p}` 拒绝——地址没有文本形式（先 `p[i]` 取值再格式化） |
 
 **实现现状**：类型系统、IR 生成、诊断、示例、护栏全部落地（`examples/lang_mpit.jms`）；
@@ -28,7 +28,7 @@
 `p[i]` 直接寻址 + 边界检查，`free(p)` 从块头反查句柄。这样每次访问少一次
 句柄表查找——这是拿到 84.69% 的必要条件之一。
 
-> **迁移与地址**：白皮书 5.5 的池块迁移会让裸地址失效。规则：**任何 `mpit`
+> **迁移与地址**：白皮书 5.5 的池块迁移会让裸地址失效。规则：**任何 `valt`
 > 一旦被交出，该块即被钉住（pin），不参与迁移**。迁移当前默认关闭，所以这条
 > 规则现在零成本；它把"地址稳定"写成了可检查的语义，而不是运气。
 
@@ -41,7 +41,7 @@
    再降到 C 会让 C 编译器**重新做一遍**寄存器分配、指令选择与调度，等于把
    已经明确的寄存器语义交给一个不了解 JMS 约束的优化器去猜。
 2. **调用约定失控**：生成的 C 会引入编译器自己的 prologue/epilogue、栈保护、
-   `memcpy` 内建、以及对 `mpit` 直接寻址的重排。JMS 想要的"每条 `p[i]` 就是
+   `memcpy` 内建、以及对 `valt` 直接寻址的重排。JMS 想要的"每条 `p[i]` 就是
    一次基址+偏移访问"会被改写成不可预测的形式。
 3. **性能上限**：这类后端的实测通常只有手写汇编的一小部分，因为它在 IR 之上
    又叠了一层**不可控的中间表示**。以 84.69% 为目标时，这不是"稍微慢一点"，
@@ -58,10 +58,10 @@ RISC-V 后续），(b) 不支持的架构明确拒绝（现状）。**任何 IR�
 | 期 | 内容 | 状态 |
 |---|---|---|
 | **P0** | ① `if`/`while`/`for` 块作用域；② 诊断带 `文件:行:列` + 错误码 + 源码片段；③ `jms bench` 进程内基准 | **已完成** |
-| **P0.5** | `mpit` 一等类型（类型规则 + 诊断 + 示例 + 护栏）；IR→C 正式否决；84.69% 目标与度量口径 | **已完成** |
+| **P0.5** | `valt` 一等类型（类型规则 + 诊断 + 示例 + 护栏）；IR→C 正式否决；84.69% 目标与度量口径 | **已完成** |
 | **P1** | IO（`print`/`cout`/`cin`）、`len`、多入口（`@entry`/`@main`）、类形式入口与环境列表、`.msh` 导入、`str`+`@logic`（含 `+`）、`switch`、`argc`/`argv`、`const T&`、模板单态化 | **已完成** |
 | **P1.5** | **已落**：映像 v5（module/import 表）、`$import`、`jms link`（序号平移 + 符号解析 + 签名比对）、实例折叠与重定位、hook 表、`docs/MDLL.md`、远程排队器。**待做**：①mdll 保存带洞 IR（链接期续单态化）；②运行期加载器；③`.ump` 补丁表 | **进行中** |
-| **P2** | `mpit` 直接寻址（块头 + 边界检查 + pin 规则）、内联 SSE 浮点、内联 `LOAD/STORE` 与 `DIV/MOD`、执行器复用 | 待开工，依据见 `BENCHMARKS.md` |
+| **P2** | `valt` 直接寻址（块头 + 边界检查 + pin 规则）、内联 SSE 浮点、内联 `LOAD/STORE` 与 `DIV/MOD`、执行器复用 | 待开工，依据见 `BENCHMARKS.md` |
 | **P3** | `struct` / 数组类型 / 枚举 / 定宽整数；内存模型；ARM64/RISC-V 选择器；调试信息 | 取决于下方决策 |
 
 ## 2. 性能目标：≥ 汇编实现的 84.69%
@@ -98,7 +98,7 @@ T_jms(K) <= T_asm(K) / 0.8469      <=>      T_asm / T_jms >= 0.8469
 2. ~~内联三路比较 `CMP`~~ **已完成**（`cmp` + `setg/setl` + `sub`）
 3. ~~关系改为单条 `IR_ICMP`~~ **已完成**（前端；每个 `if` 从 4 条 IR 降到 1 条）
 4. ~~免调用 RHS 不再 `SPILL`/`RELOAD`~~ **已完成**（前端；`expr_regs` 上界 + 回退）
-5. `mpit` 直接寻址（`LOAD/STORE` 去句柄查找）
+5. `valt` 直接寻址（`LOAD/STORE` 去句柄查找）
 6. 内联浮点与 `LOAD/STORE`
 7. 执行器/代码页复用（把每次 `execute` 的固定成本移出热路径）
 8. ~~常量折进二元指令~~ **已完成**（`x+3`→`lea`、`x*3`→`imul`、`x<3`→`cmp imm`；
@@ -145,7 +145,7 @@ T_jms(K) <= T_asm(K) / 0.8469      <=>      T_asm / T_jms >= 0.8469
 4. 每期：g++ 与 MSVC 双轨全绿、CTest、两套变异测试、`tests/remote/`、
    `verify_ci_jobs.py` 3/3；
 5. 白皮书 mtime 仍须是 2026-11-14 13:50；
-6. **任何设计评审先过两条硬约束**：`mpit` 是否仍是一等类型、是否会让
+6. **任何设计评审先过两条硬约束**：`valt` 是否仍是一等类型、是否会让
    `T_asm / T_jms` 跌破 0.8469。
 
 ---
@@ -205,7 +205,7 @@ T_jms(K) <= T_asm(K) / 0.8469      <=>      T_asm / T_jms >= 0.8469
 | 3 | lambda / 闭包 | 无 | 同一字面量只生成**一份**代码；两份捕获互不干扰 | P1 |
 | 4 | 代码模块 | `$include`/`$import`/mdll | 模块被两处引用时符号只出现一次 | P2 |
 | 5 | 6 层重命名 | 6 级已存在 | 文档与 `level_stat` 命名一致 | P0 |
-| 6 | `mpit.h`：回调注册 + `@edit` 判定 GC | 无 | `@edit` 替换判定函数后回收行为改变 | P2 |
+| 6 | `valt.h`：回调注册 + `@edit` 判定 GC | 无 | `@edit` 替换判定函数后回收行为改变 | P2 |
 | 7 | 并发 + `mps.h` | 无 | 两线程共享一个安全对象 | P3 |
 | 8 | JmsM 包管理 | 无 | 声明依赖并解析到本地包 | P3 |
 | 9 | dbg Layer + 编译器/JER 拆分 | 耦合 | 编译器不链接 JER 可构建；dbg 给出 IR→位置映射 | P2 |
@@ -520,7 +520,7 @@ for (auto x : c) { body }
 
 | # | 缺口 | 影响 |
 |---|---|---|
-| G1 | ~~模板类不支持字段~~ **已支持具体类型字段**（2026-12-11） | 容器可自带 `mpit` + 计数；字段类型**不能是 `T`**（那需要"每个绑定一个类"） |
+| G1 | ~~模板类不支持字段~~ **已支持具体类型字段**（2026-12-11） | 容器可自带 `valt` + 计数；字段类型**不能是 `T`**（那需要"每个绑定一个类"） |
 | G2 | **不支持独立泛型函数** | `@template T max(T a, T b)` 解析失败，只能写在类里 |
 | G3 | ~~只从参数类型推断~~ **已支持上下文反推**（2026-12-11） | 变量声明、赋值、`return` 三处都能提供期望类型；作为**实参**传给别人时仍未接入 |
 | G4 | 无约束 | 用了 `T` 不支持的运算符时，错误在实例化处才出现 |
@@ -644,7 +644,7 @@ str new_default() { return `nofrag`; } ~> [$Core::new::default, #ifdef(___dbg___
 ```jms
 @template
 class Vec {
-    mpit data;                 // 具体类型字段 = 容器状态
+    valt data;                 // 具体类型字段 = 容器状态
     int n;
     int push(T v) { data[n] = v; n = n + 1; return n; }   // T 只在方法里
     int size() { return n; }                              // 不含 T
@@ -672,7 +672,7 @@ v.size();         // 只有一个实例 Vec$size
 ```jms
 @template
 class Vec {
-    mpit data; int n;
+    valt data; int n;
     int push(T v) { data[n] = v; n = n + 1; return n; }
     T get(int i) { return data[i]; }
 } ~> [typename T];
@@ -975,7 +975,7 @@ error: image requires feature(s) this runtime was built without: gc
 
 ### 6.20.4 不受开关约束
 
-`alloc` / `mpit` / `str`、`$include`、`@edit` 钩子（其条件 `#ifdef` 是运行期判断）、
+`alloc` / `valt` / `str`、`$include`、`@edit` 钩子（其条件 `#ifdef` 是运行期判断）、
 变更分派（现阶段属 ABI）。清单与理由见 `docs/FEATURES.md` §6。
 
 ---
@@ -1099,7 +1099,7 @@ tail_pad == size - 最后字段结尾
 
 ---
 
-## 6.24 句柄带 type：str ≠ mpit（2026-12-12 落地）
+## 6.24 句柄带 type：str ≠ valt（2026-12-12 落地）
 
 > 修 SUSPECTS A1/A2/A4。决定见 docs/FIXPLAN.md（句柄布局「type 8 + class 8 + index 48」）。
 
@@ -1111,7 +1111,7 @@ tail_pad == size - 最后字段结尾
 
 - 低 48 位仍是 1-based 块索引（0 = 空），`get/free/get_const/demote` 都剥离高 16 位，
   旧映像（`HT_RAW`，无 tag）原样通过。
-- `HandleType`：`HT_INT`(mpit 槽数组) / `HT_STR` / `HT_OBJ` / `HT_BOX`(full 盒) /
+- `HandleType`：`HT_INT`(valt 槽数组) / `HT_STR` / `HT_OBJ` / `HT_BOX`(full 盒) /
   `HT_ENV`(闭包环境) / `HT_DATA` / `HT_RAW`(旧)。`class_slot` 是 .cls 里的类 id（对象用）。
 
 ### 6.24.2 类型从哪来
@@ -1138,7 +1138,7 @@ tail_pad == size - 最后字段结尾
 | `s == t` / `s != t` | **内容比较**（str_cmp，不再需要 @logic 库） |
 | 其余运算符 | 仍走 @logic 绑定（`$include` 字符串库） |
 
-`same_kind` 去掉「str 与 mpit 同类」的特例：现在严格相等。
+`same_kind` 去掉「str 与 valt 同类」的特例：现在严格相等。
 
 ### 6.24.5 字面量按站点缓存（A4）
 
@@ -1152,12 +1152,12 @@ $ jms -run build/litcache.msrt   # 1000 次循环，块数稳定，result=0
 ### 6.24.6 改了哪些示例
 
 `lang_mpit` / `lang_interp` / `lang_interp_scalar` / `lang_print` / `lang_string`
-从「`mpit s = \`...\`` + `s[0]>>16` 读 8 字节窗口」改为「`str s = \`...\`` + `s[i]` 逐字节」。
-它们之前示范的正是「str 是 mpit」的旧模型。
+从「`valt s = \`...\`` + `s[0]>>16` 读 8 字节窗口」改为「`str s = \`...\`` + `s[i]` 逐字节」。
+它们之前示范的正是「str 是 valt」的旧模型。
 
 ### 6.24.7 验证
 
-94 examples + 87 guards（`index base must be mpit` 守卫改为 `mpit or str`）；res ALL EXAMPLES OK。
+94 examples + 87 guards（`index base must be valt` 守卫改为 `valt or str`）；res ALL EXAMPLES OK。
 
 
 ---

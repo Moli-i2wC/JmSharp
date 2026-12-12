@@ -2,7 +2,7 @@
 // 系统错误统一为 -1；`err_kind(e)` 说明是哪一类；`$Core::err::*` 是具名常量。
 // `free(h)` 是语言层唯一的释放手段（内存 v2：回收由调用者负责）。
 int main() {
-    mpit a = alloc(4);
+    valt a = alloc(4);
     a[0] = 7;
     int v = a[0];
     free(a);                          // 释放后句柄失效
@@ -13,7 +13,7 @@ int main() {
 
     int code2 = 0;
     int kind2 = 0;
-    mpit b = alloc(2);
+    valt b = alloc(2);
     try { int x = b[99]; } catch (e) { code2 = e; kind2 = err_kind(e); break; }  // 越界
     free(b);
 

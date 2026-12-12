@@ -71,7 +71,7 @@ EXAMPLES = [
     ("lang_full_return", "jms", 1),    # full return via a pool box
     ("lang_convert", "jms", 1),        # to_int/to_f64/to_f32/to_full + else if
     ("lang_scope2", "jms", 1),         # if/while/for block scoping
-    ("lang_mpit", "jms", 1),           # mpit as a first-class pool entry type
+    ("lang_valt", "jms", 1),           # valt as a first-class value handle
     ("lang_div_live", "jms", 1),       # IDIV liveness: live values survive
     ("lang_print", "jms", 0),          # print/println/len (stdout)
     ("lang_entries", "jms", 7),        # @entry / @main(priority) default entry

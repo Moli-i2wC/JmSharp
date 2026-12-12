@@ -196,7 +196,7 @@ int main() { int s = `Sum: ${1`; return 0; }
 """, "unterminated"),
 
     ("dynamic subscript out of range", """
-int main() { mpit a = alloc(1); int i = 5; return a[i]; }
+int main() { valt a = alloc(1); int i = 5; return a[i]; }
 """, "out of bounds", "run"),
     ("break outside loop", """
 int main() { break; }
@@ -266,21 +266,21 @@ int main() { int z = 0; return 7 % z; }
     ("divide overflow", """
 int main() { int m = 0 - 9223372036854775807 - 1; int b = 0 - 1; return m / b; }
 """, "integer overflow in division", "run"),
-    ("mpit is not an int", """
+    ("valt is not an int", """
 int main() { int a = alloc(2); return 0; }
-""", "expects int, got mpit"),
-    ("mpit has no arithmetic", """
-int main() { mpit p = alloc(2); return p + p; }
-""", "operator + is not defined for mpit"),
-    ("mpit does not mix with int", """
-int main() { mpit p = alloc(2); return p + 1; }
-""", "cannot combine mpit with int"),
-    ("mpit has no ordering", """
-int main() { mpit p = alloc(2); if (p < p) { return 1; } return 0; }
-""", "operator < is not defined for mpit"),
-    ("index base must be mpit or str", """
+""", "expects int, got valt"),
+    ("valt has no arithmetic", """
+int main() { valt p = alloc(2); return p + p; }
+""", "operator + is not defined for valt"),
+    ("valt does not mix with int", """
+int main() { valt p = alloc(2); return p + 1; }
+""", "cannot combine valt with int"),
+    ("valt has no ordering", """
+int main() { valt p = alloc(2); if (p < p) { return 1; } return 0; }
+""", "operator < is not defined for valt"),
+    ("index base must be valt or str", """
 int main() { int n = 5; return n[0]; }
-""", "index base expects mpit or str, got int"),
+""", "index base expects valt or str, got int"),
     ("missing return", """
 int f(int x) { if (x > 0) { return 1; } }
 int main() { return f(1); }
@@ -859,7 +859,7 @@ def run_multicore_check():
     """Concurrent engines: N threads, one JER each, same image. Proves the
     runtime stays fully multicore (per-instance register file/frames/pool) and
     that nothing in the engine depends on thread affinity."""
-    for name in ("core_calls", "lang_mpit"):
+    for name in ("core_calls", "lang_valt"):
         msrt = BUILD / (name + ".msrt")
         out = invoke(["stress", str(msrt), "--threads=6", "--iters=5"]).stdout
         if "failures=0" not in out:
@@ -1185,7 +1185,7 @@ def run_feature_gate_check():
     tpl = BUILD / "_feat_gen.jms"
     tpl.write_text(
         "@templete\n"
-        "class V { mpit d; int n; int push(T v) { d[n] = v; n = n + 1; return n; } }"
+        "class V { valt d; int n; int push(T v) { d[n] = v; n = n + 1; return n; } }"
         " ~> [typename T];\n"
         "int main() { V v = new V(alloc(2), 0); return v.push(7); }\n",
         encoding="utf-8")

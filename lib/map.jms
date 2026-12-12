@@ -10,8 +10,8 @@ class MapEntry {
 }
 
 class MapStrInt {
-    mpit keys;      // string handles
-    mpit vals;      // int values
+    valt keys;      // string handles
+    valt vals;      // int values
     int  n;         // entries in use
     int  cap;       // capacity
 

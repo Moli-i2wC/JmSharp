@@ -32,8 +32,8 @@
 | `E0102` | `ec::kEntry` | 入口点问题 | 没有 `main`、`main` 带参数或返回非 `int` |
 | `E0103` | `ec::kScope` | 同一作用域重复声明 | `int x = 1; int x = 2;` |
 | `E0104` | `ec::kUndecl` | 名字不在可见作用域 | 用了块内变量、拼错变量名 |
-| `E0201` | `ec::kType` | 类型不匹配 | `bool b = 1;`、`if (1)`、`float x = 1.5full;`、`int a = alloc(2)`（`mpit` 不是 `int`）、`p + 1`（`mpit` 与 `int` 不能混用） |
-| `E0202` | `ec::kOper` | 运算符不适用 | `1.5 << 2`、对浮点用 `%`、`mpit + mpit` / `p < q`（地址只有 `==`/`!=`） |
+| `E0201` | `ec::kType` | 类型不匹配 | `bool b = 1;`、`if (1)`、`float x = 1.5full;`、`int a = alloc(2)`（`valt` 不是 `int`）、`p + 1`（`valt` 与 `int` 不能混用） |
+| `E0202` | `ec::kOper` | 运算符不适用 | `1.5 << 2`、对浮点用 `%`、`valt + valt` / `p < q`（地址只有 `==`/`!=`） |
 | `E0301` | `ec::kCall` | 未知函数 | 调用未声明的函数名 |
 | `E0302` | `ec::kArgs` | 参数个数不符 | `f(1, 2)` 而 `f` 只收 1 个 |
 | `E0303` | `ec::kBudget` | `C = 8` 公共寄存器预算耗尽 | 深层嵌套表达式、`full` 值无处安放、参数寄存器不够 |

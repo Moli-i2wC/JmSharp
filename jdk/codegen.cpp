@@ -185,13 +185,13 @@ private:
 
     Val this_val(size_t line) {
         if (!this_vi_.frame) return {static_cast<int>(this_vi_.slot),
-                                     JType::Mpit, cur_class_ ? cur_class_->name
+                                     JType::Valt, cur_class_ ? cur_class_->name
                                                             : std::string()};
         const int d = temp(line);
         emit(make_inst(IR_RELOAD, R(d), 0, 0,
                        static_cast<int64_t>(this_vi_.slot)));
         next_temp_ = d + 1;
-        return {d, JType::Mpit, cur_class_ ? cur_class_->name : std::string()};
+        return {d, JType::Valt, cur_class_ ? cur_class_->name : std::string()};
     }
 
     const JClass* class_of(const std::string& n) const {
@@ -246,7 +246,7 @@ private:
         if (sigs_.count(name)) return name;
         FuncSig sig;
         sig.ret = (tf.ret == JType::Param) ? bind.at(tf.ret_name) : tf.ret;
-        sig.params.push_back(JType::Mpit);              // this
+        sig.params.push_back(JType::Valt);              // this
         for (const auto& p : tf.params) {
             if (p.type == JType::Param) sig.params.push_back(bind.at(p.type_name));
             else                        sig.params.push_back(p.type);
@@ -516,7 +516,7 @@ private:
             what + " needs the '" + feature_name(bit) +
             "' feature, which is disabled in this build (--features=...)");
     }
-    // A `str` and an `mpit` are DIFFERENT handle kinds (2026-12-12). The
+    // A `str` and a `valt` are DIFFERENT handle kinds (2026-12-12). The
     // handle carries a type tag now, so `len(str)` and `alen(array)` can be
     // told apart at compile time instead of both silently accepting the other.
     static bool same_kind(JType a, JType b) {
@@ -604,7 +604,7 @@ private:
     static bool is_builtin_type_name(const std::string& n) {
         return n == "int" || n == "bool" || n == "str" || n == "f64" ||
                n == "double" || n == "f32" || n == "float" || n == "full" ||
-               n == "mpit";
+               n == "valt" || n == "mpit";
     }
 
     JType type_from_name(const std::string& n, const std::string& tmpl) const {
@@ -614,7 +614,7 @@ private:
         if (n == "f64" || n == "double") return JType::Float;
         if (n == "f32" || n == "float")  return JType::Float32;
         if (n == "full")  return JType::Full;
-        if (n == "mpit")  return JType::Mpit;
+        if (n == "valt" || n == "mpit")  return JType::Valt;
         err(1, ec::kType,
             "@instantiate names an unknown type '" + n + "' (template '" +
             tmpl + "')");
@@ -766,7 +766,7 @@ private:
                     err(fl.line, ec::kType,
                         "template '" + jt.name + "' cannot have a field of type '" +
                         "T': give the field a concrete type (container state is " +
-                        "mpit/int; the element type only appears in methods)");
+                        "valt/int; the element type only appears in methods)");
                 jc->fields.push_back(fl);
             }
             classes_[jt.name] = jc.get();
@@ -779,7 +779,7 @@ private:
             for (const auto& meth : c.methods) {
                 FuncSig sig;
                 sig.ret = meth.ret;
-                sig.params.push_back(JType::Mpit);      // this
+                sig.params.push_back(JType::Valt);      // this
                 for (const auto& p : meth.params) sig.params.push_back(p.type);
                 sig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
                 sigs_[c.name + "$" + meth.name] = sig;
@@ -1030,7 +1030,7 @@ private:
     Val coerce(Val v, JType want, DiagPos line, const std::string& where) {
         if (same_kind(v.type, want)) {
             // Keep the declared type: `str s = \`hi\`` must be a str, not an
-            // mpit that merely looks like one.
+            // valt that merely looks like one.
             return {v.reg, want};
         }
         // A widening/narrowing conversion writes in place, so a variable read
@@ -1108,9 +1108,9 @@ private:
         auto inst = make_inst(append ? IR_STR_APPEND : IR_STR_FMT,
                               R(d), R(a.reg), R(b.reg), 0);
         if (e.op == "$fmt" && !append) {
-            if (b.type == JType::Mpit)
+            if (b.type == JType::Valt)
                 err({e.line, e.col}, ec::kType,
-                    "mpit has no text form: a pool entry address is not a value "
+                    "valt has no text form: a pool handle is not a value "
                     "(index it, or convert the entry with to_int)");
             // flags select the scalar formatter (see IR_STR_FMT).
             inst.flags = b.type == JType::Float   ? 1
@@ -1157,7 +1157,7 @@ private:
             }
             case ExprKind::StrLit: {
                 // 符号篇 5: a backquoted string is a pool-backed byte block.
-                // Its value is the ENTRY ADDRESS of that block (`mpit`), so it
+                // Its value is a handle to that block (`valt`), so it
                 // can be indexed but not added to an integer.
                 // The bytes go to the read-only DATA section once; the code
                 // carries an offset. A 20-byte literal used to cost 3 MOV_IMM64
@@ -1179,7 +1179,7 @@ private:
             }
             case ExprKind::ArrayLit: {
                 // `{1, 2, 3}` as an argument: an int64 slot array, allocated
-                // fresh and filled element by element. Its type is `mpit` and
+                // fresh and filled element by element. Its type is `valt` and
                 // its length is the number of elements (alen reads it back).
                 // Element type is int64 (the only array element kind today).
                 const int h = temp(e.line);
@@ -1196,7 +1196,7 @@ private:
                                    static_cast<int64_t>(i) * 8));
                 }
                 const int rd = reload_value(hs, e.line);
-                return {rd, JType::Mpit};
+                return {rd, JType::Valt};
             }
             case ExprKind::New: {
                 // `new ts[2](...)`: descriptor 2 of the type list `ts`. The
@@ -1312,14 +1312,14 @@ private:
                     }
                 }
                 Val a = eval(*e.a, base);
-                // `mpit p[i]` indexes an 8-byte slot; `str s[i]` indexes a
+                // `valt p[i]` indexes an 8-byte slot; `str s[i]` indexes a
                 // BYTE (returns the unsigned char, 0..255). The handle type is
                 // passed through the LOAD flags so the runtime can reject a
                 // mistyped handle instead of reading it through the wrong lens.
                 const bool is_str = (a.type == JType::Str);
-                if (a.type != JType::Mpit && a.type != JType::Str)
+                if (a.type != JType::Valt && a.type != JType::Str)
                     err({e.line, e.col}, ec::kType,
-                        std::string("index base expects mpit or str, got ") +
+                        std::string("index base expects valt or str, got ") +
                             jtype_name(a.type));
                 int d = temp(e.line);
                 if (e.b->kind == ExprKind::IntLit && e.b->ival >= 0) {
@@ -1477,7 +1477,7 @@ private:
                                    static_cast<int64_t>((ci + 1) * 8)));
                 }
                 next_temp_ = d + 1;
-                return {d, JType::Mpit};
+                return {d, JType::Valt};
             }
             case ExprKind::StrInterp:
                 err({e.line, e.col}, ec::kInternal, "unexpanded string interpolation");
@@ -1687,14 +1687,14 @@ private:
                 // A pool entry address is an ADDRESS, not a number: only
                 // identity comparison is defined. Everything else must go
                 // through p[i] to read the entry it points at.
-                if (a.type == JType::Mpit || b.type == JType::Mpit) {
+                if (a.type == JType::Valt || b.type == JType::Valt) {
                     if (a.type != b.type)
                         err({e.line, e.col}, ec::kType,
-                            std::string("cannot combine mpit with ") +
-                            jtype_name(a.type == JType::Mpit ? b.type : a.type));
+                            std::string("cannot combine valt with ") +
+                            jtype_name(a.type == JType::Valt ? b.type : a.type));
                     if (e.op != "==" && e.op != "!=")
                         err({e.line, e.col}, ec::kOper,
-                            "operator " + e.op + " is not defined for mpit; "
+                            "operator " + e.op + " is not defined for valt; "
                             "a pool entry address has no arithmetic "
                             "(use p[i] to read or write entries)");
                     return eval_compare(e.op, a.reg, b.reg, e.line, base);
@@ -1866,7 +1866,7 @@ private:
         if (want == JType::Int) {
             // Address -> integer is the explicit FFI escape hatch (the ABI sees
             // a handle). It is never implicit: `int x = alloc(n)` is an error.
-            if (v.type == JType::Mpit) { next_temp_ = v.reg + 1; return {v.reg, JType::Int}; }
+            if (v.type == JType::Valt) { next_temp_ = v.reg + 1; return {v.reg, JType::Int}; }
             if (v.type == JType::Bool) { next_temp_ = v.reg + 1; return {v.reg, JType::Int}; }
             if (v.type == JType::Float32) {
                 emit(make_inst(IR_F32_TO_F64, R(v.reg), R(v.reg), 0, 0));
@@ -1879,7 +1879,7 @@ private:
         }
         if (v.type == JType::Bool)
             err(ln, ec::kConvert, w + " cannot take bool; use to_int(x) first");
-        if (v.type == JType::Mpit)
+        if (v.type == JType::Valt)
             err(ln, ec::kConvert, w + " cannot take mpit; a pool entry address "
                                      "is not a number (use to_int for FFI)");
 
@@ -1932,7 +1932,7 @@ private:
             case JType::Float32: kind = 2; break;
             case JType::Float:   kind = 3; break;
             case JType::Full:    kind = 4; break;
-            case JType::Mpit:
+            case JType::Valt:
             case JType::Str:     kind = 5; break;
             default:
                 err({line, 1}, ec::kType,
@@ -2203,7 +2203,7 @@ private:
         std::vector<uint32_t> parked;
         std::vector<JType> types;
         parked.push_back(spill_value(this_reg));
-        types.push_back(JType::Mpit);
+        types.push_back(JType::Valt);
         int win = 0;
         for (const auto& a : args) {
             Val v = eval(*a, temp_base_ + win);
@@ -2340,7 +2340,7 @@ private:
         // closure block, explicit arguments start at r1.
         {
             JParam envp;
-            envp.type = JType::Mpit;
+            envp.type = JType::Valt;
             envp.name = "__env";
             f->params.insert(f->params.begin(), envp);
         }
@@ -2564,7 +2564,7 @@ private:
                 Val v = eval(*e.args[0], base);
                 // An object IS a pool handle; both forms are accepted so a
                 // class instance can be tracked/demoted directly.
-                if (v.type != JType::Mpit && v.type != JType::Obj)
+                if (v.type != JType::Valt && v.type != JType::Obj)
                     err({e.line, e.col}, ec::kType,
                         "$Core::GC::" + op + " expects a pool handle or object");
                 hreg = v.reg;
@@ -2577,7 +2577,7 @@ private:
         // `f(3)` where `f` holds a closure block: an indirect call.
         {
             auto vit = vars_.find(e.name);
-            if (vit != vars_.end() && vit->second.type == JType::Mpit) {
+            if (vit != vars_.end() && vit->second.type == JType::Valt) {
                 std::vector<uint32_t> parked;
                 if (vit->second.frame)
                     parked.push_back(spill_value(
@@ -2659,25 +2659,26 @@ private:
         }
         // 符号篇 7: alloc(n) returns a pool handle of n int64 elements.
         // Size is a compile-time fact (the IR POOL_ALLOC immediate).
-        if (e.name == "alloc" && e.dispatch_seq < 0) {
+        if (e.dispatch_seq < 0 &&
+            (e.name == "alloc" || e.name == "$Core::mpit::alloc")) {
             if (e.args.size() != 1)
-                err({e.line, e.col}, ec::kBuiltin, "alloc expects one element count");
+                err({e.line, e.col}, ec::kBuiltin, e.name + " expects one element count");
             // A literal keeps the size in the instruction (fast path, no
             // register). A runtime length goes through src2 with imm = -1, so
             // containers can size themselves from a parameter.
             if (e.args[0]->kind == ExprKind::IntLit) {
                 if (e.args[0]->ival <= 0)
                     err({e.line, e.col}, ec::kBuiltin,
-                        "alloc expects a positive element count");
+                        e.name + " expects a positive element count");
                 const int d = temp(e.line);
                 emit(make_inst(IR_POOL_ALLOC, R(d), alloc_src1(4, HT_INT), 0,
                                static_cast<int64_t>(e.args[0]->ival) * 8));
                 next_temp_ = d + 1;
-                return {d, JType::Mpit};
+                return {d, JType::Valt};
             }
             Val n = eval(*e.args[0], base);
             if (n.type != JType::Int)
-                err({e.line, e.col}, ec::kBuiltin, "alloc expects an int element count");
+                err({e.line, e.col}, ec::kBuiltin, e.name + " expects an int element count");
             const uint32_t sn = spill_value(n.reg);
             const int rn = reload_value(sn, e.line);
             const int three = temp(e.line);
@@ -2687,7 +2688,7 @@ private:
             const int d = temp(e.line);
             emit(make_inst(IR_POOL_ALLOC, R(d), alloc_src1(4, HT_INT), R(bytes), -1));
             next_temp_ = d + 1;
-            return {d, JType::Mpit};
+            return {d, JType::Valt};
         }
         // argc() / argv(i): the runner's arguments, not the image's.
         if (e.dispatch_seq < 0 && e.name == "argc" && e.args.empty()) {
@@ -2735,7 +2736,7 @@ private:
             if (e.args.size() != 3)
                 err({e.line, e.col}, ec::kArgs, "'sset' expects 3 arguments");
             Val base_v = eval(*e.args[0], base);
-            require_type(base_v.type, JType::Mpit, {e.line, e.col}, "sset base");
+            require_type(base_v.type, JType::Valt, {e.line, e.col}, "sset base");
             const uint32_t bp = spill_value(base_v.reg);
             Val iv = eval(*e.args[1], base);
             require_type(iv.type, JType::Int, {e.line, e.col}, "sset index");
@@ -2764,7 +2765,7 @@ private:
             if (e.args.size() != 2)
                 err({e.line, e.col}, ec::kArgs, "'sget' expects 2 arguments");
             Val base_v = eval(*e.args[0], base);
-            require_type(base_v.type, JType::Mpit, {e.line, e.col}, "sget base");
+            require_type(base_v.type, JType::Valt, {e.line, e.col}, "sget base");
             const uint32_t bp = spill_value(base_v.reg);
             Val iv = eval(*e.args[1], base);
             require_type(iv.type, JType::Int, {e.line, e.col}, "sget index");
@@ -2782,13 +2783,14 @@ private:
         }
         // `free(h)`: release a pool block. Memory v2 makes reclamation the
         // caller's job, and until now the language had no way to say it.
-        if (e.dispatch_seq < 0 && e.name == "free") {
+        if (e.dispatch_seq < 0 &&
+            (e.name == "free" || e.name == "$Core::mpit::free")) {
             if (e.args.size() != 1)
-                err({e.line, e.col}, ec::kArgs, "'free' expects 1 argument");
+                err({e.line, e.col}, ec::kArgs, e.name + " expects 1 argument");
             Val v = eval(*e.args[0], base);
-            if (v.type != JType::Mpit && v.type != JType::Obj)
+            if (v.type != JType::Valt && v.type != JType::Obj)
                 err({e.line, e.col}, ec::kType,
-                    std::string("'free' expects a pool handle, got ") +
+                    e.name + " expects a valt handle, got " +
                         jtype_name(v.type));
             emit(make_inst(IR_FREE, 0, R(v.reg), 0, 0));
             return {0, JType::Void};
@@ -2830,11 +2832,12 @@ private:
             next_temp_ = d + 1;
             return {d, JType::Int};
         }
-        if (e.dispatch_seq < 0 && e.name == "alen") {
+        if (e.dispatch_seq < 0 &&
+            (e.name == "alen" || e.name == "$Core::mpit::alen")) {
             if (e.args.size() != 1)
-                err({e.line, e.col}, ec::kArgs, "'alen' expects 1 argument");
+                err({e.line, e.col}, ec::kArgs, e.name + " expects 1 argument");
             Val v = eval(*e.args[0], base);
-            require_type(v.type, JType::Mpit, {e.line, e.col}, "alen");
+            require_type(v.type, JType::Valt, {e.line, e.col}, e.name);
             const int d = temp(e.line);
             emit(make_inst(IR_ALEN, R(d), R(v.reg), 0, 0));
             next_temp_ = d + 1;
@@ -2991,9 +2994,9 @@ private:
         for (size_t k = 0; k < argv.size(); ++k) {
             const size_t i = argv[k];
             Val v = eval(*e.args[i], base);
-            // The ABI only sees 64-bit words, so an mpit may be handed to an
+            // The ABI only sees 64-bit words, so a valt may be handed to an
             // extern that declares i64. It stays an error everywhere else.
-            if (!(sig.is_extern && v.type == JType::Mpit &&
+            if (!(sig.is_extern && v.type == JType::Valt &&
                   sig.params[k] == JType::Int))
                 v = coerce(v, sig.params[k], {e.args[i]->line, e.args[i]->col},
                            "argument " + std::to_string(k + 1) + " of '" + e.name + "'");
@@ -3195,10 +3198,10 @@ private:
                         emit(make_inst(IR_STORE, 0, R(hr), R(it.reg),
                                        static_cast<int64_t>(i) * 8));
                     }
-                    VarInfo vi = alloc_var(JType::Mpit, s.line);
+                    VarInfo vi = alloc_var(JType::Valt, s.line);
                     vi.array_len = static_cast<size_t>(s.array_len);
                     vars_[s.name] = vi;
-                    store_var(vi, {reload_value(hs, s.line), JType::Mpit}, s.line);
+                    store_var(vi, {reload_value(hs, s.line), JType::Valt}, s.line);
                     break;
                 }
                 if (decl == JType::Type) {
@@ -3291,9 +3294,9 @@ private:
                     // of `this` first, then store through it.
                     const int fi = field_index(cur_class_, s.name);
                     if (fi >= 0) {
-                        if (cur_class_->fields[fi].type != JType::Mpit)
+                        if (cur_class_->fields[fi].type != JType::Valt)
                             err({s.line, s.col}, ec::kType,
-                                "indexed assignment needs an mpit field; '" +
+                                "indexed assignment needs an valt field; '" +
                                 s.name + "' is " +
                                 jtype_name(cur_class_->fields[fi].type));
                         const int hreg = temp(s.line);
@@ -3333,9 +3336,9 @@ private:
                 }
                 if (it == vars_.end())
                     err({s.line, s.col}, ec::kUndecl, "index assignment to undeclared '" + s.name + "'");
-                if (it->second.type != JType::Mpit)
+                if (it->second.type != JType::Valt)
                     err({s.line, s.col}, ec::kType,
-                        "indexed assignment needs an mpit base; '" + s.name +
+                        "indexed assignment needs an valt base; '" + s.name +
                         "' is " + jtype_name(it->second.type));
                 int handle;
                 if (it->second.frame) {
@@ -3419,7 +3422,7 @@ private:
                 // call result such as `switch(error())` hits this).
                 const uint32_t subj_park = spill_value(subj.reg);
                 const bool str_subject = (subj.type == JType::Str ||
-                                          subj.type == JType::Mpit);
+                                          subj.type == JType::Valt);
                 if (!str_subject && subj.type != JType::Int &&
                     subj.type != JType::Bool)
                     err({s.line, s.col}, ec::kType,
@@ -3481,7 +3484,7 @@ private:
                     case JType::Bool:    kind = 1; break;
                     case JType::Float32: kind = 2; break;
                     case JType::Float:   kind = 3; break;
-                    case JType::Mpit:
+                    case JType::Valt:
                     case JType::Str:     kind = 4; break;
                     default:
                         err({s.line, s.col}, ec::kType,
@@ -3819,7 +3822,7 @@ private:
                 }
 
                 if (arr->second.array_len == 0 &&
-                    arr->second.type != JType::Mpit)
+                    arr->second.type != JType::Valt)
                     err({s.line, s.col}, ec::kType,
                         "range-for needs an array: '" + s.expr->name +
                         "' is neither fixed-length nor a pool block");
@@ -4001,7 +4004,7 @@ private:
     // that live in the pool map here; scalars never allocate.
     static uint8_t handle_type_of(JType t) {
         switch (t) {
-            case JType::Mpit: return HT_INT;
+            case JType::Valt: return HT_INT;
             case JType::Str:  return HT_STR;
             case JType::Obj:  return HT_OBJ;
             default:          return HT_RAW;
@@ -4021,7 +4024,7 @@ private:
             case JType::Float:   return CT_FLOAT;
             case JType::Float32: return CT_FLOAT32;
             case JType::Full:    return CT_FULL;
-            case JType::Mpit:    return CT_MPIT;
+            case JType::Valt:    return CT_MPIT;
             case JType::Str:     return CT_STR;
             case JType::Void:    return CT_VOID;
             case JType::Type:    return CT_TYPE;
@@ -4101,8 +4104,8 @@ private:
         int arg_reg = 0;
         has_this_ = false;
         if (cur_class_) {
-            this_vi_ = alloc_var(JType::Mpit, f.line);
-            store_var(this_vi_, {0, JType::Mpit}, f.line);
+            this_vi_ = alloc_var(JType::Valt, f.line);
+            store_var(this_vi_, {0, JType::Valt}, f.line);
             has_this_ = true;
             arg_reg = 1;
         }

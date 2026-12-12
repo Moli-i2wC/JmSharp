@@ -1,7 +1,7 @@
 // EXPECT 16
 @template
 class V {
-    mpit d;
+    valt d;
     int n;
     int push(T v) { d[n] = v; n = n + 1; return n; }
     T get(int i) { return d[i]; }
@@ -10,7 +10,7 @@ class V {
 int pick(V v) { return v.get(0); }          
 
 int main() {
-    mpit d = alloc(8);
+    valt d = alloc(8);
     V v = new V(d, 0);
     v.push(7);
     v.push(9);

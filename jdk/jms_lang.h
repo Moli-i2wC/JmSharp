@@ -43,7 +43,7 @@ Program compile_jms(const std::string& source,
 // ---------------------------------------------------------------------------
 enum class Tok : uint8_t {
     End, Ident, IntLit, F64Lit, F32Lit, FullLit,
-    KwInt, KwBool, KwVoid, KwF64, KwF32, KwFull, KwMpit, KwStr, KwTrue, KwFalse,
+    KwInt, KwBool, KwVoid, KwF64, KwF32, KwFull, KwValt, KwStr, KwTrue, KwFalse,
     Dot,                                         // `p.x`
     KwIf, KwElse, KwWhile, KwFor, KwBreak, KwContinue, KwReturn,
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
@@ -69,7 +69,9 @@ std::vector<Token> lex_jms(const std::string& source);
 // ---------------------------------------------------------------------------
 // AST
 // ---------------------------------------------------------------------------
-// `Mpit` is the resource-pool entry type: the address of one entry inside a
+// `Valt` is the VALUE TYPE: a handle to one pool block (an int64 slot array).
+// It used to be spelled `mpit`, which was a category error -- `mpit` is the
+// memory MANAGER ($Core::mpit), not the thing it hands out.
 // pool block. It is FIRST CLASS — a declared type, not an int convention — so
 // `alloc(n)` yields it, `p[i]` requires it, and arithmetic on it is rejected at
 // compile time. Its 64-bit carriage is that entry address.
@@ -80,7 +82,7 @@ std::vector<Token> lex_jms(const std::string& source);
 // Stmt::type_name, the same slot a template parameter uses.
 // `Type` is cit's outward type: a value that names a class or a builtin type.
 // It is only good for `new t(...)` and `$Core::Cit::*` queries.
-enum class JType : uint8_t { Int, Bool, Void, Error, Float, Float32, Full, Mpit,
+enum class JType : uint8_t { Int, Bool, Void, Error, Float, Float32, Full, Valt,
                              Str, Param, Obj, Type };
 const char* jtype_name(JType t);
 

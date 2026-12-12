@@ -3,7 +3,7 @@
 // when their immediate is -1, so no new opcode or .msrt revision is needed.
 // Out-of-range indices are rejected by the existing service-stub bounds check.
 int main() {
-    mpit a = alloc(3);
+    valt a = alloc(3);
     a[0] = 10;
     a[1] = 20;
     a[2] = 32;

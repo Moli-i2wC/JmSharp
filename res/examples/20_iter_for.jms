@@ -2,7 +2,7 @@
 class Arr {
 // 完整的迭代器协议：容器给 begin/end，迭代器给 !=/++/*，全部走 @logic。
 // for (auto x : a) 展开成一串直接 CALL，编译器不认识具体容器。
-    mpit data;
+    valt data;
     int n;
 }
 
@@ -35,12 +35,12 @@ ArrIt step(ArrIt it) {
 @logic
 int deref(ArrIt it) {
     Arr a = it.a;
-    mpit d = a.data;
+    valt d = a.data;
     return d[it.pos];
 } ~> ["*", {}, <ArrIt>];
 
 int main() {
-    mpit d = alloc(4);
+    valt d = alloc(4);
     d[0] = 1; d[1] = 2; d[2] = 3; d[3] = 4;
     Arr a = new Arr(d, 4);
 

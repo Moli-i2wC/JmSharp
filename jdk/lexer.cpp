@@ -19,7 +19,7 @@ const std::unordered_map<std::string, Tok>& keywords() {
         {"double", Tok::KwF64},    {"f64", Tok::KwF64},
         {"float", Tok::KwF32},     {"f32", Tok::KwF32},
         {"full", Tok::KwFull},
-        {"mpit", Tok::KwMpit},
+        {"valt", Tok::KwValt},
         {"str", Tok::KwStr},
         {"str", Tok::KwStr},
         {"true", Tok::KwTrue},
@@ -49,7 +49,7 @@ const char* jtype_name(JType t) {
         case JType::Float: return "f64";
         case JType::Float32: return "f32";
         case JType::Full:  return "full";
-        case JType::Mpit:  return "mpit";
+        case JType::Valt:  return "valt";
         case JType::Str:   return "str";
         case JType::Type:  return "type";
         case JType::Obj:   return "object";

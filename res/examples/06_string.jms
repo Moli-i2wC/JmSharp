@@ -22,7 +22,7 @@ class StringMain {
         if (!(a == b))    { cout << `a != b\n`; }      // 没有 != 绑定，用取反
         if (`abc` < `abd`) { cout << `abc < abd\n`; }
 
-        // str 的下标是按 8 字节"字"寻址（mpit 视角），不是按字符。
+        // str 的下标是按 8 字节"字"寻址（valt 视角），不是按字符。
         // 需要逐字符处理时请用 str_cmp 这类运行时原语，而不是 s[i]。
         cout << `str_cmp(a, Hello)=` << str_cmp(a, `Hello`) << `\n`;
         cout << `str_cmp(a, b)=` << str_cmp(a, b) << `\n`;

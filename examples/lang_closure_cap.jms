@@ -3,7 +3,7 @@
 // 之后改外层变量不影响它——这才是闭包，不是延迟绑定参数。
 int main() {
     int base = 100;
-    mpit f = [base](int x) { return x + base; };
+    valt f = [base](int x) { return x + base; };
 
     int a = f(5);       // 105
     base = 0;           // 改外层

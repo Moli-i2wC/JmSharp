@@ -1,9 +1,9 @@
 // EXPECT 100
 // 容器协议 v0：任何池块都能迭代。
 //  - 定长数组 `int a[3]`：编译期展开，零开销；
-//  - 运行期长度的 `mpit`：用块自己的元素数（alen）驱动一个真循环。
+//  - 运行期长度的 `valt`：用块自己的元素数（alen）驱动一个真循环。
 int main() {
-    mpit a = alloc(5);
+    valt a = alloc(5);
     int k = 0;
     while (k < 5) { a[k] = k * 10; k = k + 1; }
 
