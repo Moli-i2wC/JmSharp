@@ -1002,16 +1002,16 @@ bool spec_protocol_selftest() {
     MemoryPool pool;
     int64_t a = pool.alloc(1, 64);
     if (pool.level_of(a) != 1 || !pool.exposes_raw_ptr(a)) return false;
-    uint8_t* p0 = pool.get(a)->bytes.data();
+    uint8_t* p0 = pool.get(a)->data;
     for (int i = 0; i < 100; ++i)                       // address stability
-        if (pool.get(a)->bytes.data() != p0) return false;
-    pool.get(a)->bytes[0] = 0xAB;
+        if (pool.get(a)->data != p0) return false;
+    pool.get(a)->data[0] = 0xAB;
     if (pool.flash_blocks() != 0 || pool.ram_blocks() != 1) return false;
 
     if (!pool.demote(a)) return false;
     if (pool.flash_blocks() != 1 || pool.ram_blocks() != 0) return false;
     if (pool.level_of(a) != 6 || pool.exposes_raw_ptr(a)) return false;
-    if (pool.get(a)->bytes[0] != 0xAB) return false;    // transparent load
+    if (pool.get(a)->data[0] != 0xAB) return false;    // transparent load
     if (pool.flash_blocks() != 0 || pool.loads() == 0) return false;
     if (pool.demotions() != 1) return false;
 
@@ -1080,7 +1080,11 @@ void LogicStack::clear() {
 // Memory model v2. RAM holds executable data and never moves; FLASH holds
 // demoted (cold, long-resident) payloads. There is no compaction and no
 // automatic reclamation: `free` is explicit, `$Core::GC` only demotes.
-MemoryPool::MemoryPool() {}
+MemoryPool::MemoryPool() {
+    // Reserve once so Block addresses stay stable for the whole run.
+    blocks_.reserve(kBlockReserve);
+    arena_.reserve(1u << 20);       // 1 MiB initial arena, grows geometrically
+}
 
 uint64_t MemoryPool::now_ms() {
     using namespace std::chrono;
@@ -1088,22 +1092,88 @@ uint64_t MemoryPool::now_ms() {
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+// Arena allocation: first-fit over freed spans, else a bump from arena_used_.
+// Everything is 8-byte aligned so an int64 slot never straddles a boundary.
+uint8_t* MemoryPool::arena_take(uint32_t size) {
+    const uint32_t need = (size + 7u) & ~7u;
+    for (size_t i = 0; i < spans_.size(); ++i) {
+        if (spans_[i].len < need) continue;
+        const uint32_t off = spans_[i].off;
+        spans_[i].off += need;
+        spans_[i].len -= need;
+        if (spans_[i].len == 0) spans_.erase(spans_.begin() + static_cast<long>(i));
+        std::memset(arena_.data() + off, 0, need);
+        return arena_.data() + off;
+    }
+    if (arena_used_ + need > arena_.size()) {
+        // Grow geometrically; the arena never moves existing bytes because the
+        // copy below re-homes nothing -- data pointers are computed from
+        // arena_.data() at allocation time, so a realloc would invalidate them.
+        // Therefore growth happens BEFORE any block points into the new tail,
+        // and old bytes are copied to the same offsets in the new buffer.
+        const size_t want = std::max<size_t>(arena_.size() * 2, arena_used_ + need);
+        std::vector<uint8_t> bigger(want, 0);
+        // Capture the OLD base BEFORE the vector is replaced: computing
+        // `b.data - arena_.data()` after the move subtracts a pointer into a
+        // freed buffer from one into the new buffer (UB, and the offset comes
+        // out garbage -- it corrupted filesystem path strings in lang_fs).
+        uint8_t* old_base = arena_.empty() ? nullptr : arena_.data();
+        if (old_base) std::memcpy(bigger.data(), old_base, arena_used_);
+        arena_ = std::move(bigger);
+        // Existing blocks must be re-pointed: their offsets are unchanged.
+        if (old_base) {
+            for (auto& b : blocks_)
+                if (b.alive && b.data && b.state == RAM)
+                    b.data = arena_.data() + (b.data - old_base);
+        }
+    }
+    const uint32_t off = static_cast<uint32_t>(arena_used_);
+    arena_used_ += need;
+    std::memset(arena_.data() + off, 0, need);
+    return arena_.data() + off;
+}
+
+void MemoryPool::arena_give(uint8_t* p, uint32_t size) {
+    if (!p || size == 0) return;
+    const uint32_t need = (size + 7u) & ~7u;
+    const uint32_t off = static_cast<uint32_t>(p - arena_.data());
+    Span sp{off, need};
+    // Insert sorted by offset, then merge with both neighbours so a freed
+    // block does not fragment the arena.
+    size_t i = 0;
+    while (i < spans_.size() && spans_[i].off < off) ++i;
+    spans_.insert(spans_.begin() + static_cast<long>(i), sp);
+    for (size_t k = 0; k + 1 < spans_.size();) {
+        if (spans_[k].off + spans_[k].len == spans_[k + 1].off) {
+            spans_[k].len += spans_[k + 1].len;
+            spans_.erase(spans_.begin() + static_cast<long>(k + 1));
+        } else {
+            ++k;
+        }
+    }
+}
+
 bool MemoryPool::alloc_ram(uint32_t size, bool frag, int64_t& out_handle,
                           uint8_t type, uint8_t cls, uint32_t depth) {
     if (size == 0 || size > (1u << 24)) return false;
     if (ram_used_ + size > ram_cap_) return false;
-    auto b = std::make_unique<Block>();
-    b->bytes.assign(size, 0);
-    b->state  = RAM;
-    b->frag   = frag;
-    b->size   = size;
-    b->htype  = type;
-    b->hclass = cls;
-    b->alloc_depth = depth;
-    b->last_access_ms = now_ms();
-    b->cold   = 0.0;
+    // Reallocation would invalidate every Block* the runtime is holding.
+    if (blocks_.size() >= kBlockReserve)
+        fk(EK_POOL, "pool block limit reached (" +
+                        std::to_string(kBlockReserve) + ")");
+    Block b;
+    b.data   = arena_take(size);
+    b.alive  = true;
+    b.state  = RAM;
+    b.frag   = frag;
+    b.size   = size;
+    b.htype  = type;
+    b.hclass = cls;
+    b.alloc_depth = depth;
+    b.last_access_ms = now_ms();
+    b.cold   = 0.0;
     ram_used_ += size;
-    blocks_.push_back(std::move(b));
+    blocks_.push_back(b);
     out_handle = make_handle(type, cls,
                              static_cast<uint64_t>(blocks_.size()));
     return true;
@@ -1133,13 +1203,15 @@ MemoryPool::Block* MemoryPool::get(int64_t handle) {
 }
 
 MemoryPool::Block* MemoryPool::get_by_index(uint64_t idx) {
-    Block* b = blocks_[idx - 1].get();
-    if (!b) return nullptr;
+    Block* b = &blocks_[idx - 1];
+    if (!b->alive) return nullptr;
     if (b->state == FLASH) {
         auto it = flash_.find(static_cast<int64_t>(idx));
         if (it == flash_.end())
             fk(EK_HANDLE, "FLASH block has no backing bytes (corrupt handle)");
-        b->bytes = std::move(it->second);
+        b->data = arena_take(b->size);
+        std::memcpy(b->data, it->second.data(), b->size);
+        it->second = {};
         flash_.erase(it);
         flash_used_ -= b->size;
         ram_used_   += b->size;
@@ -1168,8 +1240,8 @@ int64_t MemoryPool::str_literal(uint32_t data_offset, const uint8_t* src,
     if (it != str_literals_.end()) return it->second;
     const int64_t h = alloc_typed(HT_STR, 0, padded_size, true);
     Block* b = get(h);
-    if (len) std::memcpy(b->bytes.data(), src, len);
-    std::memset(b->bytes.data() + len, 0, padded_size - len);
+    if (len) std::memcpy(b->data, src, len);
+    std::memset(b->data + len, 0, padded_size - len);
     str_literals_[data_offset] = h;
     return h;
 }
@@ -1178,20 +1250,24 @@ int64_t MemoryPool::str_literal(uint32_t data_offset, const uint8_t* src,
 const MemoryPool::Block* MemoryPool::get_const(int64_t handle) const {
     const uint64_t idx = handle_index(static_cast<uint64_t>(handle));
     if (idx == 0 || idx > blocks_.size()) return nullptr;
-    return blocks_[idx - 1].get();
+    const Block& b = blocks_[idx - 1];
+    return b.alive ? &b : nullptr;
 }
 
 void MemoryPool::free(int64_t handle) {
     const uint64_t idx = handle_index(static_cast<uint64_t>(handle));
     if (idx == 0 || idx > blocks_.size()) return;
-    auto& b = blocks_[idx - 1];
-    if (!b) return;
-    if (b->state == RAM) ram_used_ = (ram_used_ >= b->size) ? ram_used_ - b->size : 0;
-    else {
-        flash_used_ = (flash_used_ >= b->size) ? flash_used_ - b->size : 0;
+    Block& b = blocks_[idx - 1];
+    if (!b.alive) return;
+    if (b.state == RAM) {
+        arena_give(b.data, b.size);
+        ram_used_ = (ram_used_ >= b.size) ? ram_used_ - b.size : 0;
+    } else {
+        flash_used_ = (flash_used_ >= b.size) ? flash_used_ - b.size : 0;
         flash_.erase(static_cast<int64_t>(idx));
     }
-    b.reset();
+    b.data  = nullptr;
+    b.alive = false;
 }
 
 uint8_t MemoryPool::state_of(int64_t handle) const {
@@ -1210,8 +1286,8 @@ bool MemoryPool::exposes_raw_ptr(int64_t handle) const {
 void MemoryPool::rollback_to(size_t wm) {
     // Allocation-only rollback (writing is NOT undone; that needs try(wundo)).
     for (size_t i = wm; i < blocks_.size(); ++i)
-        if (blocks_[i]) free(make_handle(blocks_[i]->htype, blocks_[i]->hclass,
-                                         i + 1));
+        if (blocks_[i].alive)
+            free(make_handle(blocks_[i].htype, blocks_[i].hclass, i + 1));
 }
 
 void MemoryPool::rollback_to_depth(uint32_t depth) {
@@ -1219,22 +1295,22 @@ void MemoryPool::rollback_to_depth(uint32_t depth) {
     // depth are released (i.e. inside the try body and its callees). A block
     // that predates the try survives, however much the try reused it.
     for (size_t i = 0; i < blocks_.size(); ++i)
-        if (blocks_[i] && blocks_[i]->alloc_depth >= depth)
-            free(make_handle(blocks_[i]->htype, blocks_[i]->hclass, i + 1));
+        if (blocks_[i].alive && blocks_[i].alloc_depth >= depth)
+            free(make_handle(blocks_[i].htype, blocks_[i].hclass, i + 1));
 }
 size_t MemoryPool::live_count() const {
     size_t n = 0;
-    for (const auto& b : blocks_) if (b) ++n;
+    for (const auto& b : blocks_) if (b.alive) ++n;
     return n;
 }
 size_t MemoryPool::ram_blocks() const {
     size_t n = 0;
-    for (const auto& b : blocks_) if (b && b->state == RAM) ++n;
+    for (const auto& b : blocks_) if (b.alive && b.state == RAM) ++n;
     return n;
 }
 size_t MemoryPool::flash_blocks() const {
     size_t n = 0;
-    for (const auto& b : blocks_) if (b && b->state == FLASH) ++n;
+    for (const auto& b : blocks_) if (b.alive && b.state == FLASH) ++n;
     return n;
 }
 
@@ -1265,9 +1341,9 @@ bool MemoryPool::demote(int64_t handle) {
     if (!b || b->state != RAM) return false;
     if (b->pinned || !b->frag) return false;        // continuous/foreign-visible
     if (flash_used_ + b->size > flash_cap_) return false;
-    std::vector<uint8_t> payload = std::move(b->bytes);   // bytes -> storage
-    b->bytes.clear();
-    b->bytes.shrink_to_fit();
+    std::vector<uint8_t> payload(b->data, b->data + b->size);  // bytes -> storage
+    arena_give(b->data, b->size);
+    b->data = nullptr;
     b->state = FLASH;
     ram_used_   = (ram_used_ >= b->size) ? ram_used_ - b->size : 0;
     flash_used_ += b->size;
@@ -1301,8 +1377,9 @@ double MemoryPool::coldness(int64_t handle) const {
 size_t MemoryPool::collect() {
     size_t n = 0;
     for (size_t i = 0; i < blocks_.size(); ++i) {
-        Block* b = blocks_[i].get();
-        if (!b || b->state != RAM || !b->tracked || b->pinned || !b->frag) continue;
+        Block* b = &blocks_[i];
+        if (!b->alive || b->state != RAM || !b->tracked || b->pinned || !b->frag)
+            continue;
         if (coldness(static_cast<int64_t>(i) + 1) < 60.0) continue;
         if (demote(static_cast<int64_t>(i) + 1)) ++n;
     }
@@ -1616,10 +1693,10 @@ Interpreter::StepOutcome Interpreter::step_once() {
                         fk(EK_INTERNAL, "LOAD with a dynamic offset needs a valid src2");
                     off = static_cast<size_t>(slot_val(f, in.src2));
                 }
-                if (off + sizeof(int64_t) > b->bytes.size())
+                if (off + sizeof(int64_t) > b->size)
                     fk(EK_RANGE, "LOAD out of bounds");
                 int64_t v = 0;
-                std::memcpy(&v, b->bytes.data() + off, sizeof(v));
+                std::memcpy(&v, b->data + off, sizeof(v));
                 slot_ref(f, in.dst) = v;
                 break;
             }
@@ -1635,9 +1712,9 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 const size_t off =
                     in.imm < 0 ? static_cast<size_t>(slot_val(f, in.src2))
                                : static_cast<size_t>(in.imm);
-                if (off >= b->bytes.size())
+                if (off >= b->size)
                     fk(EK_RANGE, "byte index out of bounds");
-                slot_ref(f, in.dst) = b->bytes[off];
+                slot_ref(f, in.dst) = b->data[off];
                 break;
             }
             case IR_STORE: {
@@ -1657,7 +1734,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                         fk(EK_INTERNAL, "STORE with a dynamic offset needs a valid src2");
                     off = static_cast<size_t>(slot_val(f, in.src2));
                 }
-                if (off + sizeof(int64_t) > b->bytes.size())
+                if (off + sizeof(int64_t) > b->size)
                     fk(EK_RANGE, "STORE out of bounds");
                 // Write-undo: before clobbering the slot, remember its old
                 // value in the nearest write-logging try, so `again(wundo)`
@@ -1667,13 +1744,13 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     u.index = handle_index(
                         static_cast<uint64_t>(slot_val(f, in.src1)));
                     u.off = off;
-                    std::memcpy(&u.old, b->bytes.data() + off, sizeof(int64_t));
+                    std::memcpy(&u.old, b->data + off, sizeof(int64_t));
                     f.handlers.back().undos.push_back(u);
                 }
                 // Static STORE (and all .msa images) keep the value in src2;
                 // a dynamic offset moves it to dst so src2 can hold the offset.
                 int64_t v = slot_val(f, in.imm < 0 ? in.dst : in.src2);
-                std::memcpy(b->bytes.data() + off, &v, sizeof(v));
+                std::memcpy(b->data + off, &v, sizeof(v));
                 break;
             }
             case IR_SPILL: {
@@ -1769,7 +1846,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
                 if (!b) fk(EK_HANDLE, "CALL_INDIRECT on invalid pool handle");
                 int64_t idx = 0;
-                std::memcpy(&idx, b->bytes.data() + in.imm, sizeof idx);
+                std::memcpy(&idx, b->data + in.imm, sizeof idx);
                 push_frame(static_cast<uint32_t>(idx), f, in.dst);
                 advance = false;
                 break;
@@ -1833,8 +1910,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                         MemoryPool::Block* ub =
                             pool_.get(make_handle(HT_RAW, 0, u.index));
                         if (!ub) continue;         // freed: nothing to undo
-                        if (u.off + sizeof(int64_t) <= ub->bytes.size())
-                            std::memcpy(ub->bytes.data() + u.off, &u.old,
+                        if (u.off + sizeof(int64_t) <= ub->size)
+                            std::memcpy(ub->data + u.off, &u.old,
                                         sizeof(int64_t));
                     }
                 }
@@ -1855,15 +1932,15 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     MemoryPool::Block* b = pool_.get(slot_val(f, reg));
                     if (!b) fk(EK_HANDLE, "FS: invalid string handle");
                     size_t n = 0;
-                    while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
-                    return std::string(reinterpret_cast<const char*>(b->bytes.data()), n);
+                    while (n < b->size && b->data[n] != 0) ++n;
+                    return std::string(reinterpret_cast<const char*>(b->data), n);
                 };
                 auto make_str = [&](const std::string& s) -> int64_t {
                     const int64_t h = pool_.alloc_ex(
                         static_cast<uint32_t>(s.size()) + 1, true);
                     MemoryPool::Block* b = pool_.get(h);
-                    std::memcpy(b->bytes.data(), s.data(), s.size());
-                    b->bytes[s.size()] = 0;
+                    std::memcpy(b->data, s.data(), s.size());
+                    b->data[s.size()] = 0;
                     return h;
                 };
                 switch (in.imm) {
@@ -2063,14 +2140,14 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 MemoryPool::Block* ab = pool_.get(slot_val(f, in.src1));
                 if (!ab) fk(EK_HANDLE, "alen on an invalid handle");
                 slot_ref(f, in.dst) =
-                    static_cast<int64_t>(ab->bytes.size() / 8);
+                    static_cast<int64_t>(ab->size / 8);
                 break;
             }
             case IR_STRLEN: {
                 MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
                 if (!b) fk(EK_CHANGE, "len on an invalid string handle");
                 size_t n = 0;
-                while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
+                while (n < b->size && b->data[n] != 0) ++n;
                 slot_ref(f, in.dst) = static_cast<int64_t>(n);
                 break;
             }
@@ -2111,8 +2188,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                         const size_t padded = ((line.size() + 8) / 8) * 8;
                         const int64_t h = pool_.alloc_typed(HT_STR, 0, static_cast<uint32_t>(padded), true);
                         MemoryPool::Block* b = pool_.get(h);
-                        std::memcpy(b->bytes.data(), line.data(), line.size());
-                        std::memset(b->bytes.data() + line.size(), 0,
+                        std::memcpy(b->data, line.data(), line.size());
+                        std::memset(b->data + line.size(), 0,
                                     padded - line.size());
                         slot_ref(f, in.dst) = h;
                         break;
@@ -2131,8 +2208,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 const size_t padded = ((a.size() + 8) / 8) * 8;
                 const int64_t h = pool_.alloc_typed(HT_STR, 0, static_cast<uint32_t>(padded), true);
                 MemoryPool::Block* b = pool_.get(h);
-                std::memcpy(b->bytes.data(), a.data(), a.size());
-                std::memset(b->bytes.data() + a.size(), 0, padded - a.size());
+                std::memcpy(b->data, a.data(), a.size());
+                std::memset(b->data + a.size(), 0, padded - a.size());
                 slot_ref(f, in.dst) = h;
                 break;
             }
@@ -2141,17 +2218,16 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     MemoryPool::Block* b = pool_.get(h);
                     if (!b) fk(EK_HANDLE, "string concat on an invalid handle");
                     size_t n = 0;
-                    while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
-                    return std::string(b->bytes.begin(),
-                                       b->bytes.begin() + static_cast<long>(n));
+                    while (n < b->size && b->data[n] != 0) ++n;
+                    return std::string(reinterpret_cast<const char*>(b->data), n);
                 };
                 const std::string out = text(slot_val(f, in.src1)) +
                                         text(slot_val(f, in.src2));
                 const size_t padded = ((out.size() + 8) / 8) * 8;
                 const int64_t nh = pool_.alloc_typed(HT_STR, 0, static_cast<uint32_t>(padded), true);
                 MemoryPool::Block* nb = pool_.get(nh);
-                std::memcpy(nb->bytes.data(), out.data(), out.size());
-                std::memset(nb->bytes.data() + out.size(), 0, padded - out.size());
+                std::memcpy(nb->data, out.data(), out.size());
+                std::memset(nb->data + out.size(), 0, padded - out.size());
                 slot_ref(f, in.dst) = nh;
                 break;
             }
@@ -2181,8 +2257,10 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 MemoryPool::Block* b = pool_.get(slot_val(f, in.src2));
                 if (!a || !b)
                     fk(EK_HANDLE, "string comparison on an invalid handle");
-                const std::string sa(a->bytes.begin(), a->bytes.end());
-                const std::string sb(b->bytes.begin(), b->bytes.end());
+                const std::string sa(reinterpret_cast<const char*>(a->data),
+                                     a->size);
+                const std::string sb(reinterpret_cast<const char*>(b->data),
+                                     b->size);
                 const int c = sa.compare(sb);
                 slot_ref(f, in.dst) = (c > 0) - (c < 0);
                 break;
@@ -2234,9 +2312,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                         MemoryPool::Block* b = pool_.get(v);
                         if (!b) fk(EK_HANDLE, "print on an invalid string handle");
                         size_t n = 0;
-                        while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
-                        out.assign(b->bytes.begin(),
-                                   b->bytes.begin() + static_cast<long>(n));
+                        while (n < b->size && b->data[n] != 0) ++n;
+                        out.assign(reinterpret_cast<const char*>(b->data), n);
                         break;
                     }
                 }
@@ -2495,9 +2572,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     MemoryPool::Block* b = pool_.get(h);
                     if (!b) fk(EK_HANDLE, "string operation on invalid handle");
                     size_t n = 0;
-                    while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
-                    return std::string(b->bytes.begin(),
-                                       b->bytes.begin() + static_cast<long>(n));
+                    while (n < b->size && b->data[n] != 0) ++n;
+                    return std::string(reinterpret_cast<const char*>(b->data), n);
                 };
                 std::string out = block_text(slot_val(f, in.src1));
                 if (in.opcode == IR_STR_FMT) {
@@ -2547,8 +2623,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 const size_t padded = ((out.size() + 8) / 8) * 8;
                 const int64_t nh = pool_.alloc_typed(HT_STR, 0, static_cast<uint32_t>(padded), true);
                 MemoryPool::Block* nb = pool_.get(nh);
-                std::memcpy(nb->bytes.data(), out.data(), out.size());
-                std::memset(nb->bytes.data() + out.size(), 0, padded - out.size());
+                std::memcpy(nb->data, out.data(), out.size());
+                std::memset(nb->data + out.size(), 0, padded - out.size());
                 slot_ref(f, in.dst) = nh;
                 break;
             }

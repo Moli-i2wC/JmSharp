@@ -139,7 +139,13 @@ public:
     enum State : uint8_t { RAM = 0, FLASH = 1 };
 
     struct Block {
-        std::vector<uint8_t> bytes;      // empty while demoted
+        // Payload lives in the pool ARENA, not in its own heap block: one
+        // contiguous region means neighbour allocations share cache lines, and
+        // a LOAD is [deque block] -> data, instead of
+        // vector<unique_ptr> -> Block -> vector -> data. `data` is null while
+        // the block is demoted (its bytes are in flash_).
+        uint8_t* data = nullptr;
+        bool     alive = false;          // slot in use (blocks_ is a deque now)
         State    state = RAM;
         bool     frag = true;            // allocation FORM, not movability
         bool     pinned = false;         // never demoted
@@ -215,8 +221,24 @@ private:
                   uint8_t type = HT_RAW, uint8_t cls = 0,
                   uint32_t depth = 0);
     Block* get_by_index(uint64_t idx);
+    // Arena primitives (see runtime.cpp): take an 8-byte-aligned span of
+    // `size` bytes (zeroed), give it back with neighbour merging.
+    static constexpr size_t kBlockReserve = 1u << 16;   // 65536 blocks
+    uint8_t* arena_take(uint32_t size);
+    void     arena_give(uint8_t* p, uint32_t size);
     static uint64_t now_ms();
-    std::vector<std::unique_ptr<Block>>                blocks_;  // 1-based
+    // 1-based. A std::vector with a RESERVED capacity, not a deque: the arena
+    // needs pointers that survive later allocations (so no reallocation), but
+    // deque::operator[] costs a division plus two dependent loads on every
+    // pool access -- 300k random LOADs made that dominant. block_limit() is
+    // the reserved size; exceeding it is reported, never silently reallocated.
+    std::vector<Block>                                 blocks_;
+    // One contiguous arena. Allocation is first-fit over `spans_`, else a bump
+    // from `arena_used_`; freeing returns a span and merges neighbours.
+    std::vector<uint8_t>                               arena_;
+    uint64_t                                           arena_used_ = 0;
+    struct Span { uint32_t off = 0, len = 0; };
+    std::vector<Span>                                  spans_;
     std::unordered_map<int64_t, std::vector<uint8_t>>  flash_;
     // data-section offset -> cached literal handle (lives for the whole run)
     std::unordered_map<uint32_t, int64_t> str_literals_;
