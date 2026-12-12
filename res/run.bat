@@ -89,7 +89,7 @@ if errorlevel 1 ( echo   build bundle FAILED & set "FAILED=1" & exit /b 0 )
 if not exist "_bundle\classes\Point.cls" ( echo   class files missing & set "FAILED=1" & exit /b 0 )
 jms.exe -run _bundle
 if errorlevel 1 ( set "FAILED=1" & exit /b 0 )
-jms.exe -pack _bundle
+jms.exe -pack _bundle _bundle.irp
 if errorlevel 1 ( echo   pack FAILED & set "FAILED=1" & exit /b 0 )
 jms.exe -run _bundle.irp
 if errorlevel 1 ( set "FAILED=1" & exit /b 0 )

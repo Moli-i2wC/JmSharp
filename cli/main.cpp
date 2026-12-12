@@ -58,7 +58,7 @@ int usage(bool ok) {
        << "  jms -build <in.jms|.msa> [out]         bundle: <out>/<name>.ir + classes/*.cls\n"
        << "                                          (an out ending in .msrt/.ir is one file)\n"
        << "  jms -run   <dir|.irp|.ir|.msrt> [...]   run a bundle, a packed bundle, or an image\n"
-       << "  jms -pack  <dir> [out.irp] [--level=N] zip a bundle into one .irp\n"
+       << "  jms -pack  <folder> <out.irp> [--level=N]  zip a bundle (both paths required)\n"
        << "  jms build <input.jms|.msa> <out.msrt> compile .jms source or assemble .msa\n"
        << "  jms dump  <file.msrt>                  inspect a .msrt image\n"
        << "  jms build <input.jms> <out.msrt> [--features=list] [--no-gc ...]\n"
@@ -726,33 +726,41 @@ static bool load_program(JER& jer, const std::string& target, std::string* err) 
     return true;
 }
 
+// `-pack <folder> <outfile> [--level=N]`
+//
+// This command is PROGRAM-facing, not user-facing: a build system always knows
+// both paths, so both are required. Guessing a default archive name would let a
+// script silently write next to the sources, which is exactly the kind of
+// surprise a build tool cannot recover from.
 int cmd_pack(int argc, char** argv) {
-    // `-pack 标号 [out.irp] [--level=N]`: the folder named by the tag becomes
-    // one `.irp`. The tag is also the default archive name, so a program
-    // folder `main/` packs to `main.irp` with no extra arguments.
-    if (argc < 3) return usage(false);
+    if (argc < 4) {
+        std::cerr << "error: -pack needs two paths: jms -pack <folder> <out.irp>\n";
+        return 1;
+    }
     const std::string dir = argv[2];
-    std::string out;
+    const std::string out = argv[3];
     int level = 6;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = 4; i < argc; ++i) {
         const std::string a(argv[i]);
         if (a.rfind("--level=", 0) == 0) {
             level = std::atoi(a.c_str() + 8);
             if (level < 1 || level > 10) {
-                std::cerr << "--level must be 1..10\n";
+                std::cerr << "error: --level must be 1..10\n";
                 return 1;
             }
-        } else if (!a.empty() && a[0] != '-') {
-            out = a;
         } else {
-            std::cerr << "unknown pack option: " << a << "\n";
+            std::cerr << "error: unknown pack option '" << a << "'\n";
             return 1;
         }
     }
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
-        std::cerr << "error: '" << dir
-                  << "' is not a bundle directory (pack the folder -build wrote)\n";
+        std::cerr << "error: '" << dir << "' is not a directory (pack the folder "
+                     "-build wrote)\n";
+        return 1;
+    }
+    if (fs::is_directory(out, ec)) {
+        std::cerr << "error: output '" << out << "' is a directory, not a file\n";
         return 1;
     }
     std::string err;
@@ -762,17 +770,51 @@ int cmd_pack(int argc, char** argv) {
                   << "\n";
         return 1;
     }
-    const std::string base = bundle_base_of(dir);
-    if (out.empty()) {
-        const fs::path parent = fs::path(dir).parent_path();
-        out = (parent.empty() ? fs::path(base + ".irp")
-                              : parent / (base + ".irp")).string();
+    // A folder without an `.ir` is not a bundle: `-run` could never open it, so
+    // refuse here instead of shipping a package that fails at the other end.
+    bool has_ir = false;
+    for (const auto& e : entries)
+        if (fs::path(e.name).extension() == ".ir") has_ir = true;
+    // Packing into the folder being packed is a natural build-system move
+    // (incremental output), so the output file itself must not become an entry
+    // -- otherwise the next pack would carry the previous package inside it.
+    // Compared by canonical path: `equivalent` needs both sides to exist and
+    // fails on the first pack, when the archive does not exist yet.
+    {
+        std::error_code ec2;
+        const std::string out_norm =
+            fs::weakly_canonical(fs::path(out), ec2).generic_string();
+        if (!ec2) {
+            entries.erase(
+                std::remove_if(entries.begin(), entries.end(),
+                               [&](const ArchiveEntry& e) {
+                                   std::error_code ec3;
+                                   const std::string p = fs::weakly_canonical(
+                                       fs::path(dir) / e.name, ec3).generic_string();
+                                   return !ec3 && p == out_norm;
+                               }),
+                entries.end());
+        }
+    }
+    if (!has_ir) {
+        std::cerr << "error: '" << dir
+                  << "' has no .ir file (not a bundle; see -build)\n";
+        return 1;
+    }
+    const fs::path parent = fs::path(out).parent_path();
+    if (!parent.empty()) {
+        fs::create_directories(parent, ec);     // a build system may not have yet
+        if (ec) {
+            std::cerr << "error: cannot create '" << parent.string()
+                      << "': " << ec.message() << "\n";
+            return 1;
+        }
     }
     if (!archive_write(out, entries, &err, level)) {
         std::cerr << "error: " << err << "\n";
         return 1;
     }
-    size_t bytes = 0;
+    size_t bytes = 0;                       // what actually went in
     for (const auto& e : entries) bytes += e.data.size();
     std::cout << "packed " << out << ": entries=" << entries.size()
               << " raw=" << bytes << " bytes\n";

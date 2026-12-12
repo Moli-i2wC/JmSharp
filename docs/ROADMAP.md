@@ -1043,7 +1043,7 @@ main/
 |---|---|
 | `-build <in> [out]` | 输出 bundle；`out` 以 `.msrt`/`.ir` 结尾则输出单文件 |
 | `-run <dir\|.irp\|.ir\|.msrt>` | 四种目标都可；`.irp` 在内存解包，不落地 |
-| `-pack <dir> [out.irp] [--level=N]` | 压成 zip（vendored i2wC） |
+| `-pack <folder> <out.irp> [--level=N]` | 压成 zip（vendored i2wC）；两个路径必填 |
 | `dump <dir\|.irp>` | 连类型描述一起打印 |
 
 ### 6.22.2 为什么这样能满足「速度 + 运行时可变 type」
@@ -1076,7 +1076,7 @@ tail_pad == size - 最后字段结尾
 |---|---|
 | `-build a.jms dir` | 写出 `dir/a.ir` + `classes/*.cls`（`classes=2`） |
 | `-run dir` / `-run a.ir` / `-run dir.irp` / `-run a.msrt` | 同一结果 543 / 42 |
-| `.irp` | 539 字节（原始 1950），`PK` 头 |
+| `-pack <folder> <out.irp>` | 956 字节（原始 1950），`PK` 头；重复打包幂等（产物不入包） |
 | 改 `.cls` 的 size 并修 CRC | 拒绝：`size 24 is not align_up(16, 8)` |
 | 改字段名（CRC 正确） | 拒绝：`class files do not match this image: layout 0x… vs 0x…` |
 | MSVC | bundle/pack/run 全部通过 |

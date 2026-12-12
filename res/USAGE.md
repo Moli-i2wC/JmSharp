@@ -482,7 +482,7 @@ main/
 ```bash
 jms -build a.jms main        # 输出 ./main/
 jms -run   main              # 从文件夹运行
-jms -pack  main              # 压缩成 ./main.irp
+jms -pack  main main.irp     # 压缩（两个路径都给：给构建系统用）
 jms -run   main.irp          # 直接从压缩包运行（内存解包，不落地）
 jms -build a.jms a.msrt      # 仍然可以只输出一个文件
 ```

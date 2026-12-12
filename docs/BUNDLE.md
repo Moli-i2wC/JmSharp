@@ -31,7 +31,7 @@ main/
 ```
 $ jms -build a.jms main        # 输出到 ./main/
 $ jms -run main                # 从文件夹运行
-$ jms -pack main               # 打包成 ./main.irp
+$ jms -pack main main.irp      # 打包（两个路径都必须给）
 $ jms -run main.irp            # 从压缩包直接运行（不落地）
 ```
 
@@ -94,10 +94,30 @@ error: class files do not match this image: layout 0x0962585C but the image
 |---|---|
 | `-build <in> [out]` | 输出 bundle；`out` 以 `.msrt`/`.ir` 结尾则输出单文件 |
 | `-run <dir\|.irp\|.ir\|.msrt>` | 四种目标都能跑；`.irp` 在内存里解包，不写临时文件 |
-| `-pack <dir> [out.irp] [--level=N]` | 打包；默认 `<dir>.irp`，压缩级别 1–10 |
+| `-pack <folder> <out.irp> [--level=N]` | 打包；**两个路径都必须给**，压缩级别 1–10 |
 | `dump <dir\|.irp>` | 连同类型描述一起打印 |
 
 `jms build/run/...`（不带破折号）仍然可用，是同一套命令。
+
+### 5.1 `-pack` 是给构建系统的
+
+`-pack` **没有默认输出名**，两个路径都必填：
+
+```bash
+jms -pack build/out/app dist/app.irp        # 显式、可重现
+jms -pack build/out/app dist/app.irp --level=9
+```
+
+| 行为 | 规定 |
+|---|---|
+| 缺参数 | `error: -pack needs two paths: jms -pack <folder> <out.irp>` |
+| 源不是目录 | `error: '<dir>' is not a directory` |
+| 输出是目录 | `error: output '<out>' is a directory, not a file` |
+| 源里没有 `.ir` | `error: '<dir>' has no .ir file (not a bundle)` |
+| 输出父目录不存在 | **自动创建**（构建系统通常自己管，但这里不制造额外失败） |
+
+理由：一个"猜默认名"的打包命令会让脚本把产物写到源码目录旁边，
+而构建工具没有办法从这种意外里恢复。**显式路径 = 可重现。**
 
 ## 6. 谁是权威
 

@@ -1085,6 +1085,18 @@ def run_bundle_check():
         if expect not in out:
             raise AssertionError("running %s gave://n%s" % (target, out))
 
+    # `-pack` is program-facing: BOTH paths are required, and a folder that is
+    # not a bundle is refused instead of producing an unusable archive.
+    r = invoke(["-pack", str(root)], expect_ok=False)
+    if r.returncode == 0 or "needs two paths" not in (r.stdout + r.stderr):
+        raise AssertionError("-pack accepted a missing output path://n%s%s"
+                             % (r.stdout, r.stderr))
+    notbundle = BUILD / "_not_a_bundle"
+    notbundle.mkdir(exist_ok=True)
+    r = invoke(["-pack", str(notbundle), str(BUILD / "_x.irp")], expect_ok=False)
+    if r.returncode == 0:
+        raise AssertionError("-pack accepted a folder with no .ir")
+
     # Pack, then run straight from the archive (no extraction on disk).
     irp = root / "bundle_packed.irp"
     r = invoke(["-pack", str(root), str(irp)], expect_ok=False)
