@@ -1,0 +1,17 @@
+// 稀疏/不规则访存：随机索引累加
+int main() {
+    valt a = $Core::mpit::alloc(4096);
+    int i = 0;
+    while (i < 4096) { a[i] = i * 7; i = i + 1; }
+    int seed = 7;
+    int j = 0;
+    int acc = 0;
+    while (j < 300000) {
+        seed = (seed * 1103515245 + 12345) % 2147483647;
+        int idx = seed % 4096;
+        acc = acc + a[idx];
+        j = j + 1;
+    }
+    $Core::mpit::free(a);
+    return acc % 65536;
+}

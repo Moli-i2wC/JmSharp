@@ -27,7 +27,15 @@ BASELINE = ROOT / "docs" / "benchmarks.json"
 # (example image, engines, iters) -- short images get many iterations because
 # they are dominated by per-execute setup; the hot kernel gets few.
 CASES = [
-    ("arith", ("template", "native"), 200),
+    # The four JMS-vs-C dimensions (docs/BENCH_VS_C.md). `arith` is the same
+    # loop as build/cmp/arith.jms; `branch`/`sparse`/`calls` exercise the
+    # branch table, random indexing and per-call frame cost.
+    ("branch", ("template", "native"), 3),
+    ("sparse", ("template", "native"), 3),
+    ("calls", ("template", "native"), 20),
+    # arith is NATIVE only: 2M iterations x ~10 IR steps exceeds the template
+    # engine's step budget (a measurement, not a bug -- see §9.2).
+    ("arith", ("native",), 5),
     ("loop", ("template", "native"), 200),
     ("core_calls", ("template", "native"), 100),
     ("lang_f32", ("template", "native"), 100),
@@ -62,23 +70,33 @@ def build_image(name):
 def bench(image, engine, iters, rounds=3):
     """Run the loop `rounds` times and keep the FASTEST p50. Wall-clock means
     are dominated by background load on a shared machine; the minimum is the
-    most stable estimator of the code's own cost."""
+    most stable estimator of the code's own cost.
+
+    A function outside the deterministic translation subset is a RESULT, not a
+    failure: returning None records "native cannot run this" (sparse indexing
+    is in that state until register-offset LOAD is emitted)."""
     best = None
     for _ in range(rounds):
-        r = invoke(["bench", str(image), "--engine=" + engine,
-                    "--iters=%d" % iters, "--warmup=3", "--json"])
+        r = subprocess.run([BIN, "bench", str(image), "--engine=" + engine,
+                            "--iters=%d" % iters, "--warmup=3", "--json"],
+                           cwd=str(ROOT), capture_output=True, text=True)
+        if r.returncode != 0:
+            if "TRACK_UNRESOLVED" in (r.stdout + r.stderr):
+                return None
+            raise SystemExit("failed: bench %s --engine=%s\n%s%s"
+                             % (image.name, engine, r.stdout, r.stderr))
         cur = json.loads(r.stdout)
         if best is None or cur["p50_us"] < best["p50_us"]:
             best = cur
     return best
 
 
-def check_linearity(image):
+def check_linearity(image, engine="native"):
     """Startup cost must NOT be amortised into the loop: 10x the iterations has
     to cost roughly 10x the wall time. If the image were reloaded per iteration
     the ratio would collapse towards 1."""
-    small = bench(image, "template", 10)
-    big = bench(image, "template", 110)
+    small = bench(image, engine, 10)
+    big = bench(image, engine, 110)
     ratio = big["total_ms"] / max(small["total_ms"], 1e-9)
     if not (4.0 <= ratio <= 25.0):
         raise AssertionError(
@@ -108,6 +126,13 @@ def main():
         image = build_image(name)
         for engine in engines:
             r = bench(image, engine, iters, rounds=1 if iters > 50 else 3)
+            if r is None:
+                rows.append({"case": name, "engine": engine,
+                             "untranslatable": True, "result": None,
+                             "steps": 0, "total_ms": 0.0, "p50_us": 0.0,
+                             "p95_us": 0.0, "ns_per_step": 0.0,
+                             "pool_growth": 0})
+                continue
             rows.append({"case": name, "engine": engine, **{k: r[k] for k in
                          ("result", "steps", "total_ms", "p50_us", "p95_us",
                           "ns_per_step", "pool_growth")}})
@@ -119,6 +144,10 @@ def main():
     print("%-14s %-9s %10s %10s %10s %10s" %
           ("case", "engine", "p50_us", "p95_us", "steps/op", "ns/step"))
     for r in rows:
+        if r.get("untranslatable"):
+            print("%-14s %-9s %10s" % (r["case"], r["engine"],
+                                       "n/a (not translatable)"))
+            continue
         print("%-14s %-9s %10.1f %10.1f %10d %10.1f" %
               (r["case"], r["engine"], r["p50_us"], r["p95_us"],
                r["steps"], r["ns_per_step"]))

@@ -1,0 +1,10 @@
+// CPU 密集型：纯算术 + 循环
+int main() {
+    int i = 0;
+    int acc = 0;
+    while (i < 2000000) {
+        acc = acc + i * 3 - (i / 7);
+        i = i + 1;
+    }
+    return acc % 65536;
+}
