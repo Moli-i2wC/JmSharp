@@ -1,5 +1,5 @@
 // EXPECT 16
-@templete
+@template
 class V {
     mpit d;
     int n;

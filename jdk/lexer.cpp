@@ -104,13 +104,15 @@ std::vector<Token> lex_jms(const std::string& src) {
         // `"..."` is the second string delimiter: the symbol docs write logic
         // bindings as `~> [">", {a, b}, <str>]`, so a quoted operator name must
         // lex. It is a plain string (no ${} interpolation).
-        // L-prefixed strings: the wide marker is accepted and dropped. The
-        // payload is still UTF-8, so len keeps its byte semantics; real
-        // UTF-32 wide strings are a roadmap item.
+        // `L"..."` / `u"..."`: there is no wide string type. Silently dropping
+        // the prefix (the old behaviour) made the syntax promise an encoding it
+        // did not deliver, so it is refused instead. Use UTF-8 bytes and
+        // remember `len` counts BYTES.
         if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < src.size() &&
             (src[i + 1] == '"' || src[i + 1] == '`')) {
-            bump(1);
-            continue;
+            diag_throw(DiagPos{line, col}, ec::kLex,
+                       "wide/u-prefixed strings are not supported; use UTF-8 "
+                       "and note that len counts bytes");
         }
         if (c == '"') {
             const size_t sl = line, sc = col;

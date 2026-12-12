@@ -2,7 +2,7 @@
 // 泛型库：`@instantiate(int, str)` 声明此库随包提供的绑定。
 // 编译：jms build lang_mdll_generic_lib.jms -o lang_mdll_generic_lib.mdll --lib
 @instantiate(int, str)
-@templete
+@template
 class box {
     T id(T a) { return a; }
 } ~> [typename T];

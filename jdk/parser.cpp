@@ -102,7 +102,11 @@ public:
                              ann.text.c_str(), ann.line);
             if (m.label_handlers.count(ann.text)) pending_custom_ = ann.text;
             if (ann.text == "templete" || ann.text == "template") {
-                use_feature(FEAT_GEN, "@templete", DiagPos{ann.line, ann.col});
+                if (ann.text == "templete")
+                    std::fprintf(stderr,
+                                 "warning: '@templete' is a misspelling; write "
+                                 "'@template' (line %zu)\n", ann.line);
+                use_feature(FEAT_GEN, "@template", DiagPos{ann.line, ann.col});
                 pending_template_ = true;
             }
             if (ann.text == "edit") pending_edit_ = true;
@@ -777,7 +781,11 @@ private:
                              ann.text.c_str(), ann.line);
             if (ann.text == "entry") pending_entry_ = true;
             if (ann.text == "templete" || ann.text == "template") {
-                use_feature(FEAT_GEN, "@templete", DiagPos{ann.line, ann.col});
+                if (ann.text == "templete")
+                    std::fprintf(stderr,
+                                 "warning: '@templete' is a misspelling; write "
+                                 "'@template' (line %zu)\n", ann.line);
+                use_feature(FEAT_GEN, "@template", DiagPos{ann.line, ann.col});
                 pending_template_ = true;
             }
             if (ann.text == "edit") pending_edit_ = true;

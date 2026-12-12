@@ -2,7 +2,7 @@
 // 泛型容器：字段存状态（mpit + 计数），`T` 出现在方法签名里。
 // `T get(int i)` 的 T 不在参数里，靠调用点的**期望类型**反推
 // （`int x = v.get(i)` → T = int，ROADMAP G3）。
-@templete
+@template
 class Vec {
     mpit data;
     int n;

@@ -1,4 +1,5 @@
 #include <iostream>
+
 #include "jer/runtime.h"
 #include "common/classfile.h"
 
@@ -29,6 +30,14 @@
 
 namespace jms {
 
+namespace {
+// Raise a system fault: one negative code (ERR_SYSTEM) for every kind, with the
+// kind carried alongside, so `err_kind(e)` can answer "which one".
+[[noreturn]] void fk(int64_t kind, const std::string& msg, bool fatal = false) {
+    throw JmsError(msg, ERR_SYSTEM, fatal, kind);
+}
+} // namespace
+
 // ---------------------------------------------------------------------------
 // 128-bit fixed point ("full"): one int64 integer part plus one uint64
 // fractional part with unit 2^-64. Value = hi + lo * 2^-64. Splitting the
@@ -43,13 +52,13 @@ struct Full {
         double d = 0;
         std::memcpy(&d, &bits, sizeof(d));
         if (!std::isfinite(d))
-            throw JmsError("full conversion needs a finite f64");
+            fk(EK_ARITH, "full conversion needs a finite f64");
         double ip = 0;
         double frac = std::modf(d, &ip);
         // int64 part is exact for values representable in the full domain.
         if (ip > static_cast<double>(INT64_MAX) ||
             ip < static_cast<double>(INT64_MIN))
-            throw JmsError("full conversion: integer part out of range");
+            fk(EK_RANGE, "full conversion: integer part out of range");
         Full r;
         r.hi = static_cast<int64_t>(ip);
         // Scale [0,1) to [0,2^64). long double keeps enough bits (64-bit
@@ -123,7 +132,7 @@ struct Full {
         return r;
     }
     static Full div(const Full& a, const Full& b) {
-        if (b.hi == 0 && b.lo == 0) throw JmsError("full division by zero");
+        if (b.hi == 0 && b.lo == 0) fk(EK_ARITH, "full division by zero");
         // Convert to long double for the reciprocal; full's extra precision
         // is preserved on the operands, the quotient is then re-normalised.
         const long double x = static_cast<long double>(hi_of(a)) +
@@ -139,7 +148,7 @@ struct Full {
         if (!std::isfinite(static_cast<double>(v)) ||
             v > static_cast<long double>(INT64_MAX) ||
             v < static_cast<long double>(INT64_MIN))
-            throw JmsError("full division: quotient out of range");
+            fk(EK_RANGE, "full division: quotient out of range");
         Full r;
         bool neg = v < 0;
         long double av = neg ? -v : v;
@@ -171,34 +180,34 @@ public:
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (img->file_ == INVALID_HANDLE_VALUE)
-            throw JmsError("cannot open: " + path);
+            fk(EK_IO, "cannot open: " + path);
         LARGE_INTEGER sz{};
         if (!GetFileSizeEx(img->file_, &sz))
-            throw JmsError("cannot stat: " + path);
+            fk(EK_IO, "cannot stat: " + path);
         img->size_ = static_cast<size_t>(sz.QuadPart);
         // A copy-on-write mapping is used so the selftest can temporarily
         // raise the protection to prove the INV-2 guard, while the on-disk
         // file is never modified. The view is immediately demoted to a
         // strictly read-only page for the whole normal execution path.
         img->map_ = CreateFileMappingW(img->file_, nullptr, PAGE_WRITECOPY, 0, 0, nullptr);
-        if (!img->map_) throw JmsError("cannot create read-only mapping: " + path);
+        if (!img->map_) fk(EK_IO, "cannot create read-only mapping: " + path);
         img->view_ = MapViewOfFile(img->map_, FILE_MAP_COPY, 0, 0, 0);
-        if (!img->view_) throw JmsError("cannot map read-only view: " + path);
+        if (!img->view_) fk(EK_IO, "cannot map read-only view: " + path);
         if (img->size_) {
             DWORD oldProt = 0;
             if (!VirtualProtect(img->view_, img->size_, PAGE_READONLY, &oldProt))
-                throw JmsError("cannot protect the .msrt view as read-only");
+                fk(EK_IO, "cannot protect the .msrt view as read-only");
         }
 #else
         img->fd_ = ::open(path.c_str(), O_RDONLY);
-        if (img->fd_ < 0) throw JmsError("cannot open: " + path);
+        if (img->fd_ < 0) fk(EK_IO, "cannot open: " + path);
         struct stat st{};
-        if (::fstat(img->fd_, &st) != 0) throw JmsError("cannot stat: " + path);
+        if (::fstat(img->fd_, &st) != 0) fk(EK_IO, "cannot stat: " + path);
         img->size_ = static_cast<size_t>(st.st_size);
         const long ps = ::sysconf(_SC_PAGESIZE);
         img->mapped_ = ((img->size_ + ps - 1) / ps) * ps;
         void* p = ::mmap(nullptr, img->mapped_, PROT_READ, MAP_PRIVATE, img->fd_, 0);
-        if (p == MAP_FAILED) throw JmsError("cannot map read-only view: " + path);
+        if (p == MAP_FAILED) fk(EK_IO, "cannot map read-only view: " + path);
         img->view_ = p;
 #endif
         return img;
@@ -248,8 +257,8 @@ uint8_t debug_flip_image_byte(const LoadedMsrt& m, size_t off) {
     // The real view is OS-read-only and is never written. To prove the INV-2
     // hash guard, the selftest swaps in a writable SHADOW copy for the hash
     // computation, flips one byte there, and restores the view afterwards.
-    if (!m.image || !m.image_bytes) throw JmsError("no read-only image mapped");
-    if (off >= m.image_size) throw JmsError("INV-2 selftest offset out of range");
+    if (!m.image || !m.image_bytes) fk(EK_RANGE, "no read-only image mapped");
+    if (off >= m.image_size) fk(EK_RANGE, "INV-2 selftest offset out of range");
     m.shadow = std::make_shared<std::vector<uint8_t>>(
         m.image->data(), m.image->data() + m.image_size);
     const uint8_t old = (*m.shadow)[off];
@@ -284,7 +293,7 @@ std::string stage_str(uint8_t s) {
 
 void check_jump(int64_t target, size_t inst_count) {
     if (target < 0 || static_cast<uint64_t>(target) >= inst_count)
-        throw JmsError("jump target out of range: " + std::to_string(target));
+        fk(EK_RANGE, "jump target out of range: " + std::to_string(target));
 }
 
 void check_signature_structs(const std::string& text,
@@ -296,7 +305,7 @@ void check_signature_structs(const std::string& text,
         bool found = false;
         for (const auto& s : structs) if (s.name == r.struct_name) { found = true; break; }
         if (!found)
-            throw JmsError("unknown struct '" + r.struct_name + "' in " + where);
+            fk(EK_FFI, "unknown struct '" + r.struct_name + "' in " + where);
     };
     one(sig.ret);
     for (uint8_t i = 0; i < sig.argc; ++i) one(sig.params[i]);
@@ -309,42 +318,42 @@ void check_signature_structs(const std::string& text,
 // ---------------------------------------------------------------------------
 static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
                                  const std::string& path) {
-    if (!is_little_endian()) throw JmsError("host is not little endian");
+    if (!is_little_endian()) fk(EK_INTERNAL, "host is not little endian");
 
     LoadedMsrt m;
     m.image = std::move(image);
     m.image_bytes = m.image->data();
     m.image_size = m.image->size();
     m.path = path;
-    if (m.image_size < sizeof(MsrtHeader)) throw JmsError("file too small for header");
+    if (m.image_size < sizeof(MsrtHeader)) fk(EK_INTERNAL, "file too small for header");
     const uint8_t* base = m.image_bytes;
 
     MsrtHeader h{};
     std::memcpy(&h, base, sizeof(h));
     const bool is_mdll = std::memcmp(h.magic, "MDLL", 4) == 0;
     if (!is_mdll && std::memcmp(h.magic, "MSRT", 4) != 0)
-        throw JmsError("bad magic: expected MSRT (program) or MDLL (library)");
+        fk(EK_INTERNAL, "bad magic: expected MSRT (program) or MDLL (library)");
     // v2 images predate the hook table and stay loadable; v3 is current.
     if (h.version != 2 && h.version != MSRT_VERSION)
-        throw JmsError("unsupported version: " + std::to_string(h.version));
-    if (h.header_size != MSRT_HEADER_SIZE) throw JmsError("bad header_size");
+        fk(EK_INTERNAL, "unsupported version: " + std::to_string(h.version));
+    if (h.header_size != MSRT_HEADER_SIZE) fk(EK_INTERNAL, "bad header_size");
     if (hash_msrt(base, m.image_size) != h.content_hash)
-        throw JmsError("content hash mismatch (corrupt or externally modified .msrt)");
+        fk(EK_FFI, "content hash mismatch (corrupt or externally modified .msrt)");
     if (h.flags & ~(FLAG_PLATFORM_FP | FLAG_DEBUG | FLAG_CHANGE_TABLE |
                     FLAG_FFI_TABLE | FLAG_STRUCT_TABLE | FLAG_CALLBACK_TABLE |
                     FLAG_HOOK_TABLE | FLAG_SIG_TABLE | FLAG_MODULE_TABLE |
                     FLAG_IMPORT_TABLE | FLAG_EXPORT_TABLE | FLAG_DATA_SECTION |
                     FLAG_CHANGE_SETS | FLAG_RUNTIME_SLOTS | FLAG_META_INIT |
                     FLAG_FEATURE_TABLE | FLAG_CLASS_LAYOUT))
-        throw JmsError("unknown header flags");
+        fk(EK_INTERNAL, "unknown header flags");
     if (h.func_count > 4096 || h.placeholder_count > 65536 || h.abi_count > 1024)
-        throw JmsError("implausible section count");
+        fk(EK_INTERNAL, "implausible section count");
     m.header = h;
 
     size_t cursor = sizeof(MsrtHeader);
     auto need = [&](size_t n, const char* what) {
         if (cursor > m.image_size || n > m.image_size - cursor)
-            throw JmsError(std::string("truncated .msrt while reading ") + what);
+            fk(EK_INTERNAL, std::string("truncated .msrt while reading ") + what);
     };
     auto take = [&](void* dst, size_t n, const char* what) {
         need(n, what);
@@ -368,7 +377,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
         MsrtFunctionRecord r{};
         take(&r, sizeof(r), "function record");
         if (r.inst_count > (1u << 20) || r.scope_count > (1u << 16))
-            throw JmsError("implausible function size");
+            fk(EK_INTERNAL, "implausible function size");
         LoadedFunction f;
         f.name           = take_string(r.name_len, "function name");
         f.reg_count      = r.reg_count;
@@ -402,14 +411,14 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
             if (r.offset >= begin && r.offset < end) {
                 uint64_t rel = r.offset - begin;
                 if (rel % sizeof(IRInst) != 8)
-                    throw JmsError("placeholder offset must target an IRInst.imm field");
+                    fk(EK_INTERNAL, "placeholder offset must target an IRInst.imm field");
                 fi = k;
                 ii = static_cast<uint32_t>(rel / sizeof(IRInst));
                 found = true;
                 break;
             }
         }
-        if (!found) throw JmsError("placeholder offset outside instruction tables");
+        if (!found) fk(EK_RANGE, "placeholder offset outside instruction tables");
         m.placeholders.push_back({r.offset, r.kind, r.resolve_stage, value, fi, ii});
     }
 
@@ -430,12 +439,12 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
     }
     // [5] debug symbols: not supported by the minimal runtime
     if (h.flags & FLAG_DEBUG)
-        throw JmsError("debug symbol section is not supported by the minimal JER");
+        fk(EK_INTERNAL, "debug symbol section is not supported by the minimal JER");
 
     // [6] ChangeDeclTable (implementation extension, appended last)
     if (h.flags & FLAG_CHANGE_TABLE) {
         uint32_t n = take_u32("change table count");
-        if (n > 4096) throw JmsError("implausible change table size");
+        if (n > 4096) fk(EK_CHANGE, "implausible change table size");
         for (uint32_t i = 0; i < n; ++i) {
             ChangeDecl d{};
             take(&d, sizeof(d), "change decl");
@@ -446,7 +455,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
     // addresses are platform facts and are resolved by FfiRuntime at load time.
     if (h.flags & FLAG_FFI_TABLE) {
         uint32_t nsym = take_u32("ffi symbol count");
-        if (nsym > 4096) throw JmsError("implausible FFI symbol count");
+        if (nsym > 4096) fk(EK_FFI, "implausible FFI symbol count");
         for (uint32_t i = 0; i < nsym; ++i) {
             MsrtFfiSymRecord r{};
             take(&r, sizeof(r), "ffi symbol record");
@@ -456,11 +465,11 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
             d.signature = take_string(r.sig_len, "ffi signature");
             (void)parse_ffi_signature(d.signature);   // validate at load time
             if (d.abi_index >= m.abis.size())
-                throw JmsError("ffi symbol references an unknown ABI index");
+                fk(EK_FFI, "ffi symbol references an unknown ABI index");
             m.ffi_syms.push_back(std::move(d));
         }
         uint32_t nfield = take_u32("ffi field count");
-        if (nfield > 4096) throw JmsError("implausible FFI field count");
+        if (nfield > 4096) fk(EK_FFI, "implausible FFI field count");
         for (uint32_t i = 0; i < nfield; ++i) {
             MsrtFfiFieldRecord r{};
             take(&r, sizeof(r), "ffi field record");
@@ -471,9 +480,9 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
             d.type      = r.type;
             d.name      = take_string(r.name_len, "ffi field name");
             if (d.abi_index >= m.abis.size())
-                throw JmsError("ffi field references an unknown ABI index");
+                fk(EK_FFI, "ffi field references an unknown ABI index");
             if (d.width == 0 || d.width > sizeof(int64_t))
-                throw JmsError("ffi field has an invalid width: " + d.name);
+                fk(EK_FFI, "ffi field has an invalid width: " + d.name);
             m.ffi_fields.push_back(std::move(d));
         }
     }
@@ -481,10 +490,10 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
     // (which simply ends after the FFI section) stays loadable.
     if (!(h.flags & FLAG_FFI_TABLE) &&
         (h.flags & (FLAG_STRUCT_TABLE | FLAG_CALLBACK_TABLE)))
-        throw JmsError("struct/callback table present without an FFI table");
+        fk(EK_FFI, "struct/callback table present without an FFI table");
     if (h.flags & FLAG_STRUCT_TABLE) {
         uint32_t ns = take_u32("ffi struct count");
-        if (ns > 1024) throw JmsError("implausible FFI struct count");
+        if (ns > 1024) fk(EK_FFI, "implausible FFI struct count");
         for (uint32_t i = 0; i < ns; ++i) {
             MsrtFfiStructRecord r{};
             take(&r, sizeof(r), "ffi struct record");
@@ -494,11 +503,11 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
             d.size      = r.size;
             d.align     = r.align;
             if (d.abi_index >= m.abis.size())
-                throw JmsError("ffi struct references an unknown ABI index");
+                fk(EK_FFI, "ffi struct references an unknown ABI index");
             // Keep this bound tied to the FfiRuntime::call return buffer.
             if (r.field_count == 0 || r.field_count > 64 || d.size == 0 ||
                 d.size > FFI_MAX_STRUCT_SIZE)
-                throw JmsError("implausible ffi struct layout: " + d.name);
+                fk(EK_FFI, "implausible ffi struct layout: " + d.name);
             for (uint32_t k = 0; k < r.field_count; ++k) {
                 MsrtFfiStructFieldRecord fr{};
                 take(&fr, sizeof(fr), "ffi struct field record");
@@ -508,7 +517,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
                 f.type   = fr.type;
                 if (f.type == FFI_VOID || f.type == FFI_STRUCT || f.type > FFI_TYPE_MAX ||
                     fr.offset + ffi_type_size(f.type) > d.size)
-                    throw JmsError("invalid ffi struct field: " + f.name);
+                    fk(EK_FFI, "invalid ffi struct field: " + f.name);
                 d.fields.push_back(std::move(f));
             }
             m.ffi_structs.push_back(std::move(d));
@@ -516,7 +525,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
     }
     if (h.flags & FLAG_CALLBACK_TABLE) {
         uint32_t nc = take_u32("ffi callback count");
-        if (nc > 1024) throw JmsError("implausible FFI callback count");
+        if (nc > 1024) fk(EK_FFI, "implausible FFI callback count");
         for (uint32_t i = 0; i < nc; ++i) {
             MsrtFfiCallbackRecord r{};
             take(&r, sizeof(r), "ffi callback record");
@@ -526,43 +535,43 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
             d.signature = take_string(r.sig_len, "ffi callback signature");
             d.target_func = r.target_func;
             if (d.abi_index >= m.abis.size())
-                throw JmsError("ffi callback references an unknown ABI index");
+                fk(EK_FFI, "ffi callback references an unknown ABI index");
             check_signature_structs(d.signature, m.ffi_structs, "callback " + d.name);
             m.ffi_callbacks.push_back(std::move(d));
         }
     }
     if (h.flags & FLAG_SIG_TABLE) {
         const uint32_t n = take_u32("signature count");
-        if (n > 65536) throw JmsError("implausible signature table size");
+        if (n > 65536) fk(EK_INTERNAL, "implausible signature table size");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t nlen = take_u32("signature name length");
-            if (nlen > 4096) throw JmsError("implausible signature name");
+            if (nlen > 4096) fk(EK_INTERNAL, "implausible signature name");
             SigDecl g;
             g.index = take_u32("signature function index");
             take(&g.ret, 1, "signature return type");
             const uint32_t pn = take_u32("signature parameter count");
-            if (pn > 64) throw JmsError("implausible parameter count");
+            if (pn > 64) fk(EK_INTERNAL, "implausible parameter count");
             take(&g.flags, 1, "signature flags");
             const uint32_t names = take_u32("signature parameter name count");
-            if (names > 64) throw JmsError("implausible parameter name count");
+            if (names > 64) fk(EK_INTERNAL, "implausible parameter name count");
             g.name = take_string(nlen, "signature name");
             g.params.resize(pn);
             if (pn) take(g.params.data(), pn, "signature parameter types");
             for (uint32_t k = 0; k < names; ++k) {
                 const uint32_t l = take_u32("parameter name length");
-                if (l > 256) throw JmsError("implausible parameter name");
+                if (l > 256) fk(EK_INTERNAL, "implausible parameter name");
                 g.param_names.push_back(take_string(l, "parameter name"));
             }
             m.sigs.push_back(std::move(g));
         }
         const uint32_t ln = take_u32("logic binding count");
-        if (ln > 4096) throw JmsError("implausible logic table size");
+        if (ln > 4096) fk(EK_INTERNAL, "implausible logic table size");
         for (uint32_t i = 0; i < ln; ++i) {
             const uint32_t olen = take_u32("logic operator length");
             const uint32_t flen = take_u32("logic function length");
             const uint32_t wlen = take_u32("logic owner length");
             if (olen > 32 || flen > 4096 || wlen > 4096)
-                throw JmsError("implausible logic string length");
+                fk(EK_INTERNAL, "implausible logic string length");
             LogicDecl l;
             take(&l.type, 1, "logic type code");
             l.op    = take_string(olen, "logic operator");
@@ -575,11 +584,11 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
     if (h.flags & FLAG_META_INIT) {
         m.meta_init = take_u32("meta init function");
         if (m.meta_init >= m.functions.size())
-            throw JmsError("meta init refers to a function outside the image");
+            fk(EK_CHANGE, "meta init refers to a function outside the image");
     }
     if (h.flags & FLAG_RUNTIME_SLOTS) {
         const uint32_t n = take_u32("runtime slot count");
-        if (n > 65536) throw JmsError("implausible runtime slot table");
+        if (n > 65536) fk(EK_CHANGE, "implausible runtime slot table");
         for (uint32_t i = 0; i < n; ++i) {
             RuntimeSlotSpec rs;
             rs.owner_func     = take_u32("slot owner");
@@ -590,7 +599,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
     }
     if (h.flags & FLAG_CHANGE_SETS) {
         const uint32_t n = take_u32("change set count");
-        if (n > 65536) throw JmsError("implausible change set table");
+        if (n > 65536) fk(EK_CHANGE, "implausible change set table");
         for (uint32_t i = 0; i < n; ++i) {
             ChangeSetSpec cs;
             cs.owner = take_u32("change set owner");
@@ -599,22 +608,22 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
             take(&cs.at_load, 1, "change set timing");
             take(&cs.kind, 1, "change set kind");
             if (cs.owner >= m.functions.size() || cs.impl >= m.functions.size())
-                throw JmsError("change set refers to a function outside the image");
+                fk(EK_CHANGE, "change set refers to a function outside the image");
             m.change_sets.push_back(cs);
         }
     }
     if (h.flags & FLAG_DATA_SECTION) {
         const uint32_t n = take_u32("data section size");
-        if (n > (64u << 20)) throw JmsError("implausible data section");
+        if (n > (64u << 20)) fk(EK_INTERNAL, "implausible data section");
         m.data.resize(n);
         if (n) take(m.data.data(), n, "data section");
     }
     if (h.flags & FLAG_EXPORT_TABLE) {
         const uint32_t n = take_u32("export count");
-        if (n > 65536) throw JmsError("implausible export directory");
+        if (n > 65536) fk(EK_INTERNAL, "implausible export directory");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t len = take_u32("export name length");
-            if (len > 4096) throw JmsError("implausible export name");
+            if (len > 4096) fk(EK_INTERNAL, "implausible export name");
             const uint32_t idx = take_u32("export function index");
             ExportEntry e;
             e.name = take_string(len, "export name");
@@ -630,25 +639,25 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
         const uint32_t plen = take_u32("module platform length");
         const uint32_t dn   = take_u32("module dependency count");
         if (nlen > 256 || plen > 64 || dn > 64)
-            throw JmsError("implausible module descriptor");
+            fk(EK_INTERNAL, "implausible module descriptor");
         m.module.name     = take_string(nlen, "module name");
         m.module.platform = take_string(plen, "module platform");
         for (uint32_t i = 0; i < dn; ++i) {
             const uint32_t l = take_u32("dependency name length");
-            if (l > 256) throw JmsError("implausible dependency name");
+            if (l > 256) fk(EK_INTERNAL, "implausible dependency name");
             m.module.deps.push_back(take_string(l, "dependency"));
         }
     }
     if (h.flags & FLAG_FEATURE_TABLE) {
         m.module.features = take_u32("feature mask");
         const uint32_t tlen = take_u32("feature text length");
-        if (tlen > 128) throw JmsError("implausible feature text");
+        if (tlen > 128) fk(EK_INTERNAL, "implausible feature text");
         m.feature_text = take_string(tlen, "feature text");
         // An image that needs a subsystem this runtime was built without is
         // refused HERE, with a name, instead of failing on an unknown opcode.
         const uint32_t missing = m.module.features & ~host_features();
         if (missing)
-            throw JmsError(
+            fk(EK_INTERNAL, 
                 "image requires feature(s) this runtime was built without: " +
                 feature_list(missing) + " (image needs: " +
                 feature_list(m.module.features) + ", host has: " +
@@ -660,7 +669,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
     }
     if (h.flags & FLAG_IMPORT_TABLE) {
         const uint32_t n = take_u32("import count");
-        if (n > 65536) throw JmsError("implausible import table");
+        if (n > 65536) fk(EK_INTERNAL, "implausible import table");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t nlen = take_u32("import name length");
             const uint32_t slen = take_u32("import signature length");
@@ -668,7 +677,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
             im.virtual_index = take_u32("import virtual index");
             const uint32_t pn = take_u32("import parameter count");
             if (nlen > 4096 || slen > 256 || pn > 64)
-                throw JmsError("implausible import record");
+                fk(EK_INTERNAL, "implausible import record");
             take(&im.ret, 1, "import return type");
             im.name = take_string(nlen, "import name");
             im.sig  = take_string(slen, "import signature");
@@ -680,13 +689,13 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
 
     if ((h.flags & FLAG_HOOK_TABLE) && h.version >= 3) {
         uint32_t n = take_u32("hook table count");
-        if (n > 4096) throw JmsError("implausible hook table size");
+        if (n > 4096) fk(EK_INTERNAL, "implausible hook table size");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t olen = take_u32("hook object length");
             const uint32_t mlen = take_u32("hook member length");
             const uint32_t clen = take_u32("hook condition length");
             if (olen > 256 || mlen > 256 || clen > 512)
-                throw JmsError("implausible hook string length");
+                fk(EK_INTERNAL, "implausible hook string length");
             uint8_t is_edit = 0;
             take(&is_edit, sizeof(is_edit), "hook kind");
             HookDecl k;
@@ -706,19 +715,19 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
     // the IR below may use instructions this runtime does not have.
     if (!m.module.name.empty()) {
         if (m.module.requires_jms > MSRT_VERSION)
-            throw JmsError("module '" + m.module.name +
+            fk(EK_INTERNAL, "module '" + m.module.name +
                            "' requires JMS image v" +
                            std::to_string(m.module.requires_jms) +
                            ", this runtime is v" + std::to_string(MSRT_VERSION));
         if (!m.module.platform.empty() &&
             m.module.platform != current_platform().name)
-            throw JmsError("module '" + m.module.name + "' is built for platform '" +
+            fk(EK_INTERNAL, "module '" + m.module.name + "' is built for platform '" +
                            m.module.platform + "', this host is '" +
                            current_platform().name + "'");
     }
 
     if (h.entry_index >= m.functions.size())
-        throw JmsError("entry_index out of range");
+        fk(EK_RANGE, "entry_index out of range");
 
     // Resolve placeholders into the WORK COPY only. The OS-mapped image stays untouched (INV-2).
     for (const auto& ph : m.placeholders) {
@@ -1014,7 +1023,7 @@ bool spec_protocol_selftest() {
 // ---------------------------------------------------------------------------
 void LogicStack::push(int64_t v) { data_.push_back(v); }
 int64_t LogicStack::pop() {
-    if (data_.empty()) throw JmsError("logic stack underflow");
+    if (data_.empty()) fk(EK_INTERNAL, "logic stack underflow");
     int64_t v = data_.back();
     data_.pop_back();
     return v;
@@ -1033,7 +1042,7 @@ void LogicStack::scope_push() {
     sc_ = false;
 }
 void LogicStack::scope_pop() {
-    if (sc_frames_.empty()) throw JmsError("logic scope underflow");
+    if (sc_frames_.empty()) fk(EK_INTERNAL, "logic scope underflow");
     sc_ = sc_frames_.back();
     sc_frames_.pop_back();
 }
@@ -1079,7 +1088,7 @@ int64_t MemoryPool::alloc(uint8_t /*level*/, uint32_t size) {
     // legacy level argument is accepted for source compatibility and ignored.
     int64_t h = 0;
     if (!alloc_ram(size, true, h))
-        throw JmsError("pool exhausted: cannot allocate " + std::to_string(size) +
+        fk(EK_POOL, "pool exhausted: cannot allocate " + std::to_string(size) +
                        " bytes in RAM");
     return h;
 }
@@ -1087,7 +1096,7 @@ int64_t MemoryPool::alloc(uint8_t /*level*/, uint32_t size) {
 int64_t MemoryPool::alloc_ex(uint32_t size, bool frag) {
     int64_t h = 0;
     if (!alloc_ram(size, frag, h))
-        throw JmsError("pool exhausted: cannot allocate " + std::to_string(size) +
+        fk(EK_POOL, "pool exhausted: cannot allocate " + std::to_string(size) +
                        " bytes in RAM");
     return h;
 }
@@ -1101,7 +1110,7 @@ MemoryPool::Block* MemoryPool::get(int64_t handle) {
     if (b->state == FLASH) {
         auto it = flash_.find(handle);
         if (it == flash_.end())
-            throw JmsError("FLASH block has no backing bytes (corrupt handle)");
+            fk(EK_HANDLE, "FLASH block has no backing bytes (corrupt handle)");
         b->bytes = std::move(it->second);
         flash_.erase(it);
         flash_used_ -= b->size;
@@ -1277,7 +1286,7 @@ ChangeTable::ChangeTable(const std::vector<ChangeSpec>& specs, size_t func_count
 }
 uint32_t ChangeTable::dispatch(uint32_t owner, uint32_t di) const {
     if (owner >= owners_.size())
-        throw JmsError("change tag not found: owner=" + std::to_string(owner) +
+        fk(EK_CHANGE, "change tag not found: owner=" + std::to_string(owner) +
                        " di=" + std::to_string(di));
     const Owner& o = owners_[owner];
     if (di < o.slots.size() && o.slots[di] >= 0)
@@ -1289,7 +1298,7 @@ uint32_t ChangeTable::dispatch(uint32_t owner, uint32_t di) const {
     // default (@Lchange, or the `$none` stub). Unregistering an extension must
     // land here rather than throwing.
     if (o.default_impl >= 0) return static_cast<uint32_t>(o.default_impl);
-    throw JmsError("change tag not found: owner=" + std::to_string(owner) +
+    fk(EK_CHANGE, "change tag not found: owner=" + std::to_string(owner) +
                    " di=" + std::to_string(di));
 }
 bool ChangeTable::has(uint32_t owner, uint32_t di) const {
@@ -1308,7 +1317,7 @@ void ChangeTable::clear(uint32_t owner, uint32_t di) {
 }
 
 void ChangeTable::set(uint32_t owner, uint32_t di, uint32_t impl) {
-    if (owner >= owners_.size()) throw JmsError("change slot owner out of range");
+    if (owner >= owners_.size()) fk(EK_RANGE, "change slot owner out of range");
     auto& o = owners_[owner];
     // The writable page grows on demand: a slot that only exists as an
     // extension entry (created from a runtime-slot declaration) still has to
@@ -1319,8 +1328,8 @@ void ChangeTable::set(uint32_t owner, uint32_t di, uint32_t impl) {
 
 void ChangeTable::register_ext(uint32_t owner, uint32_t di, uint32_t impl,
                                uint32_t lib_id) {
-    if (!frozen_) throw JmsError("register_ext before the main table is frozen");
-    if (owner >= owners_.size()) throw JmsError("change owner out of range");
+    if (!frozen_) fk(EK_RANGE, "register_ext before the main table is frozen");
+    if (owner >= owners_.size()) fk(EK_RANGE, "change owner out of range");
     Owner& o = owners_[owner];
     if (di < o.slots.size()) o.slots[di] = static_cast<int32_t>(impl);
     else o.ext.push_back({lib_id, di, impl});   // no main-table growth
@@ -1373,8 +1382,8 @@ int64_t Interpreter::slot_val(const Frame& f, uint8_t reg) {
 
 void Interpreter::push_frame(uint32_t target, const Frame& caller, uint8_t ret_dst) {
     if (target >= m_.functions.size())
-        throw JmsError("call target out of range: " + std::to_string(target));
-    if (frames_.size() >= 512) throw JmsError("call stack overflow");
+        fk(EK_RANGE, "call target out of range: " + std::to_string(target));
+    if (frames_.size() >= 512) fk(EK_RANGE, "call stack overflow");
     Frame nf;
     nf.func_index = target;
     nf.pc = 0;
@@ -1421,11 +1430,12 @@ int64_t Interpreter::run_function(uint32_t func_index,
 RunResult Interpreter::run_loop(uint32_t start_func,
                                 const int64_t* args, uint32_t argc) {
     result_ = RunResult{};
+    err_kind_ = EK_NONE;
     frames_.clear();
     logic_.clear();
 
     if (start_func >= m_.functions.size())
-        throw JmsError("entry function out of range");
+        fk(EK_RANGE, "entry function out of range");
     Frame f0;
     f0.func_index = start_func;
     f0.slots.assign(std::max<size_t>(8, m_.functions[start_func].spill_count), 0);
@@ -1446,12 +1456,13 @@ RunResult Interpreter::run_loop(uint32_t start_func,
         } catch (const JmsError& e) {
             // Fatal errors bypass every handler (pool exhaustion, step budget,
             // internal faults). Everything else unwinds to the nearest `try`.
-            if (e.fatal || !handle_error(e.code)) throw;
+            if (e.fatal || !handle_error(e.code, e.kind)) throw;
         }
     }
 }
 
-bool Interpreter::handle_error(int64_t code) {
+bool Interpreter::handle_error(int64_t code, int64_t kind) {
+    err_kind_ = kind;
     while (!frames_.empty()) {
         Frame& f = frames_.back();
         if (!f.handlers.empty()) {
@@ -1472,7 +1483,7 @@ bool Interpreter::handle_error(int64_t code) {
 // drift apart semantically.
 Interpreter::StepOutcome Interpreter::step_once() {
     if (++result_.steps > opt_.max_steps)
-        throw JmsError("step limit exceeded (possible infinite loop)", 1, true);
+        fk(EK_STEP, "step limit exceeded (possible infinite loop)", true);
 
     {
         Frame& f = frames_.back();
@@ -1498,17 +1509,17 @@ Interpreter::StepOutcome Interpreter::step_once() {
             case IR_MOV_REG:   slot_ref(f, in.dst) = slot_val(f, in.src1); break;
             case IR_LOAD: {
                 MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
-                if (!b) throw JmsError("LOAD on invalid pool handle");
+                if (!b) fk(EK_HANDLE, "LOAD on invalid pool handle");
                 // A negative immediate selects a register-held offset (src2),
                 // so dynamic subscripts need no new opcode or image format.
                 size_t off = static_cast<size_t>(in.imm);
                 if (in.imm < 0) {
                     if (reg_class(in.src2) != REG_ARITH)
-                        throw JmsError("LOAD with a dynamic offset needs a valid src2");
+                        fk(EK_INTERNAL, "LOAD with a dynamic offset needs a valid src2");
                     off = static_cast<size_t>(slot_val(f, in.src2));
                 }
                 if (off + sizeof(int64_t) > b->bytes.size())
-                    throw JmsError("LOAD out of bounds");
+                    fk(EK_RANGE, "LOAD out of bounds");
                 int64_t v = 0;
                 std::memcpy(&v, b->bytes.data() + off, sizeof(v));
                 slot_ref(f, in.dst) = v;
@@ -1516,17 +1527,17 @@ Interpreter::StepOutcome Interpreter::step_once() {
             }
             case IR_STORE: {
                 MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
-                if (!b) throw JmsError("STORE on invalid pool handle");
+                if (!b) fk(EK_HANDLE, "STORE on invalid pool handle");
                 // A negative immediate selects a register-held offset (src2),
                 // so dynamic subscripts need no new opcode or image format.
                 size_t off = static_cast<size_t>(in.imm);
                 if (in.imm < 0) {
                     if (reg_class(in.src2) != REG_ARITH)
-                        throw JmsError("STORE with a dynamic offset needs a valid src2");
+                        fk(EK_INTERNAL, "STORE with a dynamic offset needs a valid src2");
                     off = static_cast<size_t>(slot_val(f, in.src2));
                 }
                 if (off + sizeof(int64_t) > b->bytes.size())
-                    throw JmsError("STORE out of bounds");
+                    fk(EK_RANGE, "STORE out of bounds");
                 // Static STORE (and all .msa images) keep the value in src2;
                 // a dynamic offset moves it to dst so src2 can hold the offset.
                 int64_t v = slot_val(f, in.imm < 0 ? in.dst : in.src2);
@@ -1535,13 +1546,13 @@ Interpreter::StepOutcome Interpreter::step_once() {
             }
             case IR_SPILL: {
                 if (in.imm < 0 || static_cast<size_t>(in.imm) >= f.slots.size())
-                    throw JmsError("SPILL slot out of range");
+                    fk(EK_RANGE, "SPILL slot out of range");
                 f.slots[static_cast<size_t>(in.imm)] = slot_val(f, in.src1);
                 break;
             }
             case IR_RELOAD: {
                 if (in.imm < 0 || static_cast<size_t>(in.imm) >= f.slots.size())
-                    throw JmsError("RELOAD slot out of range");
+                    fk(EK_RANGE, "RELOAD slot out of range");
                 slot_ref(f, in.dst) = f.slots[static_cast<size_t>(in.imm)];
                 break;
             }
@@ -1554,18 +1565,18 @@ Interpreter::StepOutcome Interpreter::step_once() {
             case IR_MUL: slot_ref(f, in.dst) = slot_val(f, in.src1) * alu_rhs(f, in); break;
             case IR_DIV: {
                 int64_t a = slot_val(f, in.src1), b = alu_rhs(f, in);
-                if (b == 0) throw JmsError("division by zero");
+                if (b == 0) fk(EK_ARITH, "division by zero");
                 // INT64_MIN / -1 is undefined behaviour (SIGFPE on x86).
                 if (a == kInt64Min && b == -1)
-                    throw JmsError("integer overflow in division");
+                    fk(EK_ARITH, "integer overflow in division");
                 slot_ref(f, in.dst) = a / b;
                 break;
             }
             case IR_MOD: {
                 int64_t a = slot_val(f, in.src1), b = alu_rhs(f, in);
-                if (b == 0) throw JmsError("modulo by zero");
+                if (b == 0) fk(EK_ARITH, "modulo by zero");
                 if (a == kInt64Min && b == -1)
-                    throw JmsError("integer overflow in modulo");
+                    fk(EK_ARITH, "integer overflow in modulo");
                 slot_ref(f, in.dst) = a % b;
                 break;
             }
@@ -1624,7 +1635,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 // callee's function index. This is how an escaped closure is
                 // invoked (docs/CLOSURE.md stage 4).
                 MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
-                if (!b) throw JmsError("CALL_INDIRECT on invalid pool handle");
+                if (!b) fk(EK_HANDLE, "CALL_INDIRECT on invalid pool handle");
                 int64_t idx = 0;
                 std::memcpy(&idx, b->bytes.data() + in.imm, sizeof idx);
                 push_frame(static_cast<uint32_t>(idx), f, in.dst);
@@ -1643,18 +1654,20 @@ Interpreter::StepOutcome Interpreter::step_once() {
             }
             case IR_TRY_END:
                 if (f.handlers.empty())
-                    throw JmsError("TRY_END without a matching TRY_BEGIN");
+                    fk(EK_INTERNAL, "TRY_END without a matching TRY_BEGIN");
                 f.handlers.pop_back();
                 break;
             case IR_RAISE: {
                 // `fail(code)`; a runtime fault uses code 1 by default.
                 const int64_t code =
                     in.imm == -1 ? slot_val(f, in.src1) : in.imm;
-                throw JmsError("fail(" + std::to_string(code) + ")", code, false);
+                err_kind_ = EK_NONE;      // a user failure has no system kind
+                throw JmsError("fail(" + std::to_string(code) + ")", code, false,
+                               EK_NONE);
             }
             case IR_AGAIN: {
                 if (f.handlers.empty() || !f.handlers.back().caught)
-                    throw JmsError("'again' outside a catch block");
+                    fk(EK_INTERNAL, "'again' outside a catch block");
                 Handler& h = f.handlers.back();
                 // Only allocations are rolled back; writes stay (docs: §6.16.3).
                 pool_.rollback_to(h.watermark);
@@ -1672,7 +1685,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 // $Core::FS: operands are string handles (NUL-terminated blocks).
                 auto text_of = [&](uint8_t reg) {
                     MemoryPool::Block* b = pool_.get(slot_val(f, reg));
-                    if (!b) throw JmsError("FS: invalid string handle");
+                    if (!b) fk(EK_HANDLE, "FS: invalid string handle");
                     size_t n = 0;
                     while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
                     return std::string(reinterpret_cast<const char*>(b->bytes.data()), n);
@@ -1706,7 +1719,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     case 4:   // remove(path)
                         slot_ref(f, in.dst) = fs_.remove(text_of(in.src1)) ? 1 : 0;
                         break;
-                    default: throw JmsError("unknown FS operation");
+                    default: fk(EK_IO, "unknown FS operation");
                 }
                 break;
             }
@@ -1728,7 +1741,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     case 7: r = static_cast<int64_t>(pool_.flash_blocks()); break;
                     case 8: r = static_cast<int64_t>(pool_.demotions()); break;
                     case 9: r = static_cast<int64_t>(pool_.loads()); break;
-                    default: throw JmsError("unknown GC operation");
+                    default: fk(EK_INTERNAL, "unknown GC operation");
                 }
                 slot_ref(f, in.dst) = r;
                 break;
@@ -1746,7 +1759,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 // writable slot. See ChangeTable::set.
                 if (in.imm < 0 ||
                     static_cast<size_t>(in.imm) >= m_.change_sets.size())
-                    throw JmsError("CHANGE_SET index out of range");
+                    fk(EK_RANGE, "CHANGE_SET index out of range");
                 const ChangeSetSpec& cs = m_.change_sets[static_cast<size_t>(in.imm)];
                 change_.set(cs.owner, cs.di, cs.impl);
                 break;
@@ -1781,7 +1794,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 // is how a container sizes itself from a runtime length.
                 const int64_t bytes = in.imm < 0 ? slot_val(f, in.src2) : in.imm;
                 if (bytes <= 0 || bytes > (1 << 24))
-                    throw JmsError("pool allocation size out of range: " +
+                    fk(EK_POOL, "pool allocation size out of range: " +
                                    std::to_string(bytes));
                 slot_ref(f, in.dst) = pool_.alloc_ex(
                     static_cast<uint32_t>(bytes), in.src1 != 0);
@@ -1809,7 +1822,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 // by-value convention. src1 is the numeric argument count.
                 uint32_t ffi_argc = in.src1;
                 if (ffi_argc > FFI_MAX_ARGS || ffi_argc > SLOT_COUNT)
-                    throw JmsError("FFI_CALL argument count out of range");
+                    fk(EK_RANGE, "FFI_CALL argument count out of range");
                 int64_t v = ffi_.call(static_cast<uint32_t>(in.imm), f.regs, ffi_argc);
                 slot_ref(f, in.dst) = v;
                 break;
@@ -1876,14 +1889,14 @@ Interpreter::StepOutcome Interpreter::step_once() {
             // ---- native f64 / Q64.64 full arithmetic ----
             case IR_ALEN: {
                 MemoryPool::Block* ab = pool_.get(slot_val(f, in.src1));
-                if (!ab) throw JmsError("alen on an invalid handle");
+                if (!ab) fk(EK_HANDLE, "alen on an invalid handle");
                 slot_ref(f, in.dst) =
                     static_cast<int64_t>(ab->bytes.size() / 8);
                 break;
             }
             case IR_STRLEN: {
                 MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
-                if (!b) throw JmsError("len on an invalid string handle");
+                if (!b) fk(EK_CHANGE, "len on an invalid string handle");
                 size_t n = 0;
                 while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
                 slot_ref(f, in.dst) = static_cast<int64_t>(n);
@@ -1901,7 +1914,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                         if (line.empty()) { slot_ref(f, in.dst) = 0; break; }
                         try { slot_ref(f, in.dst) = std::stoll(line); }
                         catch (...) {
-                            throw JmsError("expected an integer, got '" + line + "'");
+                            fk(EK_TYPE, "expected an integer, got '" + line + "'");
                         }
                         break;
                     }
@@ -1954,7 +1967,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
             case IR_STR_CONCAT: {
                 auto text = [&](int64_t h) -> std::string {
                     MemoryPool::Block* b = pool_.get(h);
-                    if (!b) throw JmsError("string concat on an invalid handle");
+                    if (!b) fk(EK_HANDLE, "string concat on an invalid handle");
                     size_t n = 0;
                     while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
                     return std::string(b->bytes.begin(),
@@ -1974,7 +1987,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 const int64_t off = in.imm;
                 if (off < 0 ||
                     static_cast<size_t>(off) >= m_.data.size())
-                    throw JmsError("string literal outside the data section");
+                    fk(EK_STRING, "string literal outside the data section");
                 size_t len = 0;                    // up to the NUL
                 while (static_cast<size_t>(off) + len < m_.data.size() &&
                        m_.data[static_cast<size_t>(off) + len] != 0)
@@ -1991,7 +2004,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 MemoryPool::Block* a = pool_.get(slot_val(f, in.src1));
                 MemoryPool::Block* b = pool_.get(slot_val(f, in.src2));
                 if (!a || !b)
-                    throw JmsError("string comparison on an invalid handle");
+                    fk(EK_HANDLE, "string comparison on an invalid handle");
                 const std::string sa(a->bytes.begin(), a->bytes.end());
                 const std::string sb(b->bytes.begin(), b->bytes.end());
                 const int c = sa.compare(sb);
@@ -2043,7 +2056,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     }
                     default: {                    // string: bytes up to NUL
                         MemoryPool::Block* b = pool_.get(v);
-                        if (!b) throw JmsError("print on an invalid string handle");
+                        if (!b) fk(EK_HANDLE, "print on an invalid string handle");
                         size_t n = 0;
                         while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
                         out.assign(b->bytes.begin(),
@@ -2103,7 +2116,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     case IR_FSUB: r = a - b; break;
                     case IR_FMUL: r = a * b; break;
                     case IR_FDIV:
-                        if (b == 0.0) throw JmsError("f64 division by zero");
+                        if (b == 0.0) fk(EK_ARITH, "f64 division by zero");
                         r = a / b; break;
                 }
                 std::memcpy(&slot_ref(f, in.dst), &r, sizeof(r));
@@ -2140,7 +2153,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     case IR_F32_SUB: r = a - b; break;
                     case IR_F32_MUL: r = a * b; break;
                     case IR_F32_DIV:
-                        if (b == 0.0f) throw JmsError("f32 division by zero");
+                        if (b == 0.0f) fk(EK_ARITH, "f32 division by zero");
                         r = a / b; break;
                 }
                 uint32_t rb = 0;
@@ -2272,7 +2285,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 // this VM reports it instead of fabricating a value.
                 if (!std::isfinite(d) || d >= 9223372036854775808.0 ||
                     d < -9223372036854775808.0)
-                    throw JmsError("to_int: value out of int64 range");
+                    fk(EK_ARITH, "to_int: value out of int64 range");
                 slot_ref(f, in.dst) = static_cast<int64_t>(d);
                 break;
             }
@@ -2304,7 +2317,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 // an empty string.
                 auto block_text = [&](int64_t h) -> std::string {
                     MemoryPool::Block* b = pool_.get(h);
-                    if (!b) throw JmsError("string operation on invalid handle");
+                    if (!b) fk(EK_HANDLE, "string operation on invalid handle");
                     size_t n = 0;
                     while (n < b->bytes.size() && b->bytes[n] != 0) ++n;
                     return std::string(b->bytes.begin(),
@@ -2350,7 +2363,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                                               static_cast<long long>(v));
                             break;
                     }
-                    if (n < 0) throw JmsError("string format failed");
+                    if (n < 0) fk(EK_STRING, "string format failed");
                     out.append(tmp, static_cast<size_t>(n));
                 } else {
                     out += block_text(slot_val(f, in.src2));
@@ -2364,9 +2377,25 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 break;
             }
 
+            case IR_FREE: {
+                // `free(h)`: reclamation is the caller's job (memory v2), and
+                // this is the only way the language can say so. A dead handle
+                // is an error, not a silent no-op -- double frees must show up.
+                const int64_t h = slot_val(f, in.src1);
+                if (!pool_.get(h))
+                    fk(EK_HANDLE, "free on an invalid or already-freed handle");
+                pool_.free(h);
+                break;
+            }
+            case IR_ERR_KIND: {
+                // `err_kind(e)`: a user code (positive) has no system kind.
+                const int64_t code = slot_val(f, in.src1);
+                slot_ref(f, in.dst) = (code > 0) ? EK_NONE : err_kind_;
+                break;
+            }
             case IR_NOP: break;
             default:
-                throw JmsError("unknown opcode 0x" + [&]{
+                fk(EK_INTERNAL, "unknown opcode 0x" + [&]{
                     std::ostringstream s; s << std::hex << static_cast<int>(in.opcode); return s.str();
                 }());
         }
@@ -2387,10 +2416,10 @@ int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
     result_.steps = 0;              // per-service-call budget, not cumulative
     try {
         if (func_index >= m_.functions.size())
-            throw JmsError("service: function index out of range");
+            fk(EK_RANGE, "service: function index out of range");
         const LoadedFunction& fn = m_.functions[func_index];
         if (pc >= fn.insts.size())
-            throw JmsError("service: pc out of range");
+            fk(EK_RANGE, "service: pc out of range");
 
         // The service Interpreter is long-lived: the logic stack and any
         // dispatch-slot state must survive across service calls (6.1).
@@ -2410,7 +2439,7 @@ int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
         do {
             if (step_once() == StepOutcome::DONE) break;
             if (++guard > 10000000u)
-                throw JmsError("service: step limit exceeded inside a call");
+                fk(EK_STEP, "service: step limit exceeded inside a call");
         } while (frames_.size() > depth ||
                  (!frames_.empty() && frames_.back().pc == pc));
 
@@ -2627,7 +2656,7 @@ NativeFunction* JER::translate(uint32_t func_index, bool is_entry) {
         auto cached = cache_->load(cp, msrt_->header.content_hash);
         if (cached) {
             if (cached->code != nf->code)
-                throw JmsError("INV-1 violated: cached translation differs from "
+                fk(EK_INTERNAL, "INV-1 violated: cached translation differs from "
                                "the deterministic translation");
         } else {
             cache_->save(cp, *nf, msrt_->header.content_hash);
@@ -2699,12 +2728,12 @@ void JER::attach_classes(std::vector<ClassDesc> classes) {
     for (const auto& c : classes) {
         std::string why;
         if (!class_layout_ok(c, &why))
-            throw JmsError("class '" + c.name + "' has an inconsistent layout: " + why);
+            fk(EK_INTERNAL, "class '" + c.name + "' has an inconsistent layout: " + why);
     }
     if (msrt_ && msrt_->has_class_layout && !classes.empty()) {
         const uint32_t got = class_layout_hash(classes);
         if (got != msrt_->class_layout_hash)
-            throw JmsError(
+            fk(EK_INTERNAL, 
                 "class files do not match this image: layout 0x" +
                 hex32(got) + " but the image was built with 0x" +
                 hex32(msrt_->class_layout_hash) +
@@ -2727,7 +2756,7 @@ void JER::verify_image_immutable() const {
     // INV-2 / 2.8 testable condition: re-hash the in-memory image and compare
     // it against the hash sealed in the header. Any runtime write is detected.
     if (hash_msrt(msrt_->image_bytes, msrt_->image_size) != msrt_->header.content_hash)
-        throw JmsError("INV-2 violated: the .msrt image was modified at runtime");
+        fk(EK_INTERNAL, "INV-2 violated: the .msrt image was modified at runtime");
 }
 
 // The facts a `#ifdef(...)` hook may test about the machine it is running on.
@@ -2759,7 +2788,7 @@ void seed_host_env(std::map<std::string, int64_t>& env) {
 }
 
 RunResult JER::execute(RunOptions opt) {
-    if (!msrt_ || !ffi_ || !comps_) throw JmsError("JER not initialized");
+    if (!msrt_ || !ffi_ || !comps_) fk(EK_FFI, "JER not initialized");
     verify_image_immutable();
     ffi_->set_jms_invoker([this](uint32_t fn, const int64_t* a, uint32_t n) {
         return invoke_function(fn, a, n);
@@ -2804,7 +2833,7 @@ RunResult JER::execute(RunOptions opt) {
         bool found = false;
         for (uint32_t i = 0; i < msrt_->functions.size(); ++i)
             if (msrt_->functions[i].name == opt.entry) { entry = i; found = true; break; }
-        if (!found) throw JmsError("no @entry named '" + opt.entry + "'");
+        if (!found) fk(EK_INTERNAL, "no @entry named '" + opt.entry + "'");
     }
     std::vector<const NativeFunction*> program;
     if (opt.engine != Engine::TEMPLATE) {
@@ -2819,7 +2848,7 @@ RunResult JER::execute(RunOptions opt) {
         if (!complete) program.clear();
     }
     if (opt.engine == Engine::NATIVE && program.empty())
-        throw JmsError("a function is TRACK_UNRESOLVED: deterministic "
+        fk(EK_INTERNAL, "a function is TRACK_UNRESOLVED: deterministic "
                        "translation is not available (" +
                        std::string(Translator::subset_name()) + ")");
 

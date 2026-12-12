@@ -48,6 +48,7 @@ call :step 35_widen
 call :step 36_iter_generic
 call :step 37_vec_lib
 call :step 38_typelist
+call :step 39_errkind
 call :lib
 call :bundle
 

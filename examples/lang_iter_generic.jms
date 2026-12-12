@@ -2,7 +2,7 @@
 // 泛型容器的迭代：`for (int x : v)` 用**显式元素类型**，
 // 编译器脱糖成 `for (i=0; i<v.size(); i++) { int x = v.get(i); ... }`。
 // 显式类型同时承担了 `T` 的绑定；`for (auto x : v)` 目前仍不支持泛型容器。
-@templete
+@template
 class Vec {
     mpit data;
     int n;

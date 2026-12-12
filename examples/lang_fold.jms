@@ -4,10 +4,10 @@
 // 编译器只保留一份体（funcs=2：main + 1 个实例），但两个名字都留在导出表里、
 // 指向同一个函数序号——这正是链接器要做的重定位，先在一个映像内部演练。
 // 证据：jms dump 里 `same$int@1 id$int@1` 指向同一序号。
-@templete
+@template
 class A { T id(T a) { return a; } } ~> [typename T];
 
-@templete
+@template
 class B { T same(T a) { return a; } } ~> [typename T];
 
 int main() {

@@ -158,6 +158,9 @@ int main() { return missing; }
 int f(int a) { return a; }
 int main() { return f(1, 2); }
 """, "expects 1 arguments, got 2"),
+    ("wide string prefix", """
+int main() { str s = L"x"; return 0; }
+""", "wide/u-prefixed strings are not supported"),
     ("non-bool condition", """
 int main() { if (1) { return 0; } return 1; }
 """, "if condition expects bool"),

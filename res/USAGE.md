@@ -193,10 +193,10 @@ f(5);        // 仍是 105
 
 同一个源码位置的 lambda 只生成**一份代码**，实例之间靠传入的环境块区分。
 
-### 4.10 泛型：`@templete`
+### 4.10 泛型：`@template`
 
 ```jms
-@templete
+@template
 class box {
     T pick(T a, T b) { return a + b; }
     T twice(T a) { T t = a + a; return t; }
@@ -209,7 +209,7 @@ twice(2.25);         // 生成 twice$f64
 多参数：
 
 ```jms
-@templete
+@template
 class pair2 { T first(U a, T b) { return a; } } ~> [typename T, typename U];
 ```
 
@@ -217,14 +217,14 @@ class pair2 { T first(U a, T b) { return a; } } ~> [typename T, typename U];
 
 | 限制 | 说明 |
 |---|---|
-| 只能是**类模板** | 独立泛型函数（`@templete T max(T a, T b)`）不支持 |
+| 只能是**类模板** | 独立泛型函数（`@template T max(T a, T b)`）不支持 |
 | **不支持字段** | 模板类只有方法；容器状态要由调用方用 `mpit` + 计数维护 |
 | 只从**参数类型**推断 | 类型只出现在返回位置时无法推断（`get(a, 1)` 这种） |
 
 现阶段的泛型容器写法（状态外置）：
 
 ```jms
-@templete
+@template
 class VecOps {
     int push(mpit d, int n, T v) { d[n] = v; return n + 1; }
 } ~> [typename T];
@@ -354,7 +354,10 @@ try {
 
 - 运行期错误（越界、句柄失效）错误码为 **1**，可捕获；
 - 被调函数里的错误会**跨越帧**，落到调用者的 catch；
-- 不可捕获：步数超限、池耗尽、系统/驱动错误——这些走终止路径；
+- 不可捕获：**只有步数超限**——继续执行已无意义；
+- 系统错误码统一 `-1`（池耗尽也在内，可在 `catch` 里 `free` 后重试），
+  细节用 `err_kind(e)` 查，和 `$Core::err::<name>()` 比较；
+- 用户 `fail(code)` 用自己的正数码（1..0x0FFF），catch 里 `e > 0` 即"自己的失败"；
 - `again` 没有语言级次数上限，死循环最终由步数预算终止。
 
 ## 6.3 文件：`$Core::FS`
@@ -373,7 +376,7 @@ $Core::FS::remove(`a.txt`);
 ## 6.4 模板容器
 
 ```jms
-@templete
+@template
 class Vec {
     mpit data;
     int n;
@@ -412,7 +415,7 @@ $Core::type::field_name(t, 0);      // "x"（索引必须是常量）
 $Core::type::field_type(t, 0);      // "int"
 ```
 
-`type` **不需要实例化**（不像 `@templete`），但也不能参与运算：只能用于 `new` 和查信息。
+`type` **不需要实例化**（不像 `@template`），但也不能参与运算：只能用于 `new` 和查信息。
 
 ### 6.5.1 类型列表 `type[]`
 
@@ -436,6 +439,30 @@ int sum(type[] kinds, int k) {      // 形参：按调用点的清单特化
 
 详见 `docs/CIT.md` §4.2。
 
+## 6.5.2 释放与错误分类
+
+```jms
+mpit a = alloc(4);
+a[0] = 7;
+free(a);                       // 语言层唯一的释放手段（内存 v2：回收靠调用者）
+
+try { int x = b[99]; }
+catch (e) {
+    // 系统错误恒为 -1；用 err_kind 分出是哪一类
+    if (e == -1 && err_kind(e) == $Core::err::range()) { /* 越界 */ }
+    if (e > 0) { /* 自己 fail(code) 的码 */ }
+    break;
+}
+```
+
+| 项 | 说明 |
+|---|---|
+| `free(h)` | 释放池块；重复释放/坏句柄 → `err_kind == handle` |
+| 系统错误码 | 统一 `-1`（**包括池耗尽**，可在 catch 里 free 后重试） |
+| `err_kind(e)` | 返回类别常量；用户码（正数）返回 `none` |
+| `$Core::err::<name>()` | `none/range/handle/arith/pool/step/type/string/ffi/change/io/internal` |
+| 不可捕获 | **只有步数超限**——继续执行已无意义 |
+
 ## 6.6 特性开关：`--features` / `--no-X`
 
 高级子系统可以**在构建时关掉**：用到就报编译错误，运行时里那段代码也不生成。
@@ -451,7 +478,7 @@ jms build a.jms a.msrt --features=fs,ffi     # 只留这两个
 | `gc` | `$Core::GC::*`、降级/载入 |
 | `try` | `try / catch / again / break` |
 | `cit` | `type`、`type[]`、`new t(...)`、`$Core::type::*` |
-| `gen` | `@templete` |
+| `gen` | `@template` |
 | `fs` | `$Core::FS::*` |
 | `ffi` | `#extern` / FFI |
 

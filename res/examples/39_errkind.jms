@@ -1,0 +1,24 @@
+// EXPECT 7
+// 系统错误统一为 -1；`err_kind(e)` 说明是哪一类；`$Core::err::*` 是具名常量。
+// `free(h)` 是语言层唯一的释放手段（内存 v2：回收由调用者负责）。
+int main() {
+    mpit a = alloc(4);
+    a[0] = 7;
+    int v = a[0];
+    free(a);                          // 释放后句柄失效
+
+    int code = 0;
+    int kind = 0;
+    try { free(a); } catch (e) { code = e; kind = err_kind(e); break; }   // 重复释放
+
+    int code2 = 0;
+    int kind2 = 0;
+    mpit b = alloc(2);
+    try { int x = b[99]; } catch (e) { code2 = e; kind2 = err_kind(e); break; }  // 越界
+    free(b);
+
+    if (code != -1 || code2 != -1) { return 1; }        // 系统错误码恒为 -1
+    if (kind != $Core::err::handle()) { return 2; }     // 坏句柄
+    if (kind2 != $Core::err::range()) { return 3; }     // 越界
+    return v;                                           // 7
+}

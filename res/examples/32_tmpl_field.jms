@@ -4,7 +4,7 @@
 // 并带上隐藏的 `this`，所以 `data[n] = v` 能直接写字段。
 //
 // 限制：字段类型不能是 T（那需要"每个绑定一个类"，见 docs/ROADMAP §6.14 G1）。
-@templete
+@template
 class Vec {
     mpit data;
     int n;

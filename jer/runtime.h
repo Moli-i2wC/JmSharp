@@ -340,7 +340,10 @@ private:
     std::string       last_error_;  // service-stub error text (3.3)
     uint64_t          service_steps_total_ = 0;
 
-    bool handle_error(int64_t code);   // unwind to the nearest handler
+    bool handle_error(int64_t code, int64_t kind);   // unwind to the nearest handler
+    // Kind of the most recent system fault. `catch (e)` sees one negative code
+    // for every fault, so `err_kind(e)` reads this back to tell them apart.
+    int64_t err_kind_ = EK_NONE;
     static int64_t& slot_ref(Frame& f, uint8_t reg);
     static int64_t  slot_val(const Frame& f, uint8_t reg);
     // Right operand of an integer ALU instruction: `flags != 0` selects the

@@ -711,7 +711,7 @@ $ python tests/mutation_check.py
 - **字符串 `+`**：不是编译器内置，而是 `lib/mstring.msh` 里的一条 `@logic`（`str_add` 调运行时原语 `str_concat`）。`a + b` 编成对 `str_add` 的直接 CALL；拼接结果仍是 `str`，可以继续 `+`、比较、`len`。
 - **`const T&` 形参**：`&` 作为新 token 进来，`const` 前缀被接受。**目前按值处理**——还没有引用机制，记录限定符毫无意义，所以这一点如实标注，不假装支持别名语义。
 - **`argc()` / `argv(i)`**：参数来自 runner（`jms run img -- a b`），不进映像；没传参数时 `argc()==0`、`argv(i)` 是空串。`--exit-with-result` 把 main 的返回值变成进程退出码，shell 与测速工具可以直接读。
-- **模板单态化**：`@templete class N { ... } ~> [typename T];` 的方法**不预先编译**。每个调用点按实参类型把 `T` 定下来，按绑定生成一份实例（名称改写 `方法$类型`，如 `twice$int` / `twice$f64` / `first$int_int`），再像普通函数一样直接 CALL。同名同绑定复用同一份代码；递归实例化因为"先登记再生成"不会无限展开；实参类型互相矛盾时报 `argument types disagree`。
+- **模板单态化**：`@template class N { ... } ~> [typename T];` 的方法**不预先编译**。每个调用点按实参类型把 `T` 定下来，按绑定生成一份实例（名称改写 `方法$类型`，如 `twice$int` / `twice$f64` / `first$int_int`），再像普通函数一样直接 CALL。同名同绑定复用同一份代码；递归实例化因为"先登记再生成"不会无限展开；实参类型互相矛盾时报 `argument types disagree`。
 
 **对象模型这一轮**：`class` 里声明字段就不再只是"声明容器"，而是一条记录类型。
 
@@ -751,7 +751,7 @@ $ python tests/mutation_check.py
 **映像 v4：签名 / 导出 / 洞 / 字典这一轮**：
 
 - **签名表**（`FLAG_SIG_TABLE`）：每个可调用符号都带 `{ret, params[], flags}`，`kExported` 标导出、`kEntry` 标入口。链接器不必猜测任何函数的形状。
-- **模板体 = 洞**：`@templete` 的方法以 `@tmpl:box::pick(T, T)` 的形式出现在映像里，`kHoles` 标记、**不带 IR**。这条记录的含义是"这个名字存在、类型是符号、请链接期实例化"——正是"编译器做一半、链接做一半"里留给链接的那一半。
+- **模板体 = 洞**：`@template` 的方法以 `@tmpl:box::pick(T, T)` 的形式出现在映像里，`kHoles` 标记、**不带 IR**。这条记录的含义是"这个名字存在、类型是符号、请链接期实例化"——正是"编译器做一半、链接做一半"里留给链接的那一半。
 - **`@logic` 字典进映像**：`+@str->str_add`、`>@str->str_gt` 等绑定随模块走。`jms dump` 直接可见：
 
   ```
@@ -765,7 +765,7 @@ $ python tests/mutation_check.py
 **映像 v4：签名 / 导出 / 洞 / 字典这一轮**：
 
 - **签名表**（`FLAG_SIG_TABLE`）：每个可调用符号都带 `{ret, params[], flags}`，`kExported` 标导出、`kEntry` 标入口。链接器不必猜测任何函数的形状。
-- **模板体 = 洞**：`@templete` 的方法以 `@tmpl:box::pick(T, T)` 的形式出现在映像里，`kHoles` 标记、**不带 IR**。这条记录的含义是"这个名字存在、类型是符号、请链接期实例化"——正是"编译器做一半、链接做一半"里留给链接的那一半。
+- **模板体 = 洞**：`@template` 的方法以 `@tmpl:box::pick(T, T)` 的形式出现在映像里，`kHoles` 标记、**不带 IR**。这条记录的含义是"这个名字存在、类型是符号、请链接期实例化"——正是"编译器做一半、链接做一半"里留给链接的那一半。
 - **`@logic` 字典进映像**：`+@str->str_add`、`>@str->str_gt` 等绑定随模块走。`jms dump` 直接可见：
 
   ```

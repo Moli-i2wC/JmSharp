@@ -213,6 +213,7 @@ enum IROpcode : uint8_t {
     IR_I2F64    = 0xA3,             // dst = (double)src1 (exact to 2^53)
     IR_F64_TO_I = 0xA4,             // dst = (int64)src1, truncate toward zero
     IR_I2FULL   = 0xA5,             // dst,dst+1 = Q64.64(src1), fraction 0
+
     IR_FULL_TO_I = 0xA6,            // dst = trunc(src1,src1+1) toward zero
 
     // Integer relation producing a BOOL directly (flags 0..5 as FCMP). The
@@ -242,6 +243,14 @@ enum IROpcode : uint8_t {
     // int array has no terminator, and that is what makes iteration possible
     // over a block whose length is only known at run time.
     IR_ALEN = 0xB3,
+
+    // ---- reclamation and error introspection (appended, stable) ----
+    // FREE: `free(h)` releases a pool block. Memory v2 always said reclamation
+    // is the caller's job, but the language had no way to do it.
+    IR_FREE = 0xB4,                 // src1 = handle; no result
+    // ERR_KIND: `err_kind(e)` -> the kind of the error behind `e`.
+    // dst = ErrKind; 0 when `e` is a user code (positive).
+    IR_ERR_KIND = 0xB5,
 
     IR_STR_LIT = 0xB0,
 
@@ -298,7 +307,11 @@ enum PtrQuery : uint8_t {
 // uses the slot directly as an index into the register file.
 // ---------------------------------------------------------------------------
 enum RegClass : uint8_t {
-    REG_LOGIC = 0, REG_GPU = 1, REG_ARITH = 2, REG_CALLBACK = 3,
+    // Only two classes exist. The old REG_GPU / REG_CALLBACK values were never
+    // emitted and never consulted -- `reg_index` masks the class away, and
+    // `map_register` cares about REG_LOGIC alone -- so they are gone rather
+    // than sitting in the enum as decoration.
+    REG_LOGIC = 0, REG_ARITH = 2,
     REG_BRANCH = 4, REG_MEMORY = 5, REG_NETWORK = 6,
 };
 inline constexpr uint8_t reg_code(uint8_t cls, uint8_t idx) {
@@ -653,14 +666,56 @@ struct Program {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+// What kind of failure this is. `catch (e)` only sees the CODE (a single
+// negative number for every system fault, per the 2026-12-12 decision), so the
+// KIND is the part that carries the detail; `err_kind(e)` reads it back.
+enum ErrKind : int64_t {
+    EK_NONE = 0,
+    EK_RANGE,      // index / offset outside the object
+    EK_HANDLE,     // invalid, freed, or mistyped pool handle
+    EK_ARITH,      // division by zero, integer overflow
+    EK_POOL,       // allocation failed (block store exhausted)
+    EK_STEP,       // instruction budget exhausted
+    EK_TYPE,       // runtime type mismatch (wrong handle kind)
+    EK_STRING,     // string layer: bad literal, bad byte range
+    EK_FFI,        // foreign call / bridge failure
+    EK_CHANGE,     // dispatch slot / change table
+    EK_IO,         // file layer
+    EK_INTERNAL,   // an invariant the engine itself relies on
+};
+inline const char* err_kind_name(int64_t k) {
+    switch (k) {
+        case EK_RANGE:    return "range";
+        case EK_HANDLE:   return "handle";
+        case EK_ARITH:    return "arith";
+        case EK_POOL:     return "pool";
+        case EK_STEP:     return "step";
+        case EK_TYPE:     return "type";
+        case EK_STRING:   return "string";
+        case EK_FFI:      return "ffi";
+        case EK_CHANGE:   return "change";
+        case EK_IO:       return "io";
+        case EK_INTERNAL: return "internal";
+        default:          return "none";
+    }
+}
+
+// The system-wide error code. Every system fault reports -1; user `fail(code)`
+// keeps the positive range for itself, so a catch block can tell "my own
+// failure" from "the engine's" and then ask err_kind(e) for the detail.
+constexpr int64_t ERR_SYSTEM = -1;
+constexpr int64_t ERR_USER_MIN = 1;
+constexpr int64_t ERR_USER_MAX = 0x0FFF;
+
 struct JmsError : std::runtime_error {
     // `code` is what a `catch (e)` block sees. `fatal` means the language
-    // cannot recover (pool exhausted, step budget, internal): it bypasses
-    // every handler and goes straight to the JER terminate path.
-    int64_t code = 1;
+    // cannot recover: the handler loop is bypassed and JER terminates.
+    int64_t code = ERR_SYSTEM;
+    int64_t kind = EK_INTERNAL;
     bool    fatal = false;
-    explicit JmsError(const std::string& m, int64_t c = 1, bool f = false)
-        : std::runtime_error(m), code(c), fatal(f) {}
+    explicit JmsError(const std::string& m, int64_t c = ERR_SYSTEM,
+                      bool f = false, int64_t k = EK_INTERNAL)
+        : std::runtime_error(m), code(c), kind(k), fatal(f) {}
 };
 
 // ---------------------------------------------------------------------------

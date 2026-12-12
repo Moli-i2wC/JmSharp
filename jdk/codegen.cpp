@@ -2706,6 +2706,56 @@ private:
             next_temp_ = d + 1;
             return {d, JType::Str};
         }
+        // `free(h)`: release a pool block. Memory v2 makes reclamation the
+        // caller's job, and until now the language had no way to say it.
+        if (e.dispatch_seq < 0 && e.name == "free") {
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kArgs, "'free' expects 1 argument");
+            Val v = eval(*e.args[0], base);
+            if (v.type != JType::Mpit && v.type != JType::Obj)
+                err({e.line, e.col}, ec::kType,
+                    std::string("'free' expects a pool handle, got ") +
+                        jtype_name(v.type));
+            emit(make_inst(IR_FREE, 0, R(v.reg), 0, 0));
+            return {0, JType::Void};
+        }
+        // `err_kind(e)`: which system fault is behind the code `e`. Every
+        // system fault is -1, so this is the only way to tell them apart.
+        // Compare against `$Core::err::<name>` (compile-time constants).
+        if (e.dispatch_seq < 0 && e.name == "err_kind") {
+            if (e.args.size() != 1)
+                err({e.line, e.col}, ec::kArgs, "'err_kind' expects 1 argument");
+            Val v = eval(*e.args[0], base);
+            require_type(v.type, JType::Int, {e.line, e.col}, "err_kind");
+            const int d = temp(e.line);
+            emit(make_inst(IR_ERR_KIND, R(d), R(v.reg), 0, 0));
+            next_temp_ = d + 1;
+            return {d, JType::Int};
+        }
+        // `$Core::err::range` and friends: the ErrKind constants, folded to
+        // immediates. Names mean a typo is a compile error instead of a number
+        // that silently never matches.
+        if (e.dispatch_seq < 0 && e.name.rfind("$Core::err::", 0) == 0) {
+            static const std::map<std::string, int64_t> kinds = {
+                {"none", EK_NONE},       {"range", EK_RANGE},
+                {"handle", EK_HANDLE},   {"arith", EK_ARITH},
+                {"pool", EK_POOL},       {"step", EK_STEP},
+                {"type", EK_TYPE},       {"string", EK_STRING},
+                {"ffi", EK_FFI},         {"change", EK_CHANGE},
+                {"io", EK_IO},           {"internal", EK_INTERNAL}};
+            if (!e.args.empty())
+                err({e.line, e.col}, ec::kArgs,
+                    "$Core::err kinds take no arguments");
+            const std::string op = e.name.substr(12);   // "$Core::err::"
+            auto it = kinds.find(op);
+            if (it == kinds.end())
+                err({e.line, e.col}, ec::kCall,
+                    "unknown $Core::err kind '" + op + "'");
+            const int d = temp(e.line);
+            emit_mov_imm(d, it->second, false);
+            next_temp_ = d + 1;
+            return {d, JType::Int};
+        }
         if (e.dispatch_seq < 0 && e.name == "alen") {
             if (e.args.size() != 1)
                 err({e.line, e.col}, ec::kArgs, "'alen' expects 1 argument");
