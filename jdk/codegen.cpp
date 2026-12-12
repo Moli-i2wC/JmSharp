@@ -503,15 +503,11 @@ private:
             what + " needs the '" + feature_name(bit) +
             "' feature, which is disabled in this build (--features=...)");
     }
-    // A `str` IS a pool-backed address: the representation is the 64-bit mpit
-    // value, so the two are interchangeable wherever a pool address is what
-    // matters (indexing, len, print, FFI). The distinction only drives
-    // operator resolution, which is what @logic binds.
+    // A `str` and an `mpit` are DIFFERENT handle kinds (2026-12-12). The
+    // handle carries a type tag now, so `len(str)` and `alen(array)` can be
+    // told apart at compile time instead of both silently accepting the other.
     static bool same_kind(JType a, JType b) {
-        if (a == b) return true;
-        const bool sa = (a == JType::Mpit || a == JType::Str);
-        const bool sb = (b == JType::Mpit || b == JType::Str);
-        return sa && sb;
+        return a == b;
     }
     static void require_type(JType got, JType want, DiagPos p,
                              const std::string& where) {
@@ -1111,7 +1107,7 @@ private:
         }
         emit(inst);
         next_temp_ = d + 1;
-        return {d, JType::Mpit};      // the result is a pool entry address
+        return {d, JType::Str};       // concatenation / formatting yields a str
     }
 
     Val eval(const Expr& e, int base, int forced = -1) {
@@ -1222,7 +1218,8 @@ private:
                 // One pool block of 8 bytes per field; the allocator hands out
                 // zeroed bytes, so an unset field reads as 0. src1 is the
                 // allocation FORM: 4 = frag (default), 0 = `~> [nofrag]`.
-                emit(make_inst(IR_POOL_ALLOC, R(d), e.new_frag ? 4 : 0, 0,
+                emit(make_inst(IR_POOL_ALLOC, R(d),
+                               alloc_src1(e.new_frag ? 4 : 0, HT_OBJ), 0,
                                static_cast<int64_t>(c->fields.size()) * 8));
                 next_temp_ = d + 1;
                 for (size_t i = 0; i < parked.size(); ++i) {
@@ -1281,23 +1278,51 @@ private:
                     }
                 }
                 Val a = eval(*e.a, base);
-                require_type(a.type, JType::Mpit, {e.line, e.col}, "index base");
+                // `mpit p[i]` indexes an 8-byte slot; `str s[i]` indexes a
+                // BYTE (returns the unsigned char, 0..255). The handle type is
+                // passed through the LOAD flags so the runtime can reject a
+                // mistyped handle instead of reading it through the wrong lens.
+                const bool is_str = (a.type == JType::Str);
+                if (a.type != JType::Mpit && a.type != JType::Str)
+                    err({e.line, e.col}, ec::kType,
+                        std::string("index base expects mpit or str, got ") +
+                            jtype_name(a.type));
                 int d = temp(e.line);
                 if (e.b->kind == ExprKind::IntLit && e.b->ival >= 0) {
-                    emit(make_inst(IR_LOAD, R(d), R(a.reg), 0,
-                                   e.b->ival * 8));       // static fast path
+                    if (is_str) {
+                        auto lb = make_inst(IR_LOAD_BYTE, R(d), R(a.reg), 0,
+                                            e.b->ival);
+                        lb.flags = HT_STR;
+                        emit(lb);
+                    } else {
+                        auto ld = make_inst(IR_LOAD, R(d), R(a.reg), 0,
+                                            e.b->ival * 8);
+                        ld.flags = HT_INT;
+                        emit(ld);
+                    }
                 } else {
-                    // Dynamic subscript: imm = -1 selects src2 as the byte
-                    // offset; no new opcode and no image-format change.
+                    // Dynamic subscript: imm = -1 selects src2 as the offset.
                     uint32_t sa = spill_value(a.reg);
                     Val idx = eval(*e.b, base);
                     require_type(idx.type, JType::Int, {e.line, e.col}, "subscript");
                     int rh = reload_value(sa, e.line);
-                    int three = temp(e.line);
-                    emit_mov_imm(three, 3, false);
                     int off = temp(e.line);
-                    emit(make_inst(IR_SHL, R(off), R(idx.reg), R(three), 0));
-                    emit(make_inst(IR_LOAD, R(d), R(rh), R(off), -1));
+                    if (!is_str) {
+                        int three = temp(e.line);
+                        emit_mov_imm(three, 3, false);
+                        emit(make_inst(IR_SHL, R(off), R(idx.reg), R(three), 0));
+                    } else {
+                        emit(make_inst(IR_MOV_REG, R(off), R(idx.reg), 0, 0));
+                    }
+                    if (is_str) {
+                        auto lb = make_inst(IR_LOAD_BYTE, R(d), R(rh), R(off), -1);
+                        lb.flags = HT_STR;
+                        emit(lb);
+                    } else {
+                        auto ld = make_inst(IR_LOAD, R(d), R(rh), R(off), -1);
+                        ld.flags = HT_INT;
+                        emit(ld);
+                    }
                 }
                 next_temp_ = d + 1;
                 return {d, JType::Int};
@@ -1401,7 +1426,7 @@ private:
                 const std::string fn = add_lambda(e);
                 const size_t ncap = e.caps.size();
                 const int d = temp(e.line);
-                emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0,
+                emit(make_inst(IR_POOL_ALLOC, R(d), alloc_src1(4, HT_ENV), 0,
                                static_cast<int64_t>((ncap + 1) * 8)));
                 const int idx = temp(e.line);
                 emit_mov_imm(idx, sigs_.at(fn).index, false);
@@ -1583,9 +1608,23 @@ private:
 
                 Val b = eval_binary_rhs(*e.b, a, base, e.line);
 
-                // Two strings: the operator comes from the imported library's
-                // `@logic` binding, resolved here into a direct CALL.
+                // Two strings: `==` / `!=` are CONTENT comparison through the
+                // str_cmp primitive (no library needed); other operators come
+                // from the imported library's `@logic` binding, resolved here
+                // into a direct CALL.
                 if (a.type == JType::Str && b.type == JType::Str) {
+                    if (e.op == "==" || e.op == "!=") {
+                        // str_cmp yields -1/0/+1; `==` is cmp==0, `!=` is cmp!=0.
+                        const int d = forced >= 0 ? forced : temp(e.line);
+                        emit(make_inst(IR_STR_CMP, R(d), R(a.reg), R(b.reg), 0));
+                        const int zero = temp(e.line);
+                        emit_mov_imm(zero, 0, false);
+                        auto m = make_inst(IR_ICMP, R(d), R(d), R(zero), 0);
+                        m.flags = cmp_flag(e.op);   // 0 == "==", 1 == "!="
+                        emit(m);
+                        next_temp_ = d + 1;
+                        return {d, JType::Bool};
+                    }
                     auto lg = logic_.find(e.op);
                     if (lg == logic_.end())
                         err({e.line, e.col}, ec::kOper,
@@ -2101,7 +2140,8 @@ private:
         const int obj = temp(e.line);
         // src1 carries the allocation form, not a level: creation is always
         // RAM, and `~> [nofrag]` asks for one contiguous, undemotable span.
-        emit(make_inst(IR_POOL_ALLOC, R(obj), e.new_frag ? 4 : 0, 0,
+        emit(make_inst(IR_POOL_ALLOC, R(obj),
+                       alloc_src1(e.new_frag ? 4 : 0, HT_OBJ), 0,
                        static_cast<int64_t>(c->fields.size()) * 8));
         next_temp_ = obj + 1;
         for (size_t i = 0; i < parked.size(); ++i) {
@@ -2323,7 +2363,7 @@ private:
         {
             const size_t ncap = lam.caps.size();
             const int eh = temp(lam.line);
-            emit(make_inst(IR_POOL_ALLOC, R(eh), 4, 0,
+            emit(make_inst(IR_POOL_ALLOC, R(eh), alloc_src1(4, HT_ENV), 0,
                            static_cast<int64_t>((ncap + 1) * 8)));
             const int ix = temp(lam.line);
             emit_mov_imm(ix, sigs_.at(name).index, false);
@@ -2596,7 +2636,7 @@ private:
                     err({e.line, e.col}, ec::kBuiltin,
                         "alloc expects a positive element count");
                 const int d = temp(e.line);
-                emit(make_inst(IR_POOL_ALLOC, R(d), 4, 0,
+                emit(make_inst(IR_POOL_ALLOC, R(d), alloc_src1(4, HT_INT), 0,
                                static_cast<int64_t>(e.args[0]->ival) * 8));
                 next_temp_ = d + 1;
                 return {d, JType::Mpit};
@@ -2611,7 +2651,7 @@ private:
             const int bytes = temp(e.line);
             emit(make_inst(IR_SHL, R(bytes), R(rn), R(three), 0));
             const int d = temp(e.line);
-            emit(make_inst(IR_POOL_ALLOC, R(d), 4, R(bytes), -1));
+            emit(make_inst(IR_POOL_ALLOC, R(d), alloc_src1(4, HT_INT), R(bytes), -1));
             next_temp_ = d + 1;
             return {d, JType::Mpit};
         }
@@ -2770,7 +2810,7 @@ private:
             if (e.args.size() != 1)
                 err({e.line, e.col}, ec::kArgs, "'len' expects 1 argument");
             Val v = eval(*e.args[0], base);
-            require_type(v.type, JType::Mpit, {e.line, e.col}, "len");
+            require_type(v.type, JType::Str, {e.line, e.col}, "len");
             const int d = temp(e.line);
             emit(make_inst(IR_STRLEN, R(d), R(v.reg), 0, 0));
             next_temp_ = d + 1;
@@ -3094,7 +3134,7 @@ private:
                 // the existing `pos[i]` path works unchanged.
                 if (s.array_len > 0) {
                     const int h = temp(s.line);
-                    emit(make_inst(IR_POOL_ALLOC, R(h), 4, 0,
+                    emit(make_inst(IR_POOL_ALLOC, R(h), alloc_src1(4, HT_INT), 0,
                                    s.array_len * 8));
                     next_temp_ = h + 1;
                     // Element expressions may reuse the register window, so the
@@ -3459,7 +3499,7 @@ private:
                         // inventing a 128-bit return convention would change
                         // CALL for every backend. The caller frees the box.
                         const int h = temp(s.line);
-                        emit(make_inst(IR_POOL_ALLOC, R(h), 4, 0, 16));
+                        emit(make_inst(IR_POOL_ALLOC, R(h), alloc_src1(4, HT_BOX), 0, 16));
                         emit(make_inst(IR_STORE, 0, R(h), R(v.reg), 0));
                         emit(make_inst(IR_STORE, 0, R(h), R(v.reg + 1), 8));
                         emit(make_inst(IR_RET, 0, R(h), 0, 0));
@@ -3912,6 +3952,23 @@ private:
 
     // Wire code for a field type. The mapping is explicit so the `.cls`
     // format does not move when JType is reordered.
+    // The HandleType a pool block of this JType should carry. Only the types
+    // that live in the pool map here; scalars never allocate.
+    static uint8_t handle_type_of(JType t) {
+        switch (t) {
+            case JType::Mpit: return HT_INT;
+            case JType::Str:  return HT_STR;
+            case JType::Obj:  return HT_OBJ;
+            default:          return HT_RAW;
+        }
+    }
+
+    // Encode the allocation FORM plus the block's HandleType into POOL_ALLOC's
+    // src1: low 4 bits = form (4 frag / 0 nofrag), high 4 bits = HandleType.
+    static uint8_t alloc_src1(uint8_t form, uint8_t htype) {
+        return static_cast<uint8_t>((htype << 4) | (form & 0x0F));
+    }
+
     static uint8_t class_code_of(JType t) {
         switch (t) {
             case JType::Int:     return CT_INT;

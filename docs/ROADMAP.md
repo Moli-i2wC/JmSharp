@@ -1096,3 +1096,65 @@ tail_pad == size - 最后字段结尾
 
 文档口径改成单破折号命令；裸词形式（`jms build`）保留为等价别名，老脚本不用改。
 解析见 `cli/main.cpp main()`：一个前导 `-` 会被剥掉再匹配。
+
+---
+
+## 6.24 句柄带 type：str ≠ mpit（2026-12-12 落地）
+
+> 修 SUSPECTS A1/A2/A4。决定见 docs/FIXPLAN.md（句柄布局「type 8 + class 8 + index 48」）。
+
+### 6.24.1 句柄布局
+
+```
+[ class_slot : 8 ][ type_slot : 8 ][ index : 48 ]
+```
+
+- 低 48 位仍是 1-based 块索引（0 = 空），`get/free/get_const/demote` 都剥离高 16 位，
+  旧映像（`HT_RAW`，无 tag）原样通过。
+- `HandleType`：`HT_INT`(mpit 槽数组) / `HT_STR` / `HT_OBJ` / `HT_BOX`(full 盒) /
+  `HT_ENV`(闭包环境) / `HT_DATA` / `HT_RAW`(旧)。`class_slot` 是 .cls 里的类 id（对象用）。
+
+### 6.24.2 类型从哪来
+
+- `IR_POOL_ALLOC` 的 src1 重新编码：低 4 位 = 分配形式（4 frag / 0 nofrag），
+  **高 4 位 = HandleType**。codegen 用 `alloc_src1(form, type)` 在 9 个分配点标注类型：
+  `alloc()`→HT_INT、`new T`→HT_OBJ、闭包→HT_ENV、full 盒→HT_BOX、数组→HT_INT。
+- 字符串指令（`STR_LIT/STR_CONCAT/STR_APPEND/STR_FMT/ARGV`）统一产 HT_STR 句柄。
+
+### 6.24.3 运行期校验
+
+- `IR_LOAD/IR_STORE/IR_LOAD_BYTE` 的 flags 低 4 位 = 期望 HandleType（0 = 不校验）。
+  不匹配 → `EK_TYPE`（「LOAD on a handle of the wrong type」）。
+- 新增 `IR_LOAD_BYTE=0xB6`：`str s[i]` 读**单个字节**（0..255）。旧的 `IR_LOAD` 读
+  8 字节窗口，会越过 NUL 填充的尾部并误报越界，所以字节访问单独成指令。
+
+### 6.24.4 str 语义
+
+| 操作 | 语义 |
+|---|---|
+| `str s = \`...\`` / 插值 | 结果是 **str**（`eval_string_op` 从 Mpit 改 Str） |
+| `s[i]` | 第 i 个**字节**（0..255），`IR_LOAD_BYTE` |
+| `len(s)` | 字节数（`len` 现在只收 Str；`alen` 只收 Mpit） |
+| `s == t` / `s != t` | **内容比较**（str_cmp，不再需要 @logic 库） |
+| 其余运算符 | 仍走 @logic 绑定（`$include` 字符串库） |
+
+`same_kind` 去掉「str 与 mpit 同类」的特例：现在严格相等。
+
+### 6.24.5 字面量按站点缓存（A4）
+
+`MemoryPool::str_literal(data_offset, src, len, padded)` 按**数据段偏移**缓存句柄：
+首次求值分配并复制，之后复用同一句柄。循环里的 `` `x` `` 不再每次分配一个块。
+
+```
+$ jms -run build/litcache.msrt   # 1000 次循环，块数稳定，result=0
+```
+
+### 6.24.6 改了哪些示例
+
+`lang_mpit` / `lang_interp` / `lang_interp_scalar` / `lang_print` / `lang_string`
+从「`mpit s = \`...\`` + `s[0]>>16` 读 8 字节窗口」改为「`str s = \`...\`` + `s[i]` 逐字节」。
+它们之前示范的正是「str 是 mpit」的旧模型。
+
+### 6.24.7 验证
+
+94 examples + 87 guards（`index base must be mpit` 守卫改为 `mpit or str`）；res ALL EXAMPLES OK。

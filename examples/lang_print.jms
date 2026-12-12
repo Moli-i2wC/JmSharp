@@ -14,8 +14,8 @@ int main() {
     print(`hi `);
     println(`there`);                  // hi there
 
-    mpit s = `hello`;
-    mpit joined = `len=${len(s)}`;     // interpolation accepts the call
+    str s = `hello`;
+    str joined = `len=${len(s)}`;     // interpolation accepts the call
     println(joined);                   // len=5
 
     if (x > 7) { println(`big`); } else { println(`small`); }

@@ -30,7 +30,7 @@
 验证：`examples/lang_errkind.jms`（EXPECT 7）覆盖 free / 重复释放 / 越界 / 错误码 / 具名常量；
 新增 `wide string prefix` 词法守卫；93 examples + 86 guards 全绿。
 
-### P2 句柄带 type（下一步，最大一块）
+### P2 句柄带 type（本次完成）
 
 1. 句柄布局 `[type_slot:8][class_slot:8][index:48]`，`index==0` 表示空句柄。
 2. 池块头记录 `type_slot`/`class_slot`，`get()` 校验种类；错用 → `EK_TYPE`。

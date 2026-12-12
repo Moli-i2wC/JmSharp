@@ -1067,7 +1067,8 @@ uint64_t MemoryPool::now_ms() {
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-bool MemoryPool::alloc_ram(uint32_t size, bool frag, int64_t& out_handle) {
+bool MemoryPool::alloc_ram(uint32_t size, bool frag, int64_t& out_handle,
+                          uint8_t type, uint8_t cls) {
     if (size == 0 || size > (1u << 24)) return false;
     if (ram_used_ + size > ram_cap_) return false;
     auto b = std::make_unique<Block>();
@@ -1075,40 +1076,45 @@ bool MemoryPool::alloc_ram(uint32_t size, bool frag, int64_t& out_handle) {
     b->state  = RAM;
     b->frag   = frag;
     b->size   = size;
+    b->htype  = type;
+    b->hclass = cls;
     b->last_access_ms = now_ms();
     b->cold   = 0.0;
     ram_used_ += size;
     blocks_.push_back(std::move(b));
-    out_handle = static_cast<int64_t>(blocks_.size());   // 1-based, 0 invalid
+    out_handle = make_handle(type, cls,
+                             static_cast<uint64_t>(blocks_.size()));
     return true;
 }
 
-int64_t MemoryPool::alloc(uint8_t /*level*/, uint32_t size) {
-    // Creation is always RAM (`new` decides only the allocation form), so the
-    // legacy level argument is accepted for source compatibility and ignored.
+int64_t MemoryPool::alloc_typed(uint8_t type, uint8_t cls, uint32_t size,
+                                bool frag) {
     int64_t h = 0;
-    if (!alloc_ram(size, true, h))
+    if (!alloc_ram(size, frag, h, type, cls))
         fk(EK_POOL, "pool exhausted: cannot allocate " + std::to_string(size) +
                        " bytes in RAM");
     return h;
+}
+
+int64_t MemoryPool::alloc(uint8_t /*level*/, uint32_t size) {
+    return alloc_typed(HT_RAW, 0, size, true);
 }
 
 int64_t MemoryPool::alloc_ex(uint32_t size, bool frag) {
-    int64_t h = 0;
-    if (!alloc_ram(size, frag, h))
-        fk(EK_POOL, "pool exhausted: cannot allocate " + std::to_string(size) +
-                       " bytes in RAM");
-    return h;
+    return alloc_typed(HT_RAW, 0, size, frag);
 }
 
 MemoryPool::Block* MemoryPool::get(int64_t handle) {
-    if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return nullptr;
-    Block* b = blocks_[static_cast<size_t>(handle) - 1].get();
+    const uint64_t idx = handle_index(static_cast<uint64_t>(handle));
+    if (idx == 0 || idx > blocks_.size()) return nullptr;
+    return get_by_index(idx);
+}
+
+MemoryPool::Block* MemoryPool::get_by_index(uint64_t idx) {
+    Block* b = blocks_[idx - 1].get();
     if (!b) return nullptr;
-    // A demoted block is loaded back transparently: the handle stays valid and
-    // only this access pays the cost.
     if (b->state == FLASH) {
-        auto it = flash_.find(handle);
+        auto it = flash_.find(static_cast<int64_t>(idx));
         if (it == flash_.end())
             fk(EK_HANDLE, "FLASH block has no backing bytes (corrupt handle)");
         b->bytes = std::move(it->second);
@@ -1125,19 +1131,43 @@ MemoryPool::Block* MemoryPool::get(int64_t handle) {
     return b;
 }
 
+MemoryPool::Block* MemoryPool::get_typed(int64_t handle, uint8_t expect,
+                                         int64_t& why) {
+    const uint8_t got = handle_type(static_cast<uint64_t>(handle));
+    if (got == HT_RAW) { why = EK_NONE; return get(handle); }   // legacy: no tag
+    if (got != expect) { why = EK_TYPE; return nullptr; }
+    why = EK_NONE;
+    return get(handle);
+}
+
+int64_t MemoryPool::str_literal(uint32_t data_offset, const uint8_t* src,
+                                size_t len, uint32_t padded_size) {
+    auto it = str_literals_.find(data_offset);
+    if (it != str_literals_.end()) return it->second;
+    const int64_t h = alloc_typed(HT_STR, 0, padded_size, true);
+    Block* b = get(h);
+    if (len) std::memcpy(b->bytes.data(), src, len);
+    std::memset(b->bytes.data() + len, 0, padded_size - len);
+    str_literals_[data_offset] = h;
+    return h;
+}
+
+
 const MemoryPool::Block* MemoryPool::get_const(int64_t handle) const {
-    if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return nullptr;
-    return blocks_[static_cast<size_t>(handle) - 1].get();
+    const uint64_t idx = handle_index(static_cast<uint64_t>(handle));
+    if (idx == 0 || idx > blocks_.size()) return nullptr;
+    return blocks_[idx - 1].get();
 }
 
 void MemoryPool::free(int64_t handle) {
-    if (handle <= 0 || static_cast<size_t>(handle) > blocks_.size()) return;
-    auto& b = blocks_[static_cast<size_t>(handle) - 1];
+    const uint64_t idx = handle_index(static_cast<uint64_t>(handle));
+    if (idx == 0 || idx > blocks_.size()) return;
+    auto& b = blocks_[idx - 1];
     if (!b) return;
     if (b->state == RAM) ram_used_ = (ram_used_ >= b->size) ? ram_used_ - b->size : 0;
     else {
         flash_used_ = (flash_used_ >= b->size) ? flash_used_ - b->size : 0;
-        flash_.erase(handle);
+        flash_.erase(static_cast<int64_t>(idx));
     }
     b.reset();
 }
@@ -1209,7 +1239,8 @@ bool MemoryPool::demote(int64_t handle) {
     b->state = FLASH;
     ram_used_   = (ram_used_ >= b->size) ? ram_used_ - b->size : 0;
     flash_used_ += b->size;
-    flash_[handle] = std::move(payload);
+    flash_[static_cast<int64_t>(handle_index(static_cast<uint64_t>(handle)))] =
+        std::move(payload);
     ++demotions_;
     return true;
 }
@@ -1508,7 +1539,16 @@ Interpreter::StepOutcome Interpreter::step_once() {
             case IR_MOV_IMM64: slot_ref(f, in.dst) = in.imm; break;
             case IR_MOV_REG:   slot_ref(f, in.dst) = slot_val(f, in.src1); break;
             case IR_LOAD: {
-                MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
+                // flags & 0x0F, when non-zero, is the HandleType this load
+                // EXPECTS: a mistyped handle is a runtime fault (EK_TYPE), not
+                // bytes silently read through the wrong lens. Zero = legacy.
+                int64_t why = EK_NONE;
+                MemoryPool::Block* b =
+                    (in.flags & 0x0F)
+                        ? pool_.get_typed(slot_val(f, in.src1), in.flags & 0x0F, why)
+                        : pool_.get(slot_val(f, in.src1));
+                if (why == EK_TYPE)
+                    fk(EK_TYPE, "LOAD on a handle of the wrong type");
                 if (!b) fk(EK_HANDLE, "LOAD on invalid pool handle");
                 // A negative immediate selects a register-held offset (src2),
                 // so dynamic subscripts need no new opcode or image format.
@@ -1525,8 +1565,31 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 slot_ref(f, in.dst) = v;
                 break;
             }
+            case IR_LOAD_BYTE: {
+                int64_t why = EK_NONE;
+                MemoryPool::Block* b =
+                    (in.flags & 0x0F)
+                        ? pool_.get_typed(slot_val(f, in.src1), in.flags & 0x0F, why)
+                        : pool_.get(slot_val(f, in.src1));
+                if (why == EK_TYPE)
+                    fk(EK_TYPE, "LOAD_BYTE on a handle of the wrong type");
+                if (!b) fk(EK_HANDLE, "LOAD_BYTE on invalid handle");
+                const size_t off =
+                    in.imm < 0 ? static_cast<size_t>(slot_val(f, in.src2))
+                               : static_cast<size_t>(in.imm);
+                if (off >= b->bytes.size())
+                    fk(EK_RANGE, "byte index out of bounds");
+                slot_ref(f, in.dst) = b->bytes[off];
+                break;
+            }
             case IR_STORE: {
-                MemoryPool::Block* b = pool_.get(slot_val(f, in.src1));
+                int64_t why = EK_NONE;
+                MemoryPool::Block* b =
+                    (in.flags & 0x0F)
+                        ? pool_.get_typed(slot_val(f, in.src1), in.flags & 0x0F, why)
+                        : pool_.get(slot_val(f, in.src1));
+                if (why == EK_TYPE)
+                    fk(EK_TYPE, "STORE on a handle of the wrong type");
                 if (!b) fk(EK_HANDLE, "STORE on invalid pool handle");
                 // A negative immediate selects a register-held offset (src2),
                 // so dynamic subscripts need no new opcode or image format.
@@ -1789,15 +1852,19 @@ Interpreter::StepOutcome Interpreter::step_once() {
 
             // ---- pool ----
             case IR_POOL_ALLOC: {
-                // src1 is the allocation FORM (4 = frag, 0 = nofrag); creation
-                // is always RAM. imm < 0 means the byte count is in src2, which
-                // is how a container sizes itself from a runtime length.
+                // src1 encodes the allocation FORM (low 4 bits: 4 = frag,
+                // 0 = nofrag) AND the block's HandleType (high 4 bits). A 0 in
+                // the high nibble means "raw/legacy" (no type tag), which the
+                // loader still accepts for old images.
+                const uint8_t form  = in.src1 & 0x0F;
+                const uint8_t htype = in.src1 >> 4;
                 const int64_t bytes = in.imm < 0 ? slot_val(f, in.src2) : in.imm;
                 if (bytes <= 0 || bytes > (1 << 24))
                     fk(EK_POOL, "pool allocation size out of range: " +
                                    std::to_string(bytes));
-                slot_ref(f, in.dst) = pool_.alloc_ex(
-                    static_cast<uint32_t>(bytes), in.src1 != 0);
+                slot_ref(f, in.dst) = pool_.alloc_typed(
+                    htype ? htype : HT_RAW, 0, static_cast<uint32_t>(bytes),
+                    form != 0);
                 break;
             }
             case IR_POOL_FREE:
@@ -1937,7 +2004,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     }
                     default: {
                         const size_t padded = ((line.size() + 8) / 8) * 8;
-                        const int64_t h = pool_.alloc(4, static_cast<uint32_t>(padded));
+                        const int64_t h = pool_.alloc_typed(HT_STR, 0, static_cast<uint32_t>(padded), true);
                         MemoryPool::Block* b = pool_.get(h);
                         std::memcpy(b->bytes.data(), line.data(), line.size());
                         std::memset(b->bytes.data() + line.size(), 0,
@@ -1957,7 +2024,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 if (idx >= 0 && static_cast<size_t>(idx) < opt_.args.size())
                     a = opt_.args[static_cast<size_t>(idx)];
                 const size_t padded = ((a.size() + 8) / 8) * 8;
-                const int64_t h = pool_.alloc(4, static_cast<uint32_t>(padded));
+                const int64_t h = pool_.alloc_typed(HT_STR, 0, static_cast<uint32_t>(padded), true);
                 MemoryPool::Block* b = pool_.get(h);
                 std::memcpy(b->bytes.data(), a.data(), a.size());
                 std::memset(b->bytes.data() + a.size(), 0, padded - a.size());
@@ -1976,7 +2043,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 const std::string out = text(slot_val(f, in.src1)) +
                                         text(slot_val(f, in.src2));
                 const size_t padded = ((out.size() + 8) / 8) * 8;
-                const int64_t nh = pool_.alloc(4, static_cast<uint32_t>(padded));
+                const int64_t nh = pool_.alloc_typed(HT_STR, 0, static_cast<uint32_t>(padded), true);
                 MemoryPool::Block* nb = pool_.get(nh);
                 std::memcpy(nb->bytes.data(), out.data(), out.size());
                 std::memset(nb->bytes.data() + out.size(), 0, padded - out.size());
@@ -1984,6 +2051,11 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 break;
             }
             case IR_STR_LIT: {
+                // A literal is cached PER DATA-SECTION OFFSET: the first
+                // evaluation allocates the block and copies the bytes, every
+                // later one reuses the same handle (docs/SUSPECTS.md A4). The
+                // bytes are immutable -- str has no in-place write path -- so
+                // sharing one block across all sites is sound.
                 const int64_t off = in.imm;
                 if (off < 0 ||
                     static_cast<size_t>(off) >= m_.data.size())
@@ -1993,10 +2065,9 @@ Interpreter::StepOutcome Interpreter::step_once() {
                        m_.data[static_cast<size_t>(off) + len] != 0)
                     ++len;
                 const size_t padded = ((len + 8) / 8) * 8;
-                const int64_t h = pool_.alloc(4, static_cast<uint32_t>(padded));
-                MemoryPool::Block* b = pool_.get(h);
-                std::memcpy(b->bytes.data(), m_.data.data() + off, len);
-                std::memset(b->bytes.data() + len, 0, padded - len);
+                const int64_t h = pool_.str_literal(
+                    static_cast<uint32_t>(off), m_.data.data() + off, len,
+                    static_cast<uint32_t>(padded));
                 slot_ref(f, in.dst) = h;
                 break;
             }
@@ -2369,7 +2440,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     out += block_text(slot_val(f, in.src2));
                 }
                 const size_t padded = ((out.size() + 8) / 8) * 8;
-                const int64_t nh = pool_.alloc(4, static_cast<uint32_t>(padded));
+                const int64_t nh = pool_.alloc_typed(HT_STR, 0, static_cast<uint32_t>(padded), true);
                 MemoryPool::Block* nb = pool_.get(nh);
                 std::memcpy(nb->bytes.data(), out.data(), out.size());
                 std::memset(nb->bytes.data() + out.size(), 0, padded - out.size());

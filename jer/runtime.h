@@ -146,6 +146,8 @@ public:
         uint32_t size = 0;               // payload bytes, kept across demotion
         uint32_t created_line = 0;       // dbg leak report
         double   cold = 0.0;             // 0 hot .. 100 cold
+        uint8_t  htype = HT_RAW;         // HandleType of the block
+        uint8_t  hclass = 0;             // class id when htype == HT_OBJ
     };
     // Strategy parameters for demotion (initial estimates; calibrate later).
     struct Hint { double k_access = 1000.0, k_idle = 3600000.0,
@@ -156,8 +158,24 @@ public:
 
     int64_t alloc(uint8_t level, uint32_t size);   // legacy: always RAM
     int64_t alloc_ex(uint32_t size, bool frag);    // `new` form
+    // Typed allocation: the returned handle carries `type` (and `cls` for
+    // objects), so the caller gets a self-describing handle.
+    int64_t alloc_typed(uint8_t type, uint8_t cls, uint32_t size, bool frag);
     void    free(int64_t handle);
     Block*  get(int64_t handle);                   // transparent load
+    // Like get(), but verifies the handle's type tag. `why` receives the kind
+    // to report when the tag does not match; HT_RAW passes through (legacy).
+    Block*  get_typed(int64_t handle, uint8_t expect, int64_t& why);
+
+    // String literals are cached PER DATA-SECTION OFFSET: the first time an
+    // instruction produces one, its handle is remembered and every later
+    // evaluation reuses it. A literal inside a loop no longer allocates once
+    // per iteration (docs/SUSPECTS.md A4). On a cache MISS it allocates and
+    // copies `len` bytes from `src` (then NUL-pads); on a HIT it returns the
+    // stored handle unchanged. `data_offset` is the immutable offset into the
+    // image's data section.
+    int64_t str_literal(uint32_t data_offset, const uint8_t* src, size_t len,
+                        uint32_t padded_size);
     const Block* get_const(int64_t handle) const;
     uint8_t state_of(int64_t handle) const;        // State, or 255 if dead
     uint8_t level_of(int64_t handle) const;        // 1 = RAM, 6 = FLASH
@@ -183,10 +201,14 @@ public:
     const Hint& hint() const { return hint_; }
 
 private:
-    bool alloc_ram(uint32_t size, bool frag, int64_t& out_handle);
+    bool alloc_ram(uint32_t size, bool frag, int64_t& out_handle,
+                  uint8_t type = HT_RAW, uint8_t cls = 0);
+    Block* get_by_index(uint64_t idx);
     static uint64_t now_ms();
     std::vector<std::unique_ptr<Block>>                blocks_;  // 1-based
     std::unordered_map<int64_t, std::vector<uint8_t>>  flash_;
+    // data-section offset -> cached literal handle (lives for the whole run)
+    std::unordered_map<uint32_t, int64_t> str_literals_;
     Hint     hint_;
     uint64_t ram_cap_   = 1ull << 30;      // 1 GiB
     uint64_t flash_cap_ = 256ull << 20;    // 256 MiB

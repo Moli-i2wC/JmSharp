@@ -251,6 +251,11 @@ enum IROpcode : uint8_t {
     // ERR_KIND: `err_kind(e)` -> the kind of the error behind `e`.
     // dst = ErrKind; 0 when `e` is a user code (positive).
     IR_ERR_KIND = 0xB5,
+    // LOAD_BYTE: `str s[i]` reads ONE byte (0..255) at offset i. The 8-byte
+    // window of IR_LOAD would read past the NUL-padded end and trip the bounds
+    // check, so byte access gets its own instruction. src1 = handle, imm or
+    // src2 = byte offset; flags = expected HandleType (0 = legacy).
+    IR_LOAD_BYTE = 0xB6,
 
     IR_STR_LIT = 0xB0,
 
@@ -320,6 +325,56 @@ inline constexpr uint8_t reg_code(uint8_t cls, uint8_t idx) {
 inline constexpr uint8_t reg_class(uint8_t r) { return static_cast<uint8_t>(r >> 4); }
 inline constexpr uint8_t reg_index(uint8_t r) { return static_cast<uint8_t>(r & 0x0F); }
 constexpr uint8_t SLOT_COUNT = 16;
+
+// ---------------------------------------------------------------------------
+// Handle encoding (2026-12-12): a 64-bit handle is
+//
+//     [ type_slot : 8 ][ class_slot : 8 ][ index : 48 ]
+//
+// The low 48 bits are the 1-based pool block index (0 = null). The two tag
+// bytes say WHAT the block is, so the runtime can reject a mistyped handle at
+// the point of use instead of reading it as bytes. `type_slot` is one of
+// HandleType; `class_slot` is the class id from the bundle (0 for builtins).
+// ---------------------------------------------------------------------------
+enum HandleType : uint8_t {
+    HT_NONE   = 0,
+    HT_INT    = 1,     // int64 slot array (mpit)
+    HT_STR    = 2,     // NUL-terminated bytes
+    HT_OBJ    = 3,     // class instance; class_slot names the class
+    HT_BOX    = 4,     // 16-byte `full` box
+    HT_ENV    = 5,     // closure environment block
+    HT_DATA   = 6,     // string literal copied from the data section
+    HT_RAW    = 255,   // untagged legacy handle (image v6 and older)
+};
+
+constexpr uint64_t HANDLE_INDEX_MASK = 0x0000FFFFFFFFFFFFull;
+constexpr int      HANDLE_TYPE_SHIFT = 48;
+constexpr int      HANDLE_CLASS_SHIFT = 56;
+
+inline constexpr uint64_t handle_index(uint64_t h) { return h & HANDLE_INDEX_MASK; }
+inline constexpr uint8_t  handle_type(uint64_t h)  {
+    return static_cast<uint8_t>((h >> HANDLE_TYPE_SHIFT) & 0xFF);
+}
+inline constexpr uint8_t  handle_class(uint64_t h) {
+    return static_cast<uint8_t>((h >> HANDLE_CLASS_SHIFT) & 0xFF);
+}
+inline constexpr uint64_t make_handle(uint8_t type, uint8_t cls, uint64_t index) {
+    return (static_cast<uint64_t>(cls) << HANDLE_CLASS_SHIFT) |
+           (static_cast<uint64_t>(type) << HANDLE_TYPE_SHIFT) | index;
+}
+inline const char* handle_type_name(uint8_t t) {
+    switch (t) {
+        case HT_INT:  return "int-array";
+        case HT_STR:  return "string";
+        case HT_OBJ:  return "object";
+        case HT_BOX:  return "full-box";
+        case HT_ENV:  return "closure-env";
+        case HT_DATA: return "string-literal";
+        case HT_RAW:  return "raw";
+        default:      return "?";
+    }
+}
+
 // Whitepaper 2.7: the public register budget C is the lower bound of usable
 // GPRs across all supported backends. The compiler allocates at most C
 // simultaneously live values and emits explicit SPILL/RELOAD for the rest;
@@ -862,6 +917,7 @@ inline const char* opcode_name(uint8_t op) {
         case IR_MOV_IMM64: return "MOV_IMM64";
         case IR_MOV_REG: return "MOV_REG";
         case IR_LOAD: return "LOAD";
+        case IR_LOAD_BYTE: return "LOAD_BYTE";
         case IR_STORE: return "STORE";
         case IR_SPILL: return "SPILL";
         case IR_RELOAD: return "RELOAD";

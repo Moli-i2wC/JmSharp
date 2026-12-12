@@ -278,9 +278,9 @@ int main() { mpit p = alloc(2); return p + 1; }
     ("mpit has no ordering", """
 int main() { mpit p = alloc(2); if (p < p) { return 1; } return 0; }
 """, "operator < is not defined for mpit"),
-    ("index base must be mpit", """
+    ("index base must be mpit or str", """
 int main() { int n = 5; return n[0]; }
-""", "index base expects mpit, got int"),
+""", "index base expects mpit or str, got int"),
     ("missing return", """
 int f(int x) { if (x > 0) { return 1; } }
 int main() { return f(1); }
