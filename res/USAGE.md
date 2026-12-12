@@ -469,17 +469,40 @@ error: image requires feature(s) this runtime was built without: gc
 
 详见 `docs/FEATURES.md`。
 
+## 6.7 输出：bundle 与 `.irp`
+
+默认输出是**文件夹**（一个 IR 文件 + 每个类一份布局文件）：
+
+```
+main/
+  main.ir               IR（指令与静态偏移）
+  classes/Point.cls     Point 的完整布局（字段、偏移、填充、CRC）
+```
+
+```bash
+jms -build a.jms main        # 输出 ./main/
+jms -run   main              # 从文件夹运行
+jms -pack  main              # 压缩成 ./main.irp
+jms -run   main.irp          # 直接从压缩包运行（内存解包，不落地）
+jms -build a.jms a.msrt      # 仍然可以只输出一个文件
+```
+
+`-build`/`-run`/`-pack` 是文档口径；`jms build/run/...` 是等价别名。
+详见 `docs/BUNDLE.md`。
+
 ## 7. 已知限制
 
 | 限制 | 影响 |
 |---|---|
 | 无调试器、无 LSP | 只能靠 `dump` / `--trace` / 编译报错 |
-| 无异常运行时 | 出错即终止 |
-| 无并发 | 单线程 |
-| 泛型不支持字段/独立函数 | 容器状态要外置 |
-| `alloc` 要字面量 | 容量编译期固定 |
-| 无引用捕获 | 只有按值捕获 |
-| 6 层内存未实装 | 只有规划 |
+| 单线程执行 | 没有并发原语（`stress` 是给多实例用的） |
+| `T` 类型字段 | 容器状态必须是具体类型 |
+| `for (auto x : 泛型容器)` | 要写显式元素类型 |
+| 泛型返回位 `T` | 声明/赋值/`return` 能反推，**作为实参**时不行 |
+| 浮点元素容器 | 元素写入走整数 STORE |
+| 闪存是进程内模拟 | 真实设备由磁盘系统负责，未接 |
+| `try(wundo)` | 只有分配回滚，写入不回滚 |
+| bundle 不带依赖 | 多模块 bundle 未做 |
 
 ---
 

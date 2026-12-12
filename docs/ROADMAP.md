@@ -1023,3 +1023,74 @@ int s = sum_point(kinds, 10);       // -> sum_point$tl$Point_Box
 - 调用点写**字面**列表（`f({A, B})`）：现在只接受变量；
 - 单个 `type` 作参数/返回值（Q3）：那需要"编译期常量传播"，见 `docs/CIT.md`；
 - `type[]` 的迭代（`for (type t : kinds)`）：没有自然语义（元素不是值）。
+
+---
+
+## 6.22 多文件输出：bundle + `.irp`（2026-12-12 落地）
+
+**取代「一个程序 = 一个 .msrt」。** 完整规格见 `docs/BUNDLE.md`。
+
+### 6.22.1 形状
+
+```
+main/
+  main.ir               IR 文件（原 MSRT 容器，字节完全相同）
+  classes/Point.cls     每个类一份完整布局（JCLS v1）
+  classes/Box.cls
+```
+
+| 命令 | 语义 |
+|---|---|
+| `-build <in> [out]` | 输出 bundle；`out` 以 `.msrt`/`.ir` 结尾则输出单文件 |
+| `-run <dir\|.irp\|.ir\|.msrt>` | 四种目标都可；`.irp` 在内存解包，不落地 |
+| `-pack <dir> [out.irp] [--level=N]` | 压成 zip（vendored i2wC） |
+| `dump <dir\|.irp>` | 连类型描述一起打印 |
+
+### 6.22.2 为什么这样能满足「速度 + 运行时可变 type」
+
+| 谁 | 拿什么 |
+|---|---|
+| 执行 | IR 里的**立即数偏移**——取字段不查表，速度不变 |
+| 工具/宿主 | `.cls` 里的**完整布局**——可读、可替换、可比对 |
+| 一致性 | IR 头带 **32 位布局指纹**；加载时重算比对，不一致就报错 |
+
+所以类型描述可以换（这就是"可变 type"的入口），但换成对不上的会被拒绝执行。
+
+### 6.22.3 `.cls` 的关键：可变填充字节
+
+布局被写成**字段 + 它们之间的洞**：每字段有 `offset/size/pad_before`，末尾有 `tail_pad`，
+`size = align_up(最后字段结尾)`。加载时 `class_layout_ok()` 逐条验：
+
+```
+offset == 上一字段结尾 + pad_before
+size   == align_up(最后字段结尾, align)
+tail_pad == size - 最后字段结尾
+```
+
+任何一条不成立 → 拒绝加载并说出原因。当前每个字段 8 字节、`pad_before` 恒为 0，
+但**格式不假设这一点**：4 字节字段、对齐填充、别的 ABI 都只是数值变化。
+
+### 6.22.4 已实测
+
+| 场景 | 结果 |
+|---|---|
+| `-build a.jms dir` | 写出 `dir/a.ir` + `classes/*.cls`（`classes=2`） |
+| `-run dir` / `-run a.ir` / `-run dir.irp` / `-run a.msrt` | 同一结果 543 / 42 |
+| `.irp` | 539 字节（原始 1950），`PK` 头 |
+| 改 `.cls` 的 size 并修 CRC | 拒绝：`size 24 is not align_up(16, 8)` |
+| 改字段名（CRC 正确） | 拒绝：`class files do not match this image: layout 0x… vs 0x…` |
+| MSVC | bundle/pack/run 全部通过 |
+
+### 6.22.5 未做
+
+- bundle 里的 `$import` 依赖不一起打包（多模块 bundle）；
+- `.cls` 无版本迁移（格式变即失败，有意）；
+- 压缩包无签名/加密（i2wC 支持，未接）；
+- `.cls` 不描述方法（方法与 IR 绑定）。
+
+---
+
+## 6.23 `-build/-run/-pack` 命令行
+
+文档口径改成单破折号命令；裸词形式（`jms build`）保留为等价别名，老脚本不用改。
+解析见 `cli/main.cpp main()`：一个前导 `-` 会被剥掉再匹配。

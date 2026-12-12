@@ -15,14 +15,22 @@ endif()
 add_library(jms_core INTERFACE)
 target_include_directories(jms_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# Shared binary formats that BOTH sides read: the class description files
+# (JCLS) are written by the compiler and parsed by the runtime, so the code
+# lives in one library instead of being duplicated.
+add_library(jms_common STATIC
+    common/classfile.cpp)
+target_link_libraries(jms_common PUBLIC jms_core)
+
 # JDK front end: .msa assembly text AND the stage-2 .jms source compiler,
 # both producing the same Program model -> .msrt v2.
 add_library(jms_jdk STATIC
     jdk/assembler.cpp
     jdk/lexer.cpp
     jdk/parser.cpp
-    jdk/codegen.cpp)
-target_link_libraries(jms_jdk PUBLIC jms_core)
+    jdk/codegen.cpp
+    jdk/bundle.cpp)
+target_link_libraries(jms_jdk PUBLIC jms_core jms_common)
 
 # ---------------------------------------------------------------------------
 # libffi: a real foreign-function-interface library (upstream 3.8.0, MSYS2
@@ -81,8 +89,12 @@ else()
 endif()
 
 # Minimal JER: read-only loader + interpreting runtime + libffi-driven bridge.
-add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp)
-target_link_libraries(jms_jer PUBLIC jms_core jms_libffi)
+add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp
+    jer/archive.cpp)
+# i2wC is the vendored compressor behind `.irp` archives; only archive.cpp
+# includes it, so the include path stays PRIVATE.
+target_include_directories(jms_jer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/i2wC)
+target_link_libraries(jms_jer PUBLIC jms_core jms_common jms_libffi)
 
 # Unified CLI: build / dump / run / trace / selftest.
 add_executable(jms cli/main.cpp)

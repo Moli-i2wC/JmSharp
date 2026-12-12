@@ -172,6 +172,8 @@ public:
                     peek(2).kind == Tok::Semi) {
                     JClassField fl;
                     fl.type = parse_type(false);
+                    fl.type_name = (fl.type == JType::Obj) ? last_type_name_
+                                                           : std::string();
                     fl.line = here().line;
                     fl.name = expect(Tok::Ident, "field name").text;
                     expect(Tok::Semi, "';' after a field declaration");
@@ -212,6 +214,8 @@ public:
                 peek(2).kind == Tok::Semi) {          // `int x;`
                 JClassField fl;
                 fl.type = parse_type(false);
+                fl.type_name = (fl.type == JType::Obj) ? last_type_name_
+                                                        : std::string();
                 fl.line = here().line;
                 fl.name = expect(Tok::Ident, "field name").text;
                 expect(Tok::Semi, "';' after a field declaration");

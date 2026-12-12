@@ -64,6 +64,11 @@ struct LoadedMsrt {
     std::vector<LogicDecl>         logic;      // v4
     ModuleDecl                     module;     // v5
     std::string                    feature_text; // human form of module.features
+    // Class descriptions: never read from the IR file (it does not carry
+    // them), always attached from the bundle's `classes/*.cls`.
+    std::vector<ClassDesc>         classes;
+    uint32_t                       class_layout_hash = 0;
+    bool                           has_class_layout = false;
     std::vector<ExportEntry>       exports;    // v6 export directory
     std::vector<ChangeSetSpec>     change_sets; // v6 $load/$unload
     uint32_t                       meta_init = 0xFFFFFFFF;  // v6 label hook
@@ -374,6 +379,15 @@ public:
     void       free_block(int64_t handle);
     // Memory v2: demote a block to FLASH / load it back. The ABI keeps using
     // handle IDs (7.3), so no address is rewritten here.
+    // ---- bundle metadata (docs/BUNDLE.md) ----
+    // Attaches the class descriptions of a bundle. When the image carries a
+    // layout fingerprint, the set must reproduce it: a stale or hand-edited
+    // `.cls` is refused here rather than silently redefining a field offset.
+    void attach_classes(std::vector<ClassDesc> classes);
+    const std::vector<ClassDesc>& classes() const;
+    // True when this image declares a class layout (i.e. it has classes).
+    bool has_class_layout() const;
+
     bool       demote_block(int64_t handle);
     bool       load_block(int64_t handle);
     uint32_t   dispatch(uint32_t owner, uint32_t di);

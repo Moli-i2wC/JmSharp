@@ -1039,6 +1039,100 @@ def run_inv1_platform_check():
     return 1
 
 
+def run_bundle_check():
+    """Multi-file output: `.ir` + `classes/*.cls` in a folder, packable to .irp.
+
+    What this protects:
+      - `-build <dir>` really writes the bundle (one IR + one class file each);
+      - `-run` accepts a folder, a `.irp`, a bare `.ir` and a legacy `.msrt`;
+      - the layout fingerprint refuses class files from another build."""
+    import struct
+
+    src = BUILD / "_bundle_src.jms"
+    src.write_text(
+        "class Point { int x; int y; }\n"
+        "class Box { int v; str tag; }\n"
+        "int main() {\n"
+        "    Point p = new Point(3, 4);\n"
+        "    Box b = new Box(5, `s`);\n"
+        "    return p.x + p.y * 10 + b.v * 100;\n"
+        "}\n", encoding="utf-8")
+
+    root = BUILD / "_bundle_out"
+    if root.exists():
+        import shutil
+        shutil.rmtree(root)          # our own artifact directory, not user data
+    root.mkdir(parents=True)
+    r = invoke(["-build", str(src), str(root)], expect_ok=False)
+    if r.returncode != 0:
+        raise AssertionError("bundle build failed://n%s%s" % (r.stdout, r.stderr))
+
+    ir = root / "_bundle_src.ir"
+    if not ir.exists():
+        raise AssertionError("no .ir in the bundle: %s" % sorted(p.name for p in root.iterdir()))
+    classes = sorted((root / "classes").glob("*.cls"))
+    names = [c.stem for c in classes]
+    if names != ["Box", "Point"]:
+        raise AssertionError("expected Box.cls and Point.cls, got %s" % names)
+    for c in classes:
+        if c.read_bytes()[:4] != b"JCLS":
+            raise AssertionError("%s is not a JCLS file" % c.name)
+
+    # Every entry point must agree on the value.
+    expect = "result = 543"      # 3 + 4*10 + 5*100
+    for target in (str(root), str(ir)):
+        out = invoke(["-run", target]).stdout
+        if expect not in out:
+            raise AssertionError("running %s gave://n%s" % (target, out))
+
+    # Pack, then run straight from the archive (no extraction on disk).
+    irp = root / "bundle_packed.irp"
+    r = invoke(["-pack", str(root), str(irp)], expect_ok=False)
+    if r.returncode != 0:
+        raise AssertionError("pack failed://n%s%s" % (r.stdout, r.stderr))
+    if not irp.exists() or irp.read_bytes()[:2] != b"PK":
+        raise AssertionError("packed file is not a zip")
+    if expect not in invoke(["-run", str(irp)]).stdout:
+        raise AssertionError("running the .irp did not agree with the folder")
+
+    # A dump of a bundle must show the descriptions AND the layout hash.
+    d = invoke(["dump", str(root)]).stdout
+    if "classes=2" not in d or "layout=0x" not in d:
+        raise AssertionError("bundle dump lacks class info://n%s" % d)
+    if "+0 int x" not in d:
+        raise AssertionError("bundle dump lacks field offsets://n%s" % d)
+
+    # Stale class files: rename a field (same length), fix the CRC so only the
+    # layout fingerprint can catch it. The loader must refuse to run.
+    victim = root / "classes" / "Point.cls"
+    b = bytearray(victim.read_bytes())
+    i = b.find(b"x\x00\x00\x00")
+    if i < 0:
+        raise AssertionError("cannot find the field name to patch")
+    b[i:i + 1] = b"q"
+
+    def crc32(bs):
+        h = 0x811C9DC5
+        for x in bs:
+            h = ((h ^ x) * 16777619) & 0xFFFFFFFF
+        return h
+    struct.pack_into("<I", b, len(b) - 4, crc32(bytes(b[:-4])))
+    victim.write_bytes(bytes(b))
+    r = invoke(["-run", str(root)], expect_ok=False)
+    if r.returncode == 0 or "do not match this image" not in (r.stdout + r.stderr):
+        raise AssertionError("a stale .cls was accepted://n%s%s" % (r.stdout, r.stderr))
+
+    # Single-file output is still a supported shape of the same image.
+    one = BUILD / "_bundle_one.msrt"
+    r = invoke(["-build", str(src), str(one)], expect_ok=False)
+    if r.returncode != 0 or not one.exists():
+        raise AssertionError("single-file build broke://n%s%s" % (r.stdout, r.stderr))
+    if expect not in invoke(["-run", str(one)]).stdout:
+        raise AssertionError("single-file image disagrees with the bundle")
+    print("  %-24s OK  (folder + .irp + layout fingerprint)" % "bundle format")
+    return 1
+
+
 def run_feature_gate_check():
     """`--features` / `--no-X`: a disabled subsystem is a COMPILE error, and an
     image that needs it is refused by a runtime built without it."""
@@ -1357,7 +1451,8 @@ def main():
                + run_platform_rejection_check()
                + run_useffi_conformance_check()
                + run_inline_call_check()
-               + run_feature_gate_check())
+               + run_feature_gate_check()
+               + run_bundle_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

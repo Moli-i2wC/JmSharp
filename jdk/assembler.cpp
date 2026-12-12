@@ -1,4 +1,5 @@
 #include "jdk/assembler.h"
+#include "common/classfile.h"
 
 #include <algorithm>
 #include <cctype>
@@ -671,7 +672,8 @@ std::vector<uint8_t> build_image(const Program& p) {
                          | (p.meta_init == 0xFFFFFFFF ? 0 : FLAG_META_INIT)
                          // Always written, even when empty: "needs nothing" is
                          // a fact worth stating, and it keeps dumps uniform.
-                         | FLAG_FEATURE_TABLE;
+                         | FLAG_FEATURE_TABLE
+                         | (p.classes.empty() ? 0 : FLAG_CLASS_LAYOUT);
     h.content_hash       = 0;              // patched after the whole buffer is built
     put(&h, sizeof(h));
 
@@ -891,6 +893,12 @@ std::vector<uint8_t> build_image(const Program& p) {
         put_u32(static_cast<uint32_t>(text.size()));
         put(text.data(), text.size());
     }
+    // FLAG_CLASS_LAYOUT: a 4-byte fingerprint of the `.cls` files this image
+    // was built with. The loader recomputes it when class files are present,
+    // so a stale or hand-edited `.cls` is caught instead of silently changing
+    // what a field offset means.
+    if (h.flags & FLAG_CLASS_LAYOUT)
+        put_u32(class_layout_hash(p.classes));
     if (h.flags & FLAG_IMPORT_TABLE) {
         put_u32(static_cast<uint32_t>(p.imports.size()));
         for (const auto& im : p.imports) {

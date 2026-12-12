@@ -32,6 +32,7 @@ constexpr uint32_t FLAG_CHANGE_SETS    = 0x1000; // $load/$unload slot writes
 constexpr uint32_t FLAG_RUNTIME_SLOTS  = 0x2000; // writable dispatch slots
 constexpr uint32_t FLAG_META_INIT      = 0x4000; // load-time label hook call
 constexpr uint32_t FLAG_FEATURE_TABLE  = 0x8000; // features the image REQUIRES
+constexpr uint32_t FLAG_CLASS_LAYOUT   = 0x10000; // 4-byte class layout fingerprint
 constexpr uint8_t  HASH_FIELD_OFFSET = 0x20;
 constexpr uint8_t  HASH_FIELD_SIZE   = 0x08;
 
@@ -518,6 +519,30 @@ struct ModuleDecl {
     uint32_t    features = 0;
 };
 
+// One field of a described class. `offset` is where it starts, `size` is how
+// many bytes it occupies, and `pad_before` is the filler inserted between the
+// previous field and this one -- the layout is fields PLUS the holes.
+struct ClassFieldDesc {
+    std::string name;
+    uint8_t     type = 1;          // ClassTypeCode (common/classfile.h)
+    std::string type_name;         // the class, when type == CT_OBJ
+    uint32_t    offset = 0;
+    uint32_t    size = 8;
+    uint32_t    pad_before = 0;
+};
+
+// A complete type description. This is what a `.cls` file holds and what the
+// runtime may load; the IR image keeps its own static offsets for speed.
+struct ClassDesc {
+    std::string name;
+    uint32_t    id = 0;            // stable index inside a bundle
+    uint32_t    size = 0;          // total bytes, INCLUDING tail padding
+    uint32_t    align = 8;
+    uint16_t    flags = 0;         // ClassFlags
+    std::vector<ClassFieldDesc> fields;
+    uint32_t    tail_pad = 0;
+};
+
 // A symbol this module calls but does not define. `virtual_index` is the
 // placeholder written into IR_CALL; a linker rewrites it to the real index.
 struct ImportDecl {
@@ -613,6 +638,9 @@ struct Program {
     std::vector<SigDecl>          sigs;       // v4
     std::vector<LogicDecl>        logic;      // v4
     ModuleDecl                    module;     // v5
+    // Complete type descriptions, one per emitted class. Not part of the IR
+    // image: they are written as `.cls` files next to it (docs/BUNDLE.md).
+    std::vector<ClassDesc>        classes;
     // A .mdll is a library (no runnable entry, must export something); a .msrt
     // is a program. Same container, different magic and contract.
     bool                          is_library = false;

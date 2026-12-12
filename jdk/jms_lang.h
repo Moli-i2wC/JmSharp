@@ -26,6 +26,11 @@ struct CompileOptions {
     bool     features_explicit = false;
 };
 
+// The exact bytes a `.ir` / `.msrt` file holds. Exposed so the bundle writer
+// can put the SAME image into a folder or an archive without a temp file.
+std::vector<uint8_t> build_image(const Program& p);
+void write_msrt(const Program& p, const std::string& path);
+
 Program compile_jms(const std::string& source,
                     const std::string& file = "<source>",
                     JEnv* env_out = nullptr,
@@ -232,6 +237,10 @@ struct JClassField {
     JType       type = JType::Int;
     std::string name;
     size_t      line = 1;
+    // Class name for an `Obj` field (`Point p;` inside a class). Without it a
+    // `.cls` description could not say WHAT the field holds, only that it
+    // holds "an object".
+    std::string type_name;
 };
 // `@root::change` object: slots are the change's parameters, `@main` is the
 // dispatcher whose return type is what a child change must return.

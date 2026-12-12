@@ -13,13 +13,14 @@ set -e
 cd "$(dirname "$0")"
 
 CXX=${CXX:-g++}
-FLAGS="-std=c++17 -O2 -I. -I third_party/mingw64/include"
+FLAGS="-std=c++17 -O2 -I. -I third_party/mingw64/include -I third_party/i2wC"
 OUT=${1:-build/jms.exe}
 JOBS=${JOBS:-8}
 
 SRCS=(
-  jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp
-  jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp cli/main.cpp
+  jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp jdk/bundle.cpp
+  common/classfile.cpp jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp
+  jer/archive.cpp cli/main.cpp
 )
 OBJDIR=$(mktemp -d)
 trap 'rm -rf "$OBJDIR"' EXIT

@@ -1,6 +1,7 @@
 #include "jdk/jms_lang.h"
 
 #include "jdk/diag.h"
+#include "common/classfile.h"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -122,6 +123,7 @@ public:
         // The image records what it NEEDS, not what was available: a program
         // that never touches GC must stay loadable on a GC-less runtime.
         out_.module.features = m_.features_used | used_features_;
+        build_class_descs();
         fold_identical_functions();
         build_sig_table();
         return std::move(out_);
@@ -3856,6 +3858,59 @@ private:
         for (const auto& x : body)
             if (definitely_returns(*x)) return true;
         return false;
+    }
+
+    // Wire code for a field type. The mapping is explicit so the `.cls`
+    // format does not move when JType is reordered.
+    static uint8_t class_code_of(JType t) {
+        switch (t) {
+            case JType::Int:     return CT_INT;
+            case JType::Bool:    return CT_BOOL;
+            case JType::Float:   return CT_FLOAT;
+            case JType::Float32: return CT_FLOAT32;
+            case JType::Full:    return CT_FULL;
+            case JType::Mpit:    return CT_MPIT;
+            case JType::Str:     return CT_STR;
+            case JType::Void:    return CT_VOID;
+            case JType::Type:    return CT_TYPE;
+            default:             return CT_OBJ;
+        }
+    }
+
+    // One complete description per emitted class. Ids are assigned in name
+    // order, so the same source always produces byte-identical `.cls` files.
+    void build_class_descs() {
+        std::vector<const JClass*> all;
+        all.reserve(classes_.size());
+        for (const auto& kv : classes_) all.push_back(kv.second);
+        std::sort(all.begin(), all.end(),
+                  [](const JClass* a, const JClass* b) { return a->name < b->name; });
+        uint32_t id = 0;
+        for (const JClass* c : all) {
+            ClassDesc d;
+            d.name  = c->name;
+            d.id    = id++;
+            d.align = 8;
+            uint32_t off = 0;
+            for (const auto& f : c->fields) {
+                ClassFieldDesc fd;
+                fd.name      = f.name;
+                fd.type      = class_code_of(f.type);
+                fd.type_name = f.type_name;
+                fd.offset    = off;          // 8 bytes per slot, as the IR stores
+                fd.size      = 8;
+                fd.pad_before = 0;           // no holes between fields today
+                off += 8;
+                d.fields.push_back(std::move(fd));
+            }
+            d.size = (off + 7u) / 8u * 8u;
+            d.tail_pad = d.size - off;
+            if (templates_.count(c->name)) d.flags |= CLASS_TEMPLATE_RECORD;
+            bool pad = d.tail_pad != 0;
+            for (const auto& fd : d.fields) pad = pad || fd.pad_before != 0;
+            if (pad) d.flags |= CLASS_HAS_PADDING;
+            out_.classes.push_back(std::move(d));
+        }
     }
 
     static bool has_typelist_param(const JFunc& f) {

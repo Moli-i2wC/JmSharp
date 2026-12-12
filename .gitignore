@@ -16,6 +16,17 @@ build/
 *.log
 *.tmp
 
+# bundle artifacts produced by the self-check (`res/run.bat :bundle`)
+res/_bundle/
+res/_bundle.irp
+*.irp
+*.ir
+*.cls
+!res/examples/*.cls
+
+# native translation cache
+*.ump
+
 # the release tree keeps its own binaries on purpose (see res/)
 !res/*.exe
 !res/examples/*.msrt

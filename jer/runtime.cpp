@@ -1,5 +1,6 @@
 #include <iostream>
 #include "jer/runtime.h"
+#include "common/classfile.h"
 
 #include <algorithm>
 #include <chrono>
@@ -334,7 +335,7 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
                     FLAG_HOOK_TABLE | FLAG_SIG_TABLE | FLAG_MODULE_TABLE |
                     FLAG_IMPORT_TABLE | FLAG_EXPORT_TABLE | FLAG_DATA_SECTION |
                     FLAG_CHANGE_SETS | FLAG_RUNTIME_SLOTS | FLAG_META_INIT |
-                    FLAG_FEATURE_TABLE))
+                    FLAG_FEATURE_TABLE | FLAG_CLASS_LAYOUT))
         throw JmsError("unknown header flags");
     if (h.func_count > 4096 || h.placeholder_count > 65536 || h.abi_count > 1024)
         throw JmsError("implausible section count");
@@ -653,6 +654,10 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
                 feature_list(m.module.features) + ", host has: " +
                 feature_list(host_features()) + ")");
     }
+    if (h.flags & FLAG_CLASS_LAYOUT) {
+        m.class_layout_hash = take_u32("class layout hash");
+        m.has_class_layout = true;
+    }
     if (h.flags & FLAG_IMPORT_TABLE) {
         const uint32_t n = take_u32("import count");
         if (n > 65536) throw JmsError("implausible import table");
@@ -768,6 +773,27 @@ std::string dump_msrt(const LoadedMsrt& m) {
     if (m.header.flags & FLAG_FEATURE_TABLE)
         os << "  features=" << (m.feature_text.empty() ? "-" : m.feature_text)
            << "  host=" << feature_list(host_features()) << "\n";
+    // Class descriptions live in the bundle, not in the image; when the loader
+    // was handed them, a dump shows the layout a field offset refers to.
+    if (!m.classes.empty() || m.has_class_layout) {
+        os << "  classes=" << m.classes.size();
+        if (m.has_class_layout)
+            os << "  layout=0x" << std::hex << m.class_layout_hash << std::dec;
+        os << "\n";
+        for (const auto& c : m.classes) {
+            os << "    " << c.name << "  id=" << c.id
+               << "  size=" << c.size << "  align=" << c.align
+               << "  fields=" << c.fields.size();
+            if (c.flags & CLASS_TEMPLATE_RECORD) os << " template";
+            if (c.flags & CLASS_HAS_PADDING)     os << " padded";
+            os << "\n";
+            for (const auto& f : c.fields)
+                os << "      +" << f.offset << " " << class_type_code_name(f.type)
+                   << (f.type_name.empty() ? "" : " " + f.type_name)
+                   << " " << f.name << " (" << f.size << "B)\n";
+            if (c.tail_pad) os << "      tail_pad " << c.tail_pad << "B\n";
+        }
+    }
     if (!m.module.name.empty())
         os << "  module=" << m.module.name
            << " v" << m.module.version_major << "." << m.module.version_minor
@@ -2659,6 +2685,41 @@ int64_t JER::invoke_function(uint32_t func_index,
     // dispatch slots, but its own frame and logic stack (re-entrant).
     Interpreter nested(*msrt_, *ffi_, *comps_);
     return nested.run_function(func_index, args, argc);
+}
+
+namespace {
+std::string hex32(uint32_t v) {
+    char buf[9];
+    std::snprintf(buf, sizeof(buf), "%08X", v);
+    return std::string(buf);
+}
+} // namespace
+
+void JER::attach_classes(std::vector<ClassDesc> classes) {
+    for (const auto& c : classes) {
+        std::string why;
+        if (!class_layout_ok(c, &why))
+            throw JmsError("class '" + c.name + "' has an inconsistent layout: " + why);
+    }
+    if (msrt_ && msrt_->has_class_layout && !classes.empty()) {
+        const uint32_t got = class_layout_hash(classes);
+        if (got != msrt_->class_layout_hash)
+            throw JmsError(
+                "class files do not match this image: layout 0x" +
+                hex32(got) + " but the image was built with 0x" +
+                hex32(msrt_->class_layout_hash) +
+                " (stale classes/ folder, or a .cls was edited)");
+    }
+    if (msrt_) msrt_->classes = std::move(classes);
+}
+
+const std::vector<ClassDesc>& JER::classes() const {
+    static const std::vector<ClassDesc> empty;
+    return msrt_ ? msrt_->classes : empty;
+}
+
+bool JER::has_class_layout() const {
+    return msrt_ && msrt_->has_class_layout;
 }
 
 void JER::verify_image_immutable() const {

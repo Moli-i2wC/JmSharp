@@ -49,6 +49,7 @@ call :step 36_iter_generic
 call :step 37_vec_lib
 call :step 38_typelist
 call :lib
+call :bundle
 
 echo.
 if "%FAILED%"=="1" ( echo SOME EXAMPLES FAILED & exit /b 1 )
@@ -72,6 +73,26 @@ if errorlevel 1 (
 jms.exe run "examples\%NAME%.msrt"
 if errorlevel 1 ( endlocal & set "FAILED=1" & exit /b 0 )
 endlocal
+exit /b 0
+
+rem ---------------------------------------------------------------
+rem Multi-file output: a folder (IR + class files) and a packed .irp.
+rem Both must give the same answer, and the packed form must not be
+rem extracted to disk.
+:bundle
+if not "%ONLY%"=="" exit /b 0
+echo.
+echo === 39_bundle ===
+if exist _bundle rmdir /s /q _bundle
+jms.exe -build examples\38_typelist.jms _bundle >nul
+if errorlevel 1 ( echo   build bundle FAILED & set "FAILED=1" & exit /b 0 )
+if not exist "_bundle\classes\Point.cls" ( echo   class files missing & set "FAILED=1" & exit /b 0 )
+jms.exe -run _bundle
+if errorlevel 1 ( set "FAILED=1" & exit /b 0 )
+jms.exe -pack _bundle
+if errorlevel 1 ( echo   pack FAILED & set "FAILED=1" & exit /b 0 )
+jms.exe -run _bundle.irp
+if errorlevel 1 ( set "FAILED=1" & exit /b 0 )
 exit /b 0
 
 rem ---------------------------------------------------------------

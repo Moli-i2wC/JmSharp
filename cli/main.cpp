@@ -1,6 +1,9 @@
 #include "jdk/assembler.h"
 #include "jdk/jms_lang.h"
+#include "jdk/bundle.h"
 #include "jer/runtime.h"
+#include "common/archive.h"
+#include "common/classfile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -52,6 +55,10 @@ int usage(bool ok) {
     std::ostream& os = ok ? std::cout : std::cerr;
     os << "JMS minimal runtime (interpreting execution framework)\n"
        << "usage:\n"
+       << "  jms -build <in.jms|.msa> [out]         bundle: <out>/<name>.ir + classes/*.cls\n"
+       << "                                          (an out ending in .msrt/.ir is one file)\n"
+       << "  jms -run   <dir|.irp|.ir|.msrt> [...]   run a bundle, a packed bundle, or an image\n"
+       << "  jms -pack  <dir> [out.irp] [--level=N] zip a bundle into one .irp\n"
        << "  jms build <input.jms|.msa> <out.msrt> compile .jms source or assemble .msa\n"
        << "  jms dump  <file.msrt>                  inspect a .msrt image\n"
        << "  jms build <input.jms> <out.msrt> [--features=list] [--no-gc ...]\n"
@@ -99,8 +106,14 @@ static bool parse_feature_list(const std::string& spec, uint32_t& mask, bool* ex
     return true;
 }
 
+// A single-file target is an IR image; anything else is a bundle directory.
+static bool is_single_file_target(const std::string& out) {
+    const std::string ext = fs::path(out).extension().string();
+    return ext == ".msrt" || ext == ".ir" || ext == ".mdll";
+}
+
 int cmd_build(int argc, char** argv) {
-    if (argc < 4) return usage(false);
+    if (argc < 3) return usage(false);
     // Stage 2: .jms goes through the real front end; .msa stays the low-level
     // IR assembly path. Both produce the identical .msrt v2 image.
     const std::string input = argv[2];
@@ -109,9 +122,14 @@ int cmd_build(int argc, char** argv) {
     // has no runnable entry.
     bool as_lib = false;
     uint32_t requires_jms = 0;
+    std::string out;
     CompileOptions copts;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
+        if (i > 2 && !a.empty() && a[0] != '-' && out.empty()) {
+            out = a;                      // the first bare word after the input
+            continue;
+        }
         if (a == "--lib") as_lib = true;
         else if (a.rfind("--requires-jms=", 0) == 0)
             requires_jms = static_cast<uint32_t>(std::stoul(a.substr(15)));
@@ -152,11 +170,23 @@ int cmd_build(int argc, char** argv) {
             return 1;
         }
     }
-    write_msrt(p, argv[3]);
+    // Multi-file by default: one IR file plus one `.cls` per class. A
+    // `.msrt`/`.ir` target keeps the single-file form (same bytes).
+    const std::string base = fs::path(input).stem().string();
+    std::string written;
+    size_t class_files = 0;
+    if (!out.empty() && is_single_file_target(out)) {
+        write_msrt(p, out);
+        written = out;
+    } else {
+        BundleInfo bi = write_bundle(p, out.empty() ? base : out, base);
+        written = bi.ir_path;
+        class_files = bi.class_paths.size();
+    }
     size_t insts = 0;
     for (const auto& f : p.functions) insts += f.insts.size();
 
-    std::cout << "wrote " << argv[3] << ": funcs=" << p.functions.size()
+    std::cout << "wrote " << written << ": funcs=" << p.functions.size()
               << " insts=" << insts
               << " placeholders=" << p.placeholders.size()
               << " changes=" << p.changes.size()
@@ -167,7 +197,8 @@ int cmd_build(int argc, char** argv) {
               << " mono=" << p.template_instances.size()
               << " hooks=" << p.hooks.size()
               << " features=" << (feature_list(p.module.features).empty()
-                                      ? "-" : feature_list(p.module.features));
+                                      ? "-" : feature_list(p.module.features))
+              << " classes=" << class_files;
     if (!p.template_instances.empty()) {
         // The instantiations this module already carries. A linker can hand
         // these bodies over and monomorphise only the unseen bindings.
@@ -358,7 +389,31 @@ int cmd_link(int argc, char** argv) {
 
 int cmd_dump(int argc, char** argv) {
     if (argc < 3) return usage(false);
-    std::cout << dump_msrt(load_msrt(argv[2]));
+    // A dump of a bundle also covers its class descriptions, since that is the
+    // only place they live.
+    const std::string target = argv[2];
+    std::error_code ec;
+    const bool is_dir = fs::is_directory(target, ec);
+    if (is_dir || fs::path(target).extension() == ".irp") {
+        std::vector<uint8_t> bytes;
+        std::vector<ClassDesc> classes;
+        std::string err;
+        const bool ok = is_dir ? read_bundle_dir(target, bytes, classes, &err)
+                               : [&] {
+                                     std::vector<ArchiveEntry> entries;
+                                     if (!archive_read(target, entries, &err)) return false;
+                                     return read_bundle_entries(entries, bytes, classes, &err);
+                                 }();
+        if (!ok) {
+            std::cerr << "error: " << err << "\n";
+            return 1;
+        }
+        LoadedMsrt m = load_msrt_bytes(std::move(bytes), target);
+        m.classes = std::move(classes);
+        std::cout << dump_msrt(m);
+        return 0;
+    }
+    std::cout << dump_msrt(load_msrt(target));
     return 0;
 }
 
@@ -632,6 +687,98 @@ bool autolink(const std::string& in, std::vector<uint8_t>* out_image,
 
 } // namespace
 
+// Loads any build target into a JER:
+//   <dir>            bundle directory  (<dir>/<name>.ir + classes/*.cls)
+//   <file>.irp       zipped bundle, read straight into memory
+//   <file>.ir/.msrt  an IR image; sibling `classes/` are attached if present
+// Returns false with `err` set when the target cannot be read.
+static bool load_program(JER& jer, const std::string& target, std::string* err) {
+    std::error_code ec;
+    if (fs::is_directory(target, ec)) {
+        std::vector<uint8_t> bytes;
+        std::vector<ClassDesc> classes;
+        if (!read_bundle_dir(target, bytes, classes, err)) return false;
+        jer.init_from_bytes(std::move(bytes), target);
+        if (!classes.empty()) jer.attach_classes(std::move(classes));
+        return true;
+    }
+    if (fs::path(target).extension() == ".irp") {
+        std::vector<ArchiveEntry> entries;
+        if (!archive_read(target, entries, err)) return false;
+        std::vector<uint8_t> bytes;
+        std::vector<ClassDesc> classes;
+        if (!read_bundle_entries(entries, bytes, classes, err)) return false;
+        jer.init_from_bytes(std::move(bytes), target);
+        if (!classes.empty()) jer.attach_classes(std::move(classes));
+        return true;
+    }
+    jer.init(target);
+    const fs::path cd = fs::path(target).parent_path() / "classes";
+    if (fs::is_directory(cd, ec)) {
+        std::vector<ClassDesc> classes;
+        std::string e2;
+        if (!read_classes_dir(cd.string(), classes, &e2)) {
+            if (err) *err = e2;
+            return false;
+        }
+        if (!classes.empty()) jer.attach_classes(std::move(classes));
+    }
+    return true;
+}
+
+int cmd_pack(int argc, char** argv) {
+    // `-pack 标号 [out.irp] [--level=N]`: the folder named by the tag becomes
+    // one `.irp`. The tag is also the default archive name, so a program
+    // folder `main/` packs to `main.irp` with no extra arguments.
+    if (argc < 3) return usage(false);
+    const std::string dir = argv[2];
+    std::string out;
+    int level = 6;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a(argv[i]);
+        if (a.rfind("--level=", 0) == 0) {
+            level = std::atoi(a.c_str() + 8);
+            if (level < 1 || level > 10) {
+                std::cerr << "--level must be 1..10\n";
+                return 1;
+            }
+        } else if (!a.empty() && a[0] != '-') {
+            out = a;
+        } else {
+            std::cerr << "unknown pack option: " << a << "\n";
+            return 1;
+        }
+    }
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) {
+        std::cerr << "error: '" << dir
+                  << "' is not a bundle directory (pack the folder -build wrote)\n";
+        return 1;
+    }
+    std::string err;
+    std::vector<ArchiveEntry> entries = collect_bundle_entries(dir, &err);
+    if (entries.empty()) {
+        std::cerr << "error: " << (err.empty() ? "nothing to pack in " + dir : err)
+                  << "\n";
+        return 1;
+    }
+    const std::string base = bundle_base_of(dir);
+    if (out.empty()) {
+        const fs::path parent = fs::path(dir).parent_path();
+        out = (parent.empty() ? fs::path(base + ".irp")
+                              : parent / (base + ".irp")).string();
+    }
+    if (!archive_write(out, entries, &err, level)) {
+        std::cerr << "error: " << err << "\n";
+        return 1;
+    }
+    size_t bytes = 0;
+    for (const auto& e : entries) bytes += e.data.size();
+    std::cout << "packed " << out << ": entries=" << entries.size()
+              << " raw=" << bytes << " bytes\n";
+    return 0;
+}
+
 int cmd_run(int argc, char** argv) {
     if (argc < 3) return usage(false);
     RunOptions opt;
@@ -691,7 +838,9 @@ int cmd_run(int argc, char** argv) {
     const std::string image = argv[2];
     std::vector<uint8_t> linked_image;
     bool use_linked = false;
-    if (env_autolink()) {
+    const bool bundle_target = fs::is_directory(image) ||
+                               fs::path(image).extension() == ".irp";
+    if (env_autolink() && !bundle_target) {
         std::string err;
         if (autolink(image, &linked_image, &err)) use_linked = true;
         else if (!err.empty()) {
@@ -701,8 +850,15 @@ int cmd_run(int argc, char** argv) {
     }
     JER jer;
     // No temp file: the linked image lives in memory and is loaded from there.
-    if (use_linked) jer.init_from_bytes(std::move(linked_image), image);
-    else            jer.init(image);
+    if (use_linked) {
+        jer.init_from_bytes(std::move(linked_image), image);
+    } else {
+        std::string lerr;
+        if (!load_program(jer, image, &lerr)) {
+            std::cerr << "error: " << lerr << "\n";
+            return 1;
+        }
+    }
     if (jer.is_library()) {
         // A .mdll is a library, not a program: it has no entry to run. Link it
         // into a program (`jms link`) instead.
@@ -880,10 +1036,14 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2) return usage(true);
         std::string cmd = argv[1];
+        // The documented spelling is `-build` / `-run` / `-pack`; the bare word
+        // form stays valid so existing scripts do not break.
+        if (!cmd.empty() && cmd[0] == '-' && cmd.size() > 1) cmd.erase(cmd.begin());
         if (cmd == "build")    return cmd_build(argc, argv);
         if (cmd == "dump")     return cmd_dump(argc, argv);
         if (cmd == "link")     return cmd_link(argc, argv);
         if (cmd == "run")      return cmd_run(argc, argv);
+        if (cmd == "pack")     return cmd_pack(argc, argv);
         if (cmd == "native")   return cmd_native(argc, argv);
         if (cmd == "bench")    return cmd_bench(argc, argv);
         if (cmd == "stress")   return cmd_stress(argc, argv);
