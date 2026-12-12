@@ -480,14 +480,15 @@ main/
 ```
 
 ```bash
-jms -build a.jms main        # 输出 ./main/
+jms -build a.jms main        # 输出 ./main/（输出路径必填）
 jms -run   main              # 从文件夹运行
 jms -pack  main main.irp     # 压缩（两个路径都给：给构建系统用）
 jms -run   main.irp          # 直接从压缩包运行（内存解包，不落地）
 jms -build a.jms a.msrt      # 仍然可以只输出一个文件
 ```
 
-`-build`/`-run`/`-pack` 是文档口径；`jms build/run/...` 是等价别名。
+`-build` 与 `-pack` 的路径都必填（面向构建系统，不猜默认位置）；
+`-run` 的输入必填，其余是可选开关。`jms build/run/...` 是等价别名。
 详见 `docs/BUNDLE.md`。
 
 ## 7. 已知限制

@@ -92,25 +92,27 @@ error: class files do not match this image: layout 0x0962585C but the image
 
 | 命令 | 作用 |
 |---|---|
-| `-build <in> [out]` | 输出 bundle；`out` 以 `.msrt`/`.ir` 结尾则输出单文件 |
+| `-build <in> <out>` | **两个路径必填**；`out` 以 `.msrt`/`.ir` 结尾则输出单文件，否则输出 bundle |
 | `-run <dir\|.irp\|.ir\|.msrt>` | 四种目标都能跑；`.irp` 在内存里解包，不写临时文件 |
 | `-pack <folder> <out.irp> [--level=N]` | 打包；**两个路径都必须给**，压缩级别 1–10 |
 | `dump <dir\|.irp>` | 连同类型描述一起打印 |
 
 `jms build/run/...`（不带破折号）仍然可用，是同一套命令。
 
-### 5.1 `-pack` 是给构建系统的
+### 5.1 `-build` 与 `-pack` 都是给构建系统的
 
-`-pack` **没有默认输出名**，两个路径都必填：
+两个命令都**没有默认输出位置**，路径全必填——构建系统永远知道产物该去哪，
+而"猜一个位置"是它无法从意外里恢复的错误：
 
 ```bash
-jms -pack build/out/app dist/app.irp        # 显式、可重现
-jms -pack build/out/app dist/app.irp --level=9
+jms -build src/app.jms build/out/app        # 显式、可重现
+jms -pack  build/out/app dist/app.irp --level=9
 ```
 
 | 行为 | 规定 |
 |---|---|
-| 缺参数 | `error: -pack needs two paths: jms -pack <folder> <out.irp>` |
+| `-build` 缺输出 | `error: -build needs two paths: jms -build <input.jms|.msa> <out | out.msrt>` |
+| `-pack` 缺参数 | `error: -pack needs two paths: jms -pack <folder> <out.irp>` |
 | 源不是目录 | `error: '<dir>' is not a directory` |
 | 输出是目录 | `error: output '<out>' is a directory, not a file` |
 | 源里没有 `.ir` | `error: '<dir>' has no .ir file (not a bundle)` |

@@ -1058,6 +1058,12 @@ def run_bundle_check():
         "    return p.x + p.y * 10 + b.v * 100;\n"
         "}\n", encoding="utf-8")
 
+    # `-build` is program-facing too: no output path, no build.
+    r = invoke(["-build", str(src)], expect_ok=False)
+    if r.returncode == 0 or "needs two paths" not in (r.stdout + r.stderr):
+        raise AssertionError("-build accepted a missing output path://n%s%s"
+                             % (r.stdout, r.stderr))
+
     root = BUILD / "_bundle_out"
     if root.exists():
         import shutil

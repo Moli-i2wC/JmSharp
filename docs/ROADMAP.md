@@ -1041,7 +1041,7 @@ main/
 
 | 命令 | 语义 |
 |---|---|
-| `-build <in> [out]` | 输出 bundle；`out` 以 `.msrt`/`.ir` 结尾则输出单文件 |
+| `-build <in> <out>` | 两个路径必填；`out` 以 `.msrt`/`.ir` 结尾则输出单文件 |
 | `-run <dir\|.irp\|.ir\|.msrt>` | 四种目标都可；`.irp` 在内存解包，不落地 |
 | `-pack <folder> <out.irp> [--level=N]` | 压成 zip（vendored i2wC）；两个路径必填 |
 | `dump <dir\|.irp>` | 连类型描述一起打印 |
@@ -1074,7 +1074,7 @@ tail_pad == size - 最后字段结尾
 
 | 场景 | 结果 |
 |---|---|
-| `-build a.jms dir` | 写出 `dir/a.ir` + `classes/*.cls`（`classes=2`） |
+| `-build a.jms dir` | 写出 `dir/a.ir` + `classes/*.cls`（`classes=2 class_files=2`） |
 | `-run dir` / `-run a.ir` / `-run dir.irp` / `-run a.msrt` | 同一结果 543 / 42 |
 | `-pack <folder> <out.irp>` | 956 字节（原始 1950），`PK` 头；重复打包幂等（产物不入包） |
 | 改 `.cls` 的 size 并修 CRC | 拒绝：`size 24 is not align_up(16, 8)` |

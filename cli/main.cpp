@@ -55,7 +55,7 @@ int usage(bool ok) {
     std::ostream& os = ok ? std::cout : std::cerr;
     os << "JMS minimal runtime (interpreting execution framework)\n"
        << "usage:\n"
-       << "  jms -build <in.jms|.msa> [out]         bundle: <out>/<name>.ir + classes/*.cls\n"
+       << "  jms -build <in.jms|.msa> <out>          bundle: <out>/<name>.ir + classes/*.cls\n"
        << "                                          (an out ending in .msrt/.ir is one file)\n"
        << "  jms -run   <dir|.irp|.ir|.msrt> [...]   run a bundle, a packed bundle, or an image\n"
        << "  jms -pack  <folder> <out.irp> [--level=N]  zip a bundle (both paths required)\n"
@@ -153,6 +153,14 @@ int cmd_build(int argc, char** argv) {
             return 1;
         }
     }
+    // Both paths are explicit, for the same reason `-pack` is: a build system
+    // always knows where the artifact goes, and a guessed output location is a
+    // failure it cannot recover from.
+    if (out.empty()) {
+        std::cerr << "error: -build needs two paths: "
+                     "jms -build <input.jms|.msa> <out | out.msrt>\n";
+        return 1;
+    }
     JEnv env;
     std::string cls;
     Program p = (ext == ".jms")
@@ -175,11 +183,11 @@ int cmd_build(int argc, char** argv) {
     const std::string base = fs::path(input).stem().string();
     std::string written;
     size_t class_files = 0;
-    if (!out.empty() && is_single_file_target(out)) {
+    if (is_single_file_target(out)) {
         write_msrt(p, out);
         written = out;
     } else {
-        BundleInfo bi = write_bundle(p, out.empty() ? base : out, base);
+        BundleInfo bi = write_bundle(p, out, base);
         written = bi.ir_path;
         class_files = bi.class_paths.size();
     }
@@ -198,7 +206,10 @@ int cmd_build(int argc, char** argv) {
               << " hooks=" << p.hooks.size()
               << " features=" << (feature_list(p.module.features).empty()
                                       ? "-" : feature_list(p.module.features))
-              << " classes=" << class_files;
+              // `classes` = descriptions the program has; `class_files` = files
+              // actually written (0 when the output is a single .msrt).
+              << " classes=" << p.classes.size()
+              << " class_files=" << class_files;
     if (!p.template_instances.empty()) {
         // The instantiations this module already carries. A linker can hand
         // these bodies over and monomorphise only the unseen bindings.
