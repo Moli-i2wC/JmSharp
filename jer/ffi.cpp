@@ -161,7 +161,112 @@ const BridgeOps kPackedBridge = {
 const BridgeOps* find_bridge_ops(const std::string& abi_name) {
     if (abi_name == "c")     return &kCBridge;
     if (abi_name == "cpack") return &kPackedBridge;
+    // A C++ ABI reuses the C field/value conventions; only SYMBOL resolution
+    // differs, which the cxx slot handles (P8).
+    if (abi_name == "cxx")   return &kCBridge;
     return nullptr;                 // 9.2: unknown ABI has no bridge
+}
+
+// ---- ABI slots (P8) -------------------------------------------------------
+namespace {
+
+// Itanium `_Z<len><name>...` and MSVC `?<name>@@...`: both start with a marker
+// no C symbol has, so "is this mangled" needs no demangler library.
+bool looks_mangled(const std::string& s) {
+    return s.size() > 2 && (s.compare(0, 2, "_Z") == 0 || s[0] == '?');
+}
+
+// Lower a mangled name to the C spelling a library would export for it:
+//   _Z3fooi          -> foo
+//   _ZN3Foo3barEi    -> Foo::bar   (and the caller also tries the last part)
+//   ?foo@@YAHH@Z     -> foo
+std::string lower_mangled(const std::string& s) {
+    std::vector<std::string> parts;
+    size_t i = 0;
+    if (s.compare(0, 2, "_Z") == 0) i = 2;
+    else if (s[0] == '?') { i = 1; }
+    else return {};
+    // Itanium: a sequence of <len><identifier> pairs.
+    while (i < s.size()) {
+        if (std::isdigit(static_cast<unsigned char>(s[i]))) {
+            size_t len = 0;
+            while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])))
+                len = len * 10 + static_cast<size_t>(s[i++] - '0');
+            if (len == 0 || i + len > s.size()) break;
+            parts.push_back(s.substr(i, len));
+            i += len;
+            continue;
+        }
+        if (s.compare(i, 2, "St") == 0) { i += 2; continue; }   // std::
+        break;                                                  // parameter codes
+    }
+    if (s[0] == '?') {                                          // MSVC
+        size_t at = s.find("@@", 1);
+        if (at != std::string::npos && at > 1) return s.substr(1, at - 1);
+        return {};
+    }
+    if (parts.empty()) return {};
+    std::string out;
+    for (size_t k = 0; k < parts.size(); ++k) {
+        if (k) out += "::";
+        out += parts[k];
+    }
+    return out;
+}
+
+bool accepts_any(const std::string&) { return true; }
+bool accepts_mangled(const std::string& s) { return looks_mangled(s); }
+bool accepts_plain(const std::string& s) { return !looks_mangled(s); }
+std::string demangle_mangled(const std::string& s) { return lower_mangled(s); }
+std::string demangle_none(const std::string&) { return {}; }
+
+// Priority order: a specialised slot claims its symbols before the generic C
+// slot. Adding an ABI means adding a row here -- the kernel never changes.
+const AbiSlot kSlots[] = {
+    { "cxx",   30, &kCBridge,    accepts_mangled, demangle_mangled },
+    { "c",     10, &kCBridge,    accepts_plain,   demangle_none    },
+    { "cpack",  5, &kPackedBridge, accepts_any,   demangle_none    },
+};
+
+} // namespace
+
+const AbiSlot* resolve_abi_slot(const std::string& abi_name) {
+    for (const auto& s : kSlots)
+        if (abi_name == s.name) return &s;
+    return nullptr;
+}
+
+std::vector<std::string> abi_slot_names() {
+    std::vector<std::string> v;
+    for (const auto& s : kSlots) v.push_back(s.name);   // already priority order
+    return v;
+}
+
+void* resolve_symbol(void* handle, const std::string& name, std::string* how) {
+    if (!handle) return nullptr;
+    if (void* p = os_dlsym(handle, name)) {
+        if (how) *how = "literal";
+        return p;
+    }
+    // Slot chain: let each slot lower the name and try again. The last
+    // component is tried too, because a C wrapper often exports `bar` for
+    // `_ZN3Foo3barEi`.
+    for (const auto& s : kSlots) {
+        if (!s.accepts || !s.accepts(name)) continue;
+        if (!s.demangle) continue;
+        const std::string lowered = s.demangle(name);
+        if (lowered.empty()) continue;
+        std::vector<std::string> tries{lowered};
+        const size_t sep = lowered.rfind("::");
+        if (sep != std::string::npos) tries.push_back(lowered.substr(sep + 2));
+        for (const auto& t : tries) {
+            if (void* p = os_dlsym(handle, t)) {
+                if (how) *how = std::string(s.name) + ":" + t;
+                return p;
+            }
+        }
+    }
+    return nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -461,10 +566,20 @@ struct FfiRuntime::Impl {
             ci.name      = s.name;
             ci.abi_index = s.abi_index;
             ci.sig       = parse_ffi_signature(s.signature);
-            ci.address   = os_dlsym(abis[ci.abi_index].handle, s.name);
-            if (!ci.address)
-                throw JmsError("FFI symbol not found: " + s.name +
-                               " (ABI " + abis[ci.abi_index].name + ")");
+            // Through the ABI slot chain: the literal name first, then each
+            // slot's C lowering (a mangled C++ name often has an extern "C"
+            // wrapper). An unresolvable symbol reports the slots that were
+            // tried, not just "not found".
+            std::string how;
+            ci.address = resolve_symbol(abis[ci.abi_index].handle, s.name, &how);
+            if (!ci.address) {
+                std::string slots;
+                for (const auto& n : abi_slot_names())
+                    slots += (slots.empty() ? "" : ", ") + n;
+                throw JmsError("FFI symbol not found: " + s.name + " (ABI " +
+                               abis[ci.abi_index].name +
+                               "; tried slots: " + slots + ")");
+            }
             prepare(ci);
             syms.push_back(std::move(ci));
         }

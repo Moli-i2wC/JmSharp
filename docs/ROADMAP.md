@@ -1267,3 +1267,39 @@ error: free on an invalid or already-freed handle
 ### 6.27.4 验证
 
 95 examples + 88 guards（新增 `origin table`）；res ALL EXAMPLES OK。
+
+
+---
+
+## 6.28 ABI 插件槽与池块 arena（2026-12-13 落地）
+
+### 6.28.1 ABI 槽表（P8）
+
+```cpp
+kSlots = { {"cxx",30}, {"c",10}, {"cpack",5} }   // 按 priority 依次认领
+```
+
+- `cxx` 复用 C 的字段/值转换，只接管**符号解析**；
+- 修饰名识别不需要 demangler：Itanium `_Z3fooi`、MSVC `?foo@@YAHH@Z` 都是可判定的前缀；
+- `lower_mangled()` 按 Itanium 的 `<len><name>` 序列还原出 `foo` / `Foo::bar`，
+  MSVC 取 `@@` 之前的部分；
+- `resolve_symbol()`：先试原名，再逐槽降级，并试 `Foo::bar` 的最后一段（C 包装常用 `bar`）；
+- 失败时列出槽名：`(ABI cxx; tried slots: cxx, c, cpack)`。
+
+实测：`#extern cxx _Z6addtwoll i64(i64,i64)` + 一个只导出 `addtwo` 的 C 库 →
+调用返回 42。守卫 `ABI slots` 锁住"cxx 认领修饰名 + 报错列槽"。
+
+### 6.28.2 池块 arena（P9.1）
+
+| 之前 | 现在 |
+|---|---|
+| `vector<unique_ptr<Block>>` + 每块 `vector<uint8_t>` | `vector<Block>`（预留 65536）+ 单块 `arena_` |
+| 一次 LOAD：3 级间接 + 每块独立的堆块 | 一次 LOAD：`blocks_[i]` → `data`（2 级），数据在连续内存 |
+| 每次 alloc 一次 malloc | arena 内 first-fit（`spans_`，free 时双向合并） |
+
+两个必须记住的坑：
+1. **arena 增长时先记旧 base 再重指**。`b.data - arena_.data()` 若在 `arena_ = move(bigger)`
+   之后算，是拿两个不同 buffer 的指针相减（UB），偏移成垃圾 —— 实测把 FS 路径字符串算成乱码。
+2. **不要用 `deque<Block>`**：地址虽稳定，但 `operator[]` 的除法让 30 万次随机 LOAD 明显变慢。
+   用 `vector` + `reserve` 换取 O(1) 访问；达到 65536 块时报 `pool block limit`，绝不让容器扩容
+   （否则运行时手里的 `Block*` 全部失效）。

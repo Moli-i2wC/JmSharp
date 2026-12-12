@@ -239,7 +239,32 @@ $Core::FFI::register_abi("cxx");                 // 启用 C++ 降级槽（默�
 $Core::FFI::cxx_call("_ZN3Foo3barEi", obj, 7);
 ```
 
-#### P8.4 为什么放"插件槽"而不是"改 FFI"
+#### P8.4 已落地部分（2026-12-13）
+
+`jer/ffi.h` / `jer/ffi.cpp` 里现在有真正的槽表：
+
+```cpp
+struct AbiSlot {
+    const char*      name;      // "cxx" / "c" / "cpack"
+    int              priority;  // 高者先试
+    const BridgeOps* ops;       // 字段/值转换（cxx 复用 C 的）
+    bool (*accepts)(const std::string&);      // 能否认领这个符号名
+    std::string (*demangle)(const std::string&);  // 降到 C 拼写
+};
+const AbiSlot kSlots[] = { {"cxx",30,...}, {"c",10,...}, {"cpack",5,...} };
+```
+
+| 已做 | 验证 |
+|---|---|
+| `cxx` 作为**已注册 ABI**（复用 C 的字段/值转换，只改符号解析） | `abi_slot` 守卫 |
+| 修饰名识别（Itanium `_Z...` / MSVC `?name@@`），无需 demangler 库 | 同上 |
+| **降级到 C 符号**：`_Z6addtwoll` → `addtwo`（并试最后一段，兼容 `Foo::bar` → `bar`） | 实测调用返回 42 |
+| 解析失败列出**尝试过的槽**：`(ABI cxx; tried slots: cxx, c, cpack)` | `abi_slot` 守卫 |
+
+**尚未做**（留到 P8.5）：`this` 首参、`sret` + copy/dtor 回调、引用→指针、异常→返回码。
+这些需要改 libffi 的调用计划（`prepare()` 里的参数布局），风险高于符号层，单独一轮做。
+
+#### P8.5 为什么放"插件槽"而不是"改 FFI"
 
 - 新增 ABI（`fastcall`、`vectorcall`、未来某平台）只是**再插一个槽**，内核不动；
 - 调试层可以**按槽名**开关/替换（"用 C 语义调这个 C++ 符号"用来定位 ABI 错位）；

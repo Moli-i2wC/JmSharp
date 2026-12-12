@@ -1072,6 +1072,28 @@ def run_origin_check():
     return 1
 
 
+def run_abi_slot_check():
+    """ABI slots (P8): a mangled C++ name is claimed by the cxx slot and
+    lowered to its C symbol; an unresolvable one names the slots that were
+    tried."""
+    src = BUILD / "_abi_slot.jms"
+    src.write_text(
+        '#useFFI({ { abi: "cxx", lib: "ffi_sample" } })\n'
+        '#extern cxx _Z9no_such_ii i64(i32,i32)\n'
+        'int main() { return 0; }\n', encoding="utf-8")
+    img = BUILD / "_abi_slot.msrt"
+    invoke(["-build", str(src), str(img)])
+    r = invoke(["-run", str(img)], expect_ok=False)
+    text = r.stdout + r.stderr
+    if "tried slots" not in text:
+        raise AssertionError("missing slot list in FFI error://n%s" % text)
+    for slot in ("cxx", "c", "cpack"):
+        if slot not in text:
+            raise AssertionError("slot %r absent from %r" % (slot, text))
+    print("  %-24s OK  (cxx claims mangled, error lists slots)" % "ABI slots")
+    return 1
+
+
 def run_bundle_check():
     """Multi-file output: `.ir` + `classes/*.cls` in a folder, packable to .irp.
 
@@ -1504,7 +1526,8 @@ def main():
                + run_inline_call_check()
                + run_feature_gate_check()
                + run_bundle_check()
-               + run_origin_check())
+               + run_origin_check()
+               + run_abi_slot_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

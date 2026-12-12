@@ -111,6 +111,30 @@ struct BridgeOps {
 
 const BridgeOps* find_bridge_ops(const std::string& abi_name);
 
+// ---------------------------------------------------------------------------
+// ABI SLOTS (docs/FIXPLAN.md P8): the plugin layer's insert points.
+// The kernel never names a concrete ABI; it asks the slot table. Slots are
+// tried in DESCENDING priority, so a specialised ABI (C++ mangling) can claim
+// a symbol before the generic C slot sees it.
+// ---------------------------------------------------------------------------
+struct AbiSlot {
+    const char*       name;      // "cxx" / "c" / "cpack"
+    int               priority;  // higher = tried first
+    const BridgeOps*  ops;       // nullptr = pure symbol adapter
+    // Can this slot claim this SYMBOL NAME? (mangled C++ name, plain C name…)
+    bool (*accepts)(const std::string& symbol);
+    // Lower the symbol to a C-ABI spelling for dlsym; "" = cannot lower.
+    std::string (*demangle)(const std::string& symbol);
+};
+
+// Slot for a declared ABI name ("c" / "cpack" / "cxx"); nullptr if unknown.
+const AbiSlot* resolve_abi_slot(const std::string& abi_name);
+// Registered slot names, priority order (for diagnostics).
+std::vector<std::string> abi_slot_names();
+// Symbol lookup through the slot chain: the literal name first, then each
+// slot's C lowering. `how` receives "literal" or "<slot>:<lowered>".
+void* resolve_symbol(void* handle, const std::string& name, std::string* how);
+
 struct AbiBridge {
     std::string      name;
     std::string      lib_name;
