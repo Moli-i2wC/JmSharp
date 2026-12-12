@@ -1271,10 +1271,19 @@ private:
             s->else_body = parse_block();
             return s;
         }
-        // `again;` -- rerun the try body (only valid inside catch).
-        if (at(Tok::Ident) && cur().text == "again" && peek().kind == Tok::Semi) {
+        // `again;` / `again(wundo);` -- rerun the try body (only valid
+        // inside catch). `wundo` also rolls back field/element writes made in
+        // the try body (allocation rollback is always on).
+        if (at(Tok::Ident) && cur().text == "again" &&
+            (peek().kind == Tok::Semi || peek().kind == Tok::LParen)) {
             take();
             auto s = ms(StmtKind::Again, line);
+            if (eat(Tok::LParen)) {
+                const Token& k = expect(Tok::Ident, "'wundo' after 'again('");
+                if (k.text != "wundo") fail("'again(' takes only 'wundo'");
+                s->wundo = true;
+                expect(Tok::RParen, "')' after again(wundo)");
+            }
             expect(Tok::Semi, "';' after again");
             return s;
         }

@@ -1,0 +1,16 @@
+// EXPECT 7
+// `again;` 只回滚分配；`again(wundo);` 连**写入**一起回滚。
+// 这里把字段改坏再重试，wundo 必须把它恢复成 7。
+class Box { int v; }
+int main() {
+    Box b = new Box(7);
+    int tries = 0;
+    try {
+        tries = tries + 1;
+        if (tries == 1) { b.v = 999; fail(1); }   // 只有第一次改坏
+    } catch (e) {
+        if (tries == 1) { again(wundo); }
+        break;
+    }
+    return b.v;                                    // 7
+}

@@ -148,6 +148,7 @@ public:
         double   cold = 0.0;             // 0 hot .. 100 cold
         uint8_t  htype = HT_RAW;         // HandleType of the block
         uint8_t  hclass = 0;             // class id when htype == HT_OBJ
+        uint32_t alloc_depth = 0;        // frame depth at allocation (try rollback)
     };
     // Strategy parameters for demotion (initial estimates; calibrate later).
     struct Hint { double k_access = 1000.0, k_idle = 3600000.0,
@@ -160,7 +161,8 @@ public:
     int64_t alloc_ex(uint32_t size, bool frag);    // `new` form
     // Typed allocation: the returned handle carries `type` (and `cls` for
     // objects), so the caller gets a self-describing handle.
-    int64_t alloc_typed(uint8_t type, uint8_t cls, uint32_t size, bool frag);
+    int64_t alloc_typed(uint8_t type, uint8_t cls, uint32_t size, bool frag,
+                       uint32_t depth = 0);
     void    free(int64_t handle);
     Block*  get(int64_t handle);                   // transparent load
     // Like get(), but verifies the handle's type tag. `why` receives the kind
@@ -183,6 +185,11 @@ public:
     size_t  live_count() const;
     size_t  watermark() const { return blocks_.size(); }
     void    rollback_to(size_t wm);   // `again`: free everything after wm
+    // `again`: free every block allocated at frame depth >= `depth`. This is
+    // the ownership-correct rollback (docs/SUSPECTS C6): a block allocated in
+    // a callee still belongs to the try frame chain, but one allocated BEFORE
+    // the try and merely reused inside it is left alone.
+    void    rollback_to_depth(uint32_t depth);
 
     // ---- $Core::GC: cold demotion, never reclamation ----
     bool track(int64_t handle);      void untrack(int64_t handle);
@@ -202,7 +209,8 @@ public:
 
 private:
     bool alloc_ram(uint32_t size, bool frag, int64_t& out_handle,
-                  uint8_t type = HT_RAW, uint8_t cls = 0);
+                  uint8_t type = HT_RAW, uint8_t cls = 0,
+                  uint32_t depth = 0);
     Block* get_by_index(uint64_t idx);
     static uint64_t now_ms();
     std::vector<std::unique_ptr<Block>>                blocks_;  // 1-based
@@ -336,9 +344,19 @@ private:
         uint32_t catch_pc = 0;
         uint32_t try_pc   = 0;     // first instruction of the body
         size_t   watermark = 0;    // allocation count at TRY_BEGIN
+        uint32_t try_depth = 0;     // frame depth at TRY_BEGIN (ownership rollback)
         uint8_t  code_slot = 0;    // frame slot that receives the error code
         bool     caught = false;
         int64_t  last_code = 0;
+        // `again` retry bound: an unproductive retry loop (no allocation, no
+        // progress) must terminate, and the only fallback that makes sense is
+        // the catch block's `break` path with an error code (docs/SUSPECTS C3).
+        uint32_t retries = 0;
+        // Write-undo log: every STORE inside a wundo-enabled try records its
+        // previous value here, so `again(wundo)` can restore it.
+        bool     wundo = false;
+        struct Undo { uint64_t index; size_t off; int64_t old; };
+        std::vector<Undo> undos;
     };
     struct Frame {
         uint32_t func_index = 0;

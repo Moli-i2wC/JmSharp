@@ -474,6 +474,19 @@ private:
     std::vector<std::pair<size_t, size_t>> loops_;  // (continue, break) labels
     // Active try blocks: exit label + the loop depth they were opened at, so
     // `break` inside a catch exits the try instead of an outer loop.
+    // Does this statement (or anything nested) contain `again(wundo)`? A try
+    // that does must turn on write-logging from TRY_BEGIN, so the runtime can
+    // undo field/element writes on that retry.
+    static bool contains_wundo(const std::vector<StmtPtr>& body) {
+        for (const auto& st : body) {
+            if (!st) continue;
+            if (st->kind == StmtKind::Again && st->wundo) return true;
+            if (!st->body.empty() && contains_wundo(st->body)) return true;
+            if (!st->else_body.empty() && contains_wundo(st->else_body)) return true;
+        }
+        return false;
+    }
+
     struct TryCtx { size_t exit_label; size_t loop_depth; };
     std::vector<TryCtx> tries_;
     std::vector<Fixup>  fixups_;
@@ -3367,7 +3380,15 @@ private:
                 ev.frame = true;
                 ev.slot  = slots(1);
                 vars_[s.name] = ev;
-                emit(make_inst(IR_TRY_BEGIN, 0, static_cast<int64_t>(ev.slot), 0, 0));
+                auto tb = make_inst(IR_TRY_BEGIN, 0,
+                                    static_cast<int64_t>(ev.slot), 0, 0);
+                // flags bit0 = write-undo is requested somewhere in the body.
+                // `again` lives in the CATCH body, so the scan must cover
+                // both halves: the try body can nest further tries whose catch
+                // blocks retry with undo.
+                tb.flags = (contains_wundo(s.body) || contains_wundo(s.else_body))
+                               ? 1 : 0;
+                emit(tb);
                 // The catch address is an imm field patched like a jump target:
                 // labels are ids until `mark`, never absolute PCs.
                 fixups_.push_back({here() - 1, l_catch});
@@ -3382,9 +3403,12 @@ private:
                 mark(l_exit);
                 break;
             }
-            case StmtKind::Again:
-                emit(make_inst(IR_AGAIN, 0, 0, 0, 0));
+            case StmtKind::Again: {
+                auto a = make_inst(IR_AGAIN, 0, 0, 0, 0);
+                a.flags = s.wundo ? 1 : 0;   // bit0 = write-undo
+                emit(a);
                 break;
+            }
             case StmtKind::Switch: {
                 // The subject is evaluated once; each case is a compare and a
                 // branch, so a switch costs the same as a chain of ifs with no

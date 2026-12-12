@@ -158,6 +158,7 @@ struct Stmt {
     std::vector<StmtPtr> body;        // If-then / While body
     std::vector<StmtPtr> else_body;   // If-else
     bool     load_on = true;          // ChangeLoad: $load / $unload
+    bool     wundo = false;           // Again: `again(wundo)` also undoes writes
     // `int[3] pos = {1,2,3};` -- fixed-length array with an initialiser list.
     // array_len == 0 means a plain scalar declaration.
     int64_t  array_len = 0;

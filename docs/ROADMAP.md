@@ -1180,3 +1180,45 @@ $ jms -run build/litcache.msrt   # 1000 次循环，块数稳定，result=0
 
 `ExprKind::ArrayLit`：`{...}` 在实参位置解析，codegen 分配 `HT_INT` 块、逐元素
 `coerce` 成 int64 存储。`sum({1,2,3,4})` → `result=10`。
+
+---
+
+## 6.26 try/again：重试上限与写入回滚（2026-12-12 落地）
+
+> 修 SUSPECTS C3 / C5 / C6。
+
+### 6.26.1 `again` 上限（C3）
+
+`Handler::retries` 计数，超过 **64** 次后退化为 `break`：catch 体结束、错误码写成
+`ERR_SYSTEM`、`err_kind(e) == $Core::err::step()`。原因：空转重试烧光步数预算后
+是不可捕获终止，比"回一个错误码"更糟。
+
+### 6.26.2 `again(wundo)`（C5）
+
+```jms
+try { risky(); } catch (e) { again(wundo); }   // 连写入一起回滚
+try { risky(); } catch (e) { again; }          // 只回滚分配（默认）
+```
+
+- 编译期：`contains_wundo()` 扫 try 体**和 catch 体**，命中则 `IR_TRY_BEGIN.flags |= 1`
+  （`again` 写在 catch 里，只扫 try 体会漏 —— 实测踩过）；
+- 运行期：write-logging 的 try 中，每次 `IR_STORE` 先记 `{块索引, 偏移, 旧值}`；
+- `again(wundo)`：先按水位释放分配，再回放日志。被释放的块没有存活字节，跳过。
+
+### 6.26.3 回滚判据回到块数水位（C6）
+
+| 判据 | 结果 |
+|---|---|
+| 块数水位 `watermark` | ✅ 只释放 TRY_BEGIN 之后分配的块 |
+| 帧深度 `try_depth` | ❌ try 体与 try 前的代码**同帧**，深度无法区分，会误释放 try 上方刚 `new` 的对象 |
+
+实测：用帧深度时 `Box b = new Box(7); try { ... }` 里的 `b` 被 `again` 释放，随后
+`LOAD on invalid pool handle`。已回退到水位。
+
+**仍未解决**：try 内分配、被 `return` 带出的句柄会被释放。彻底解决要编译期逃逸分析
+（逃逸的句柄自动 `pin`），列入 P4 剩余项。
+
+### 6.26.4 验证
+
+`examples/lang_wundo.jms`（EXPECT 7）：第一次失败把 `b.v` 改成 999，`again(wundo)`
+后必须读回 7。94 examples + 87 guards 全绿。

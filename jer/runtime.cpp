@@ -1068,7 +1068,7 @@ uint64_t MemoryPool::now_ms() {
 }
 
 bool MemoryPool::alloc_ram(uint32_t size, bool frag, int64_t& out_handle,
-                          uint8_t type, uint8_t cls) {
+                          uint8_t type, uint8_t cls, uint32_t depth) {
     if (size == 0 || size > (1u << 24)) return false;
     if (ram_used_ + size > ram_cap_) return false;
     auto b = std::make_unique<Block>();
@@ -1078,6 +1078,7 @@ bool MemoryPool::alloc_ram(uint32_t size, bool frag, int64_t& out_handle,
     b->size   = size;
     b->htype  = type;
     b->hclass = cls;
+    b->alloc_depth = depth;
     b->last_access_ms = now_ms();
     b->cold   = 0.0;
     ram_used_ += size;
@@ -1088,9 +1089,9 @@ bool MemoryPool::alloc_ram(uint32_t size, bool frag, int64_t& out_handle,
 }
 
 int64_t MemoryPool::alloc_typed(uint8_t type, uint8_t cls, uint32_t size,
-                                bool frag) {
+                                bool frag, uint32_t depth) {
     int64_t h = 0;
-    if (!alloc_ram(size, frag, h, type, cls))
+    if (!alloc_ram(size, frag, h, type, cls, depth))
         fk(EK_POOL, "pool exhausted: cannot allocate " + std::to_string(size) +
                        " bytes in RAM");
     return h;
@@ -1188,7 +1189,17 @@ bool MemoryPool::exposes_raw_ptr(int64_t handle) const {
 void MemoryPool::rollback_to(size_t wm) {
     // Allocation-only rollback (writing is NOT undone; that needs try(wundo)).
     for (size_t i = wm; i < blocks_.size(); ++i)
-        if (blocks_[i]) free(static_cast<int64_t>(i) + 1);
+        if (blocks_[i]) free(make_handle(blocks_[i]->htype, blocks_[i]->hclass,
+                                         i + 1));
+}
+
+void MemoryPool::rollback_to_depth(uint32_t depth) {
+    // Ownership-correct rollback: only blocks allocated AT OR BELOW this frame
+    // depth are released (i.e. inside the try body and its callees). A block
+    // that predates the try survives, however much the try reused it.
+    for (size_t i = 0; i < blocks_.size(); ++i)
+        if (blocks_[i] && blocks_[i]->alloc_depth >= depth)
+            free(make_handle(blocks_[i]->htype, blocks_[i]->hclass, i + 1));
 }
 size_t MemoryPool::live_count() const {
     size_t n = 0;
@@ -1601,6 +1612,17 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 }
                 if (off + sizeof(int64_t) > b->bytes.size())
                     fk(EK_RANGE, "STORE out of bounds");
+                // Write-undo: before clobbering the slot, remember its old
+                // value in the nearest write-logging try, so `again(wundo)`
+                // can put it back.
+                if (!f.handlers.empty() && f.handlers.back().wundo) {
+                    Handler::Undo u;
+                    u.index = handle_index(
+                        static_cast<uint64_t>(slot_val(f, in.src1)));
+                    u.off = off;
+                    std::memcpy(&u.old, b->bytes.data() + off, sizeof(int64_t));
+                    f.handlers.back().undos.push_back(u);
+                }
                 // Static STORE (and all .msa images) keep the value in src2;
                 // a dynamic offset moves it to dst so src2 can hold the offset.
                 int64_t v = slot_val(f, in.imm < 0 ? in.dst : in.src2);
@@ -1711,7 +1733,9 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 h.catch_pc  = static_cast<uint32_t>(in.imm);
                 h.try_pc    = f.pc + 1;
                 h.watermark = pool_.watermark();
+                h.try_depth = static_cast<uint32_t>(frames_.size());
                 h.code_slot = static_cast<uint8_t>(in.src1);
+                h.wundo     = (in.flags & 1) != 0;   // body has again(wundo)
                 f.handlers.push_back(h);
                 break;
             }
@@ -1732,8 +1756,42 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 if (f.handlers.empty() || !f.handlers.back().caught)
                     fk(EK_INTERNAL, "'again' outside a catch block");
                 Handler& h = f.handlers.back();
-                // Only allocations are rolled back; writes stay (docs: §6.16.3).
+                // A retry loop with no progress must terminate: after
+                // AGAIN_RETRY_LIMIT attempts, `again` behaves like `break` and
+                // the catch block exits with a step error (docs/SUSPECTS C3).
+                if (++h.retries > 64) {
+                    h.caught = false;
+                    h.last_code = ERR_SYSTEM;
+                    err_kind_ = EK_STEP;
+                    if (h.code_slot < f.slots.size())
+                        f.slots[h.code_slot] = ERR_SYSTEM;
+                    f.handlers.pop_back();
+                    break;                     // fall through past the try
+                }
+                // Allocations made after TRY_BEGIN are freed. The watermark
+                // (a block COUNT) is what tells "inside the body" from
+                // "before the try" -- frame depth cannot, because the body and
+                // the code above it share one frame (freed a `new` placed just
+                // above the try when this used depth).
+                //
+                // KNOWN LIMIT (docs/FIXPLAN.md P4): a handle allocated inside
+                // the body and RETURNED out of it is still freed; closing that
+                // needs compile-time escape analysis (auto-pin), not done yet.
                 pool_.rollback_to(h.watermark);
+                // `again(wundo)` also restores every write logged during the
+                // body. Blocks freed just above have no live bytes to restore,
+                // so only survivors are touched -- which is exactly right.
+                if (in.flags & 1) {
+                    for (const auto& u : h.undos) {
+                        MemoryPool::Block* ub =
+                            pool_.get(make_handle(HT_RAW, 0, u.index));
+                        if (!ub) continue;         // freed: nothing to undo
+                        if (u.off + sizeof(int64_t) <= ub->bytes.size())
+                            std::memcpy(ub->bytes.data() + u.off, &u.old,
+                                        sizeof(int64_t));
+                    }
+                }
+                h.undos.clear();
                 h.caught = false;
                 jump(h.try_pc);
                 advance = false;
@@ -1864,7 +1922,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                                    std::to_string(bytes));
                 slot_ref(f, in.dst) = pool_.alloc_typed(
                     htype ? htype : HT_RAW, 0, static_cast<uint32_t>(bytes),
-                    form != 0);
+                    form != 0, static_cast<uint32_t>(frames_.size()));
                 break;
             }
             case IR_POOL_FREE:
