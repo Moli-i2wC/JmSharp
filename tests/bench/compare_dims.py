@@ -118,9 +118,13 @@ def main():
         sys.stdout.write("\n")
 
     min_cal = min(r["cal"] for r in rounds)
-    print("\nnormalised to the fastest calibration (%.3f ms):" % min_cal)
+    print("\nper-round ratio (C and JMS measured in the SAME round):")
 
-    best = {k: None for k in CASES}
+    # Per-round ratios, then the MINIMUM ratio. Why not "min of each side":
+    # if one side is disturbed 2x in some round, taking each side's own minimum
+    # compares two different moments. A ratio inside one round shares the load,
+    # and the smallest such ratio is the cleanest observation of the pair.
+    ratios = {k: [] for k in CASES}
     for i, r in enumerate(rounds):
         load = r["cal"] / min_cal
         mark = "!" if load > 1.35 else " "
@@ -131,22 +135,27 @@ def main():
             if c is None or j is None:
                 line += "   %s n/a" % name
                 continue
-            nc, nj = c * min_cal / r["cal"], j * min_cal / r["cal"]
-            if best[name] is None or nj < best[name][1]:
-                best[name] = (nc, nj, eng)
-            line += "   %s %5.1f%%" % (name, 100.0 * nc / nj)
+            # Normalising both sides by the same factor cannot change their
+            # ratio; the calibration is kept only to flag disturbed rounds.
+            ratios[name].append((100.0 * c / j, c, j, eng))
+            line += "   %s %5.1f%%" % (name, 100.0 * c / j)
         print(line)
 
-    print("\nbest (min normalised JMS):")
-    print("  %-8s %10s %10s %8s" % ("case", "C ms", "JMS ms", "JMS/C"))
+    print("\nbest (min per-round ratio):")
+    print("  %-8s %10s %10s %8s %8s" % ("case", "C ms", "JMS ms", "JMS/C", "median"))
     for name in CASES:
-        b = best[name]
-        if b is None:
-            print("  %-8s %10s %10s %8s" % (name, "-", "n/a", "-"))
+        rs = ratios[name]
+        if not rs:
+            print("  %-8s %10s %10s %8s %8s" % (name, "-", "n/a", "-", "-"))
             continue
-        print("  %-8s %10.3f %10.3f %7.1f%%" % (name, b[0], b[1], 100.0 * b[0] / b[1]))
-    print("\nnote: '!' marks a round pulled by background load (normalised, but "
-          "a clean run is better); n/a = outside the native subset.")
+        pct, c, j, eng = min(rs, key=lambda t: t[0])
+        med = sorted(t[0] for t in rs)[len(rs) // 2]
+        print("  %-8s %10.3f %10.3f %7.1f%% %7.1f%%  (%s)" %
+              (name, c, j, pct, med, eng))
+    print("\nnote: '!' marks a round pulled by background load; n/a = outside "
+          "the native subset. `median` shows the spread: a wide gap between it "
+          "and the best means the case is load-sensitive (arith, which carries "
+          "a 20-40 cycle IDIV, is the usual one).")
     return 0
 
 
