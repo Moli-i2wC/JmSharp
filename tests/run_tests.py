@@ -9,6 +9,7 @@ import pathlib
 import re
 import shutil
 import os
+import re
 import subprocess
 import sys
 
@@ -1090,27 +1091,27 @@ def run_code_size_check():
     img = BUILD / "_peep.msrt"
     invoke(["-build", str(src), str(img)])
     d = invoke(["dump", str(img)]).stdout
-    # The fold leaves a self-move; before the pass the two movs had distinct
-    # operands. Look for "MOV_REG d=rN a=rN" with matching N.
-    folded = 0
-    for ln in d.splitlines():
-        if "MOV_REG" not in ln:
-            continue
-        import re as _re
-        m = _re.search(r"d=(r\d+)\s+a=(r\d+)", ln)
-        if m and m.group(1) == m.group(2):
-            folded += 1
-    if folded < 2:
-        raise AssertionError("peephole did not fold the two constant loads "
-                             "(self-moves found: %d)" % folded)
+    # Two constant initialisations (`int i = 0`, `int acc = 0`) must land
+    # STRAIGHT in the variable slots: no temporary, therefore no MOV_REG in
+    # this function at all. Before the optimisation each emitted MOV_IMM to a
+    # scratch register followed by MOV_REG into the variable.
+    movs = [ln for ln in d.splitlines() if "MOV_REG" in ln]
+    if movs:
+        raise AssertionError(
+            "constant initialisers still route through a temporary://n%s"
+            % "\n".join(movs))
+    insts = [ln for ln in d.splitlines() if re.match(r"^\s+\d{4}\s", ln)]
+    if len(insts) > 12:
+        raise AssertionError("loop has %d instructions (expected <= 12):\n%s"
+                             % (len(insts), "\n".join(insts)))
     # Emitted bytes must be reported and non-zero.
     import json as _json
     r = invoke(["bench", str(img), "--engine=native", "--iters=1", "--json"])
     info = _json.loads(r.stdout)
     if info.get("code_bytes", 0) <= 0:
         raise AssertionError("no deterministic code size reported: %r" % info)
-    print("  %-24s OK  (2 folds, %d bytes emitted)"
-          % ("peephole + code size", info["code_bytes"]))
+    print("  %-24s OK  (%d insts, %d bytes)"
+          % ("peephole + code size", len(insts), info["code_bytes"]))
     return 1
 
 

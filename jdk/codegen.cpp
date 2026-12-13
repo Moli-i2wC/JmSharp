@@ -1036,6 +1036,22 @@ private:
         return vi;
     }
     // Assign to a local: a register slot takes a MOV; a frame slot a SPILL.
+    // Which opcodes "just produced" their destination, i.e. the instruction is
+    // the definition of v.reg and can be re-targeted at the variable slot. A
+    // call, a LOAD or anything with side effects is excluded: re-targeting it
+    // would move the side effect's destination, not a copy.
+    static bool retargetable(uint8_t op) {
+        switch (op) {
+            case IR_MOV_IMM: case IR_MOV_IMM64:
+            case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
+            case IR_NEG: case IR_AND: case IR_OR: case IR_XOR: case IR_NOT:
+            case IR_SHL: case IR_SHR: case IR_CMP: case IR_ICMP:
+            case IR_RELOAD: case IR_MOV_REG:
+                return true;
+            default:
+                return false;
+        }
+    }
     void store_var(const VarInfo& vi, Val v, size_t line) {
         if (vi.frame) {
             emit(make_inst(IR_SPILL, 0, R(v.reg), 0, vi.slot));
@@ -1043,8 +1059,22 @@ private:
                 emit(make_inst(IR_SPILL, 0, R(v.reg + 1), 0, vi.slot + 1));
             return;
         }
-        if (v.reg != static_cast<int>(vi.slot))
+        if (v.reg != static_cast<int>(vi.slot)) {
+            // `int i = 0` used to emit MOV_IMM r0,0 then MOV_REG r14,r0. When
+            // the value was just computed into a temporary, pointing that
+            // instruction at the variable slot removes the copy -- and because
+            // no label has been marked yet, nothing has to be relocated.
+            if (!fn_->insts.empty() && vi.type != JType::Full) {
+                IRInst& last = fn_->insts.back();
+                if (last.dst == static_cast<uint8_t>(R(v.reg)) &&
+                    reg_index(last.dst) == reg_index(R(v.reg)) &&
+                    retargetable(last.opcode)) {
+                    last.dst = static_cast<uint8_t>(R(vi.slot));
+                    return;
+                }
+            }
             emit(make_inst(IR_MOV_REG, R(vi.slot), R(v.reg), 0, 0));
+        }
         if (vi.type == JType::Full && v.reg + 1 != static_cast<int>(vi.slot + 1))
             emit(make_inst(IR_MOV_REG, R(vi.slot + 1), R(v.reg + 1), 0, 0));
         (void)line;
