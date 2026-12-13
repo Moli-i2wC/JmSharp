@@ -94,7 +94,7 @@ public:
     // emitter can never be served to a newer one.
     // r11: IR_TABLE_JUMP lowers to an indirect jump in the GPR strategy
     // (table entries are base-relative offsets, so no runtime address needed).
-    static const char* revision() { return "r12"; }
+    static const char* revision() { return "r13"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never

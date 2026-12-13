@@ -1384,14 +1384,18 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 e.b(0x90);
                 break;
             case IR_TABLE_JUMP: {
-                // Dense dispatch as a compare chain over the image's table.
+                // Dense dispatch as an INDIRECT JUMP. Table entries hold
+                // "target - table_base"; both are translation-time offsets, so
+                // no runtime code address is ever needed.
                 //
-                // The indirect-jump form (lea base / mov entry / add / jmp)
-                // produced WRONG results in the 7-arm test: template 50183,
-                // native 53191, same image. Rather than ship a wrong fast path,
-                // this stays equivalent to the old if/else chain until the
-                // encoding is debugged; the table itself already wins on the
-                // template track and shrinks the IR (insts 70 -> 50).
+                //   cmp  r10, count
+                //   jae  default
+                //   lea  r11, [rip+table]      r11 = absolute table address
+                //   mov  r10, [r11+r10*8]      r10 = target - table_base
+                //   add  r11, r10              r11 = absolute target
+                //   jmp  r11
+                //
+                // r10/r11 are the scratch pair, so no program slot is touched.
                 const size_t toff = static_cast<size_t>(in.imm);
                 auto rd32 = [&](size_t o) -> uint32_t {
                     if (o + 4 > m.data.size()) return 0;
@@ -1404,22 +1408,36 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 const uint32_t count = rd32(toff);
                 const uint32_t deflt = rd32(toff + 4);
                 const uint8_t idx = gpr_operand(e, p_, in.src1, GPR_TMP1);
-                for (uint32_t k = 0; k < count; ++k) {
-                    const uint32_t t = rd32(toff + 8 + static_cast<size_t>(k) * 4);
-                    if (k <= 127) {
-                        gpr_cmp_imm8(e, idx, static_cast<int8_t>(k));
-                    } else {
-                        e.b(rex_r(idx)); e.b(0x81);
-                        e.b(static_cast<uint8_t>(0xF8 | (idx & 7)));
-                        e.i32(static_cast<int32_t>(k));
-                    }
-                    e.seq({0x0F, 0x84});
-                    fixups.push_back({e.here(), t});
-                    e.i32(0);
+                if (idx != GPR_TMP1) gpr_mov(e, GPR_TMP1, idx);
+                if (count <= 127) {
+                    gpr_cmp_imm8(e, GPR_TMP1, static_cast<int8_t>(count));
+                } else {
+                    e.b(rex_r(GPR_TMP1)); e.b(0x81);
+                    e.b(static_cast<uint8_t>(0xF8 | (GPR_TMP1 & 7)));
+                    e.i32(static_cast<int32_t>(count));
                 }
-                e.b(0xE9);
+                e.seq({0x0F, 0x83});                       // jae default
                 fixups.push_back({e.here(), deflt});
                 e.i32(0);
+                e.seq({0x4C, 0x8D, 0x1D});                 // lea r11, [rip+d32]
+                const size_t lea_disp = e.here();
+                e.i32(0);
+                // REX must carry X=1 as well as R/B: without it the SIB index
+                // field (010) means rdx, not r10 -- that single missing bit is
+                // what made the first indirect-jump attempt return 53191
+                // instead of 50183. Found with `jms disasm`.
+                e.seq({0x4F, 0x8B, 0x14, 0xD3});            // mov r10, [r11+r10*8]
+                e.seq({0x4D, 0x01, 0xD3});                 // add r11, r10
+                e.seq({0x41, 0xFF, 0xE3});                 // jmp r11
+                const size_t base_off = e.here();
+                for (uint32_t k = 0; k < count; ++k)
+                    for (int b = 0; b < 8; ++b) e.b(0);
+                table_lea_fixups.push_back({lea_disp, base_off});
+                for (uint32_t k = 0; k < count; ++k) {
+                    const uint32_t t = rd32(toff + 8 + static_cast<size_t>(k) * 4);
+                    table_fixups.push_back({base_off + static_cast<size_t>(k) * 8,
+                                            base_off, t});
+                }
                 break;
             }
             default:

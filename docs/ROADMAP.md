@@ -1398,3 +1398,57 @@ if (r == 0) A else if (r == 1) B ... else Z     // 8 路
 **踩的坑**：`translate_gpr` 与 `translate_frame` 是两份独立的发射 switch，
 只给其中一份加 `case` 时，函数会落到 `default: if (!needs_service(...)) return nullptr`
 → 整函数 `TRACK_UNRESOLVED`，native 静默回落模板。
+
+
+---
+
+## 6.32 反汇编器与间接跳转：一个 bit 的代价（2026-12-13）
+
+### 6.32.1 为什么先做工具
+
+第一次实现 native 间接跳转时，结果从 50183 变成 53191，**根因无法定位**——手写编码器出错，
+光看代码看不出来，只能猜。于是先做 `jms disasm`。
+
+### 6.32.2 工具本身也有 bug
+
+`mem_operand` 里写了 `sib = true`（本意是"有 SIB"的标志），把 SIB **字节**覆写成 1，
+于是所有 SIB 寻址都打印成 `[r9+rax]`。这就是为什么工具也要自带守卫。
+
+### 6.32.3 一个 bit
+
+修好工具后，一行输出就定位了问题：
+
+```
+0000a4  4d 8b 14 d3    mov r10, [r11+rdx*8]      ← 索引是 rdx，不是 r10
+```
+
+`0x4D` = `0100 1101`：W=1, R=1, **X=0**, B=1。SIB.index 字段 `010` 在 X=0 时表示 `rdx`；
+要 `r10` 必须 `X=1`，即 **`0x4F`**。一个 bit。
+
+改正后 `mov r10, [r11+r10*8]`，`template` 与 `native` 都是 50183。
+
+### 6.32.4 间接跳转的形状
+
+```
+cmp r10, count
+jae default
+lea r11, [rip+table]      r11 = 表绝对地址
+mov r10, [r11+r10*8]      r10 = target - table_base
+add r11, r10              r11 = 目标绝对地址
+jmp r11
+```
+
+表项存 **`target - table_base`**：两者都是翻译期常量，所以**不需要任何运行时地址**，
+也不需要在 mmap 之后回填。`r10/r11` 是 scratch 对，不触碰任何程序槽。
+
+### 6.32.5 但 branch 依然是 5.8%，原因换了地方
+
+用同一个工具看 branch 的循环体，发现 `% 8` 的差距：
+
+| | `seed % 8` |
+|---|---|
+| JMS | `cqo` + `idiv r11`（20–40 周期） |
+| C（GCC） | `shr` + `lea` + `and` + `sub`（4 条纯 ALU，带负数修正） |
+
+`fast_ok` 的条件 `(imm & (imm-1)) != 0` **显式排除了 2 的幂**，所以 `% 8` 一直在跑 IDIV。
+GCC 的序列值得照抄（对 `x % 2^k`，`q = (x + ((x>>63)&(d-1))) & (d-1)` 再减回 bias）。
