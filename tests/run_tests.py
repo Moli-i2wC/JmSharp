@@ -1149,6 +1149,34 @@ def run_pow2_div_check():
     return 1
 
 
+def run_mod_magic_check():
+    """MOD by a large constant must use the magic sequence, not IDIV.
+
+    `fast_ok` used to accept only IR_DIV, so `% 2147483647` ran a hardware
+    IDIV (~20ns/iter). Fix: accept IR_MOD and compute r = a - q*d after the
+    magic quotient; expand magic search to sh<=63 for divisors near 2^k.
+    """
+    src = BUILD / "_modmagic.jms"
+    src.write_text("int main(){int i=0;int a=0;while(i<200000){"
+                   "a=a+(i%2147483647);i=i+1;}return a%65536;}\n", encoding="utf-8")
+    img = BUILD / "_modmagic.msrt"
+    invoke(["-build", str(src), str(img)])
+    outs = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(img), "--engine=" + eng, "--iters=1",
+                    "--max-steps=100000000", "--json"])
+        outs.append(json.loads(r.stdout)["result"])
+    if outs[0] != outs[1]:
+        raise AssertionError("MOD magic engines disagree: %r" % outs)
+    # Native must not fall back to IDIV on the hot path. The listing contains
+    # one IDIV in the (untaken) slow path, so check the magic multiply exists.
+    d = invoke(["disasm", str(img)]).stdout
+    if "imul" not in d or "shr" not in d:
+        raise AssertionError("magic sequence missing from native listing")
+    print("  %-24s OK  (result %d, magic present)" % ("mod magic", outs[0]))
+    return 1
+
+
 def run_superalloc_check():
     """SuperAllocator job 1: CFG-based frame-slot colouring.
 
@@ -1759,7 +1787,8 @@ def main():
                + run_table_jump_check()
                + run_disasm_check()
                + run_pow2_div_check()
-               + run_superalloc_check())
+               + run_superalloc_check()
+               + run_mod_magic_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

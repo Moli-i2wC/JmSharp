@@ -585,15 +585,20 @@ bool Translator::supports_opcode(uint8_t op) {
 // full 64-bit domain stays correct.
 static bool div_magic(int64_t c, uint64_t* out_m, int* out_sh) {
     if (c <= 1) return false;
-    for (int sh = 32; sh <= 40; ++sh) {
+    // Search up to sh=63: divisors near a power of two (e.g. 2^31-1, the LCG
+    // modulus in branch/sparse) need a LARGE magic (~2^30) and shift ~61.
+    // The old cap sh<=40 made every such divisor fall back to IDIV (~40 cycles).
+    for (int sh = 32; sh <= 63; ++sh) {
         const uint64_t m = (1ULL << sh) / static_cast<uint64_t>(c) + 1;
-        if (m > 0xFFFFFFFFull) continue;
         bool ok = true;
-        const uint64_t probe[] = {0, 1, static_cast<uint64_t>(c) - 1,
+        // Probe across the whole range the fast path admits (|x| < 2^31),
+        // plus a few large values and the divisor's own neighbourhood.
+        const uint64_t probe[] = {0, 1, 2, static_cast<uint64_t>(c) - 1,
                                   static_cast<uint64_t>(c),
                                   static_cast<uint64_t>(c) + 1,
                                   2 * static_cast<uint64_t>(c),
-                                  (1ULL << 31) - 1};
+                                  (1ULL << 20), (1ULL << 30),
+                                  (1ULL << 31) - 2, (1ULL << 31) - 1};
         for (uint64_t u : probe) {
             if (((u * m) >> sh) != u / static_cast<uint64_t>(c)) { ok = false; break; }
         }
@@ -1300,8 +1305,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 const bool const_div = in.flags != 0 && in.imm != 0 && in.imm != -1;
                 uint64_t magic = 0;
                 int magic_sh = 0;
+                // Both DIV and MOD use the magic-multiply quotient. MOD was
+                // previously excluded, so `% 2147483647` ran a hardware IDIV
+                // every iteration (20ns measured) while C emits a magic seq.
                 const bool fast_ok =
-                    in.opcode == IR_DIV && const_div && in.imm > 1 &&
+                    (in.opcode == IR_DIV || in.opcode == IR_MOD) &&
+                    const_div && in.imm > 1 &&
                     (in.imm & (in.imm - 1)) != 0 &&
                     div_magic(in.imm, &magic, &magic_sh);
                 uint8_t div;
@@ -1354,6 +1363,8 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     e.seq({0x48, 0x3D});
                     e.i32(static_cast<int32_t>(0x80000000u));  // cmp rax, -2^31
                     j_lo = jcc(0x8C);                         // jl  idiv
+                    if (in.opcode == IR_MOD)
+                        e.seq({0x48, 0x89, 0xC2});            // mov rdx, rax (dividend)
                     e.seq({0x49, 0x89, 0xC3});                // mov r11, rax
                     e.seq({0x49, 0xC1, 0xFB, 0x3F});          // sar r11, 63
                     e.seq({0x4C, 0x31, 0xD8});                // xor rax, r11
@@ -1368,7 +1379,19 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     e.seq({0x48, 0xC1, 0xE8});                // shr rax, imm8
                     e.b(static_cast<uint8_t>(magic_sh));
                     e.seq({0x4C, 0x31, 0xD8});                // xor rax, r11
-                    e.seq({0x4C, 0x29, 0xD8});                // sub rax, r11
+                    e.seq({0x4C, 0x29, 0xD8});                // sub rax, r11  -> q (signed)
+                    if (in.opcode == IR_MOD) {
+                        // r = a - q*d. r11 held the sign (dead after the xor/sub),
+                        // so reuse it for the divisor. |a|<2^31 on this path so
+                        // q*d fits in 64 bits. RDX still holds the dividend.
+                        e.seq({0x49, 0xBB}); e.i64(in.imm);    // movabs r11, divisor
+                        e.seq({0x49, 0x0F, 0xAF, 0xC3});       // imul rax, r11 -> q*d
+                        e.seq({0x48, 0x29, 0xD0});             // sub rax, rdx -> q*d - a
+                        e.seq({0x48, 0xF7, 0xD8});             // neg rax -> a - q*d = r
+                        // Result in RAX; MOD's slot is handled via GPR_TMP1 below
+                        // because res=2 maps to RDX. Move it there.
+                        e.seq({0x48, 0x89, 0xC2});             // mov rdx, rax
+                    }
                     e.b(0xE9);                                // jmp res_ready
                     j_fast = e.here();
                     e.i32(0);
