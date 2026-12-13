@@ -1606,3 +1606,27 @@ B 更符合"编译期优化"的路线，且风险低：超分配器在提升变�
 按"一个 slot 在多少条指令上活跃"（liveness_count）降序、原 slot 号升序排列，
 活跃跨度大的拿低位物理 slot。位宽/嵌套深度的细分留给 job 2（GPR 提升时按 CALL
 深度进一步加权）。
+
+---
+
+## 6.37 SuperAllocator job 2：自动宽窗口 + 推测回退（安全的寄存器提升）
+
+### 6.37.1 关键突破
+
+之前 WIDE 只能 opt-in，因为自动检测被 `lang_iter_for` 静默错误否决。现在靠两条组合让它 sound：
+
+1. **保守资格判定**（`stmt_has_call` 扩展）：函数体只要含 for-each / try / FFI /
+   dispatch / 8 参数，就**不启用**宽窗口。这些是历史上所有静默错误的来源。
+2. **推测回退**：宽窗口编译若抛 kBudget（表达式需要 >8 temp，如 lang_div_live），
+   整体回退到保守模式重编。编译错误会回退，静默错误被资格判定杜绝。
+
+### 6.37.2 效果
+
+`branch` IR 从 50 → **30 条**，SPILL/RELOAD 从每 arm 3 条 → **0**，acc/seed/i/r 全在 GPR。
+- branch 8.8%，arith 60.2%（同一时刻对照）
+- 全量回归 `95 examples + 95 guards` 全绿
+
+### 6.37.3 环境开关
+
+- 默认：自动宽窗口 + 推测回退
+- `JMS_NO_WIDE_REGS=1`：强制保守（用于 byte-identical 构建/调试）

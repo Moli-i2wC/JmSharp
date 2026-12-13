@@ -1118,6 +1118,8 @@ private:
             case StmtKind::ChangeLoad:
             case StmtKind::MemberAssign:
             case StmtKind::Try:
+            case StmtKind::ForEach:   // range-for expands to hidden begin/next/deref CALLs
+            case StmtKind::IndexAssign:
                 return true;     // conservative: may hide a call
             default:
                 return false;
@@ -4438,7 +4440,18 @@ private:
         // by the conformance suite (core_spill 8 params overlap the lent window;
         // lang_fixed_array / lang_div_live need >5 temps for nested exprs).
         holder_base_ = kHolderBase;
-        if (wide_) {
+        // Automatic wide-window decision. The function is eligible ONLY if it
+        // is call-free (no hidden CALLs from for-each / try / FFI / dispatch)
+        // and has few enough parameters to leave a scratch window. The three
+        // historical failures are all excluded here:
+        //   core_spill (8 params), lang_iter_for (for-each CALLs),
+        //   lang_div_live/lang_fixed_array (handled by speculative fallback).
+        bool may_widen = wide_;
+        if (may_widen && !fn_name_.empty()) {
+            for (const auto& st : f.body)
+                if (stmt_has_call(*st)) { may_widen = false; break; }
+        }
+        if (may_widen) {
             uint32_t args = 0;
             for (const auto& p : f.params)
                 args += (p.type == JType::Full) ? 2u : 1u;
@@ -4802,7 +4815,21 @@ Program compile_jms(const std::string& source, const std::string& file,
     // speculation was REJECTED: it passed compilation but silently produced a
     // wrong result for lang_iter_for (for-loop counter overlapped the lent
     // window). Guard the optimisation behind an explicit switch.
-    Program prog = Codegen(module, std::getenv("JMS_WIDE_REGS") != nullptr).run();
+    // Speculative register allocation: try the wide window first; if a body
+    // needs the full 8-slot expression window the compile throws kBudget and
+    // we recompile conservatively. Sound because (a) the eligibility check
+    // excludes hidden-CALL shapes that could silently corrupt GPR locals, and
+    // (b) kBudget failures are retried, not shipped.
+    Program prog;
+    if (std::getenv("JMS_NO_WIDE_REGS")) {
+        prog = Codegen(module, /*wide=*/false).run();
+    } else {
+        try {
+            prog = Codegen(module, /*wide=*/true).run();
+        } catch (const JmsError&) {
+            prog = Codegen(module, /*wide=*/false).run();
+        }
+    }
     // v5: every image says what it is, so a linker can report versions and the
     // loader can refuse a module built for a newer JMS.
     {
