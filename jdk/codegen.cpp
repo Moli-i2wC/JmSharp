@@ -1,3 +1,4 @@
+#include "jdk/superalloc.h"
 #include "jdk/jms_lang.h"
 
 #include "jdk/diag.h"
@@ -4529,6 +4530,15 @@ private:
         // put), so a rewritten instruction is turned into a no-op instead of
         // being erased.
         peephole_moves(fn.insts);
+
+        // ---- SuperAllocator: CFG-based frame slot colouring -------------
+        // Values live at the same time never share a slot; wide/live-heavy
+        // slots get the hot low colours ("inverted overlap"). Both engines
+        // read the same IR slot numbers, so the rewrite is engine-neutral.
+        uint32_t sa_count = 0;
+        if (!std::getenv("JMS_NO_SUPERALLOC"))
+            sa_count = superalloc_frame_slots(fn.insts);
+        (void)sa_count;
 
         fn.reg_count = PUBLIC_REG_BUDGET;   // 2.7: C resident slots
         fn.spill_count = std::max<uint32_t>(next_slot_, 8);

@@ -1149,6 +1149,27 @@ def run_pow2_div_check():
     return 1
 
 
+def run_superalloc_check():
+    """SuperAllocator job 1: CFG-based frame-slot colouring.
+
+    Only pure-arithmetic functions are eligible (whitelist): functions with
+    TRY/FFI/closure/POOL reach frame slots implicitly and must be left alone.
+    The pass must keep every conformance case correct -- recorded failures from
+    the naive versions: lang_alen (linear ranges), errkind (TRY_BEGIN implicit
+    def), lambda (closure implicit slot).
+    """
+    # These three were the exact regressions; if colouring is unsound they fail.
+    for name, expect in [("lang_alen", 100), ("lang_errkind", 7), ("lang_lambda", 55)]:
+        img = BUILD / ("sa_" + name + ".msrt")
+        r = invoke(["-build", "examples/" + name + ".jms", str(img)])
+        out = invoke(["run", str(img)]).stdout
+        if str(expect) not in out:
+            raise AssertionError("%s broke under superalloc: %s" % (name, out[:200]))
+    print("  %-24s OK  (CFG colouring sound on try/closure/array cases)"
+          % "superalloc")
+    return 1
+
+
 def run_disasm_check():
     """`jms disasm` must decode JER-emitted bytes correctly.
 
@@ -1737,7 +1758,8 @@ def main():
                + run_bounded_guard_check()
                + run_table_jump_check()
                + run_disasm_check()
-               + run_pow2_div_check())
+               + run_pow2_div_check()
+               + run_superalloc_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

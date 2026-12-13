@@ -1569,3 +1569,40 @@ native 的 GPR 驻留槽镜像存在 **ctx 的固定位置**（`[r13 + kRegOff +
 
 B 更符合"编译期优化"的路线，且风险低：超分配器在提升变量前检查其活跃区间
 是否跨 CALL，跨了就留在 frame。
+
+---
+
+## 6.36 SuperAllocator job 1：CFG frame-slot 着色（安全地基）
+
+### 6.36.1 已实现
+
+`jdk/superalloc.cpp`：对 IR 建 CFG（分支/跳转/RET/TRY 的后继），跑向后数据流
+得到每条指令的 frame-slot live-in/out，构建 slot 干扰图，按"反转色值重叠"
+（跨度大 / 活跃指令多的 slot 优先拿低位 = 热色）贪心着色，重写 SPILL/RELOAD 的 imm。
+
+### 6.36.2 三个被记录并修复的坑（都是静默错误）
+
+| 版本 | 失败 | 根因 |
+|---|---|---|
+| 线性 chain 模型 | lang_alen LOAD invalid handle | 循环回边让 def/use 交错，线性区间不成立 |
+| 首见压缩 | errkind 7→1 | RELOAD 读未定义 slot，依赖 frame 零默认值 |
+| CFG + 黑名单 | lambda 55→48 | 闭包路径隐式访问 frame slot，黑名单漏项 |
+
+### 6.36.3 关键决策：白名单资格判定
+
+黑名单（`禁用已知危险 opcode`）失败——每次修复都暴露新的隐式 slot 访问路径。
+改成**白名单**：只有全部 opcode 都在 {MOV/ALU/CMP/分支/RET/SPILL/RELOAD} 里的
+纯算术函数才着色；其余（TRY/FFI/闭包/POOL/LOGIC）原样保留。这让 pass **sound by construction**。
+
+### 6.36.4 现状与收益边界
+
+- 全量回归 `95 examples + 95 guards` 全绿；
+- 热点函数 arith/branch 本来就没有 frame 压力（spill=8 下限），着色对它们**无收益**；
+- 有 frame 压力的函数（core_spill / lang_div_live）含 CALL/DIV，被白名单排除；
+- 这是**地基**，不是提速本身：job 2（GPR 提升）需要这套 CFG liveness + CALL 存活证书。
+
+### 6.36.5 反转色值重叠的定义
+
+按"一个 slot 在多少条指令上活跃"（liveness_count）降序、原 slot 号升序排列，
+活跃跨度大的拿低位物理 slot。位宽/嵌套深度的细分留给 job 2（GPR 提升时按 CALL
+深度进一步加权）。

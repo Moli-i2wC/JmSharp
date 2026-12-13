@@ -91,6 +91,8 @@ endif()
 # Minimal JER: read-only loader + interpreting runtime + libffi-driven bridge.
 add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp
     jer/archive.cpp jer/disasm.cpp)
+add_library(jms_superalloc STATIC jdk/superalloc.cpp)
+target_link_libraries(jms_jer PUBLIC jms_superalloc)
 # i2wC is the vendored compressor behind `.irp` archives; only archive.cpp
 # includes it, so the include path stays PRIVATE.
 target_include_directories(jms_jer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/i2wC)
