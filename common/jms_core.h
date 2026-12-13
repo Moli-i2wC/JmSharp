@@ -147,6 +147,14 @@ enum IROpcode : uint8_t {
     IR_FS           = 0x4E,         // $Core::FS: imm = sub-op, operands are str handles
     IR_RET          = 0x45, IR_RET_VOID    = 0x46,
 
+    // TABLE_JUMP: a dense integer dispatch. src1 holds the index value
+    // (already biased by the lowest case label), imm is an offset into the
+    // read-only data section. The table there is:
+    //     u32 count | u32 default_target | u32 target[count]
+    // where every target is an IR index. This is what turns an 8-way
+    // if/else-if chain (8 x ICMP + 8 x JCC) into one bounds check and one
+    // indirect jump -- the codegen pass decides when the chain is dense enough.
+    IR_TABLE_JUMP         = 0x53,
     IR_SHORT_CIRCUIT_TRUE  = 0x50,
     IR_SHORT_CIRCUIT_FALSE = 0x51,
     IR_SHORT_CIRCUIT_VAR   = 0x52,
@@ -934,6 +942,7 @@ inline const char* opcode_name(uint8_t op) {
         case IR_LOAD: return "LOAD";
         case IR_LOAD_BYTE: return "LOAD_BYTE";
         case IR_FREE: return "FREE";
+        case IR_TABLE_JUMP: return "TABLE_JUMP";
         case IR_ERR_KIND: return "ERR_KIND";
         case IR_STORE: return "STORE";
         case IR_SPILL: return "SPILL";

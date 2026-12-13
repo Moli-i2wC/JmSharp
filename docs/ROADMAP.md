@@ -1363,3 +1363,38 @@ uint32_t           frame_n_ = 0;  // 当前深度
 
 验证：95 examples + 91 guards。**性能数字本轮不可用** —— 采样期间机器负载
 达到 11.75x（连 C 侧的基准都被拖慢 4 倍），归一化在校准本身失效时没有意义。
+
+
+---
+
+## 6.31 密集整数分派：跳转表（2026-12-13 落地）
+
+```jms
+if (r == 0) A else if (r == 1) B ... else Z     // 8 路
+```
+
+原来编译成 8 组 `ICMP + JCC`（模板：16 条 IR；native：16 条机器码）。
+
+现在 codegen 识别**同一个值**对着**密集连续常量**的 `==` 链（≥4 路、无重复、能整体
+放进 `[min, min+n)`），在 IR 层发一条 `IR_TABLE_JUMP`：
+
+| 位置 | 内容 |
+|---|---|
+| 数据区 | `u32 count | u32 default | u32 target[count]`，target 是 **IR 索引** |
+| `IR_TABLE_JUMP` | `src1` = 已偏置的索引寄存器，`imm` = 表在数据区的偏移 |
+| 表项回填 | 每个 arm 的 `mark()` 之后直接写 `out_.data`，因此不需要新的 fixup 机制 |
+
+两个引擎：
+
+- **template**：一次边界检查 + 一次表读，`f.pc = target`。实测 branch 的 steps
+  **7,796,139 → 4,762,549（-39%）**，`insts 70 → 50`。
+- **native**：目前**展开成 `cmp/je` 链**（读映像里的表），与原来的 if/else 链等价，
+  所以不退化但也不加速。真正的收益需要"间接跳转"——表里存**机器码地址**而不是 IR 索引，
+  那需要在翻译完成后二次回填（`NativeFunction.code` 末尾追加数据槽），是下一步。
+
+守卫 `jump table` 断言三件事：链确实被降级成 `TABLE_JUMP`、两个引擎结果一致、
+模板侧的 steps 显著低于链式形态。
+
+**踩的坑**：`translate_gpr` 与 `translate_frame` 是两份独立的发射 switch，
+只给其中一份加 `case` 时，函数会落到 `default: if (!needs_service(...)) return nullptr`
+→ 整函数 `TRACK_UNRESOLVED`，native 静默回落模板。

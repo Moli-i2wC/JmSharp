@@ -1758,6 +1758,31 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 std::memcpy(b->data + off, &v, sizeof(v));
                 break;
             }
+            case IR_TABLE_JUMP: {
+                // Dense dispatch: one bounds check, one table read.
+                const size_t off = static_cast<size_t>(in.imm);
+                if (off + 8 > m_.data.size())
+                    fk(EK_INTERNAL, "TABLE_JUMP outside the data section");
+                auto rd = [&](size_t o) {
+                    uint32_t v = 0;
+                    for (int i = 0; i < 4; ++i)
+                        v |= static_cast<uint32_t>(m_.data[o + static_cast<size_t>(i)])
+                             << (8 * i);
+                    return v;
+                };
+                const uint32_t count = rd(off);
+                const int64_t idx = slot_val(f, in.src1);
+                uint32_t target;
+                if (idx < 0 || static_cast<uint32_t>(idx) >= count)
+                    target = rd(off + 4);                 // default arm
+                else
+                    target = rd(off + 8 + static_cast<size_t>(idx) * 4);
+                if (target >= fn.insts.size())
+                    fk(EK_INTERNAL, "TABLE_JUMP target out of range");
+                f.pc = static_cast<uint32_t>(target);
+                advance = false;
+                break;
+            }
             case IR_SPILL: {
                 if (in.imm < 0 || static_cast<size_t>(in.imm) >= spill_size(f))
                     fk(EK_RANGE, "SPILL slot out of range");

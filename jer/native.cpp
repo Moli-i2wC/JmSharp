@@ -540,6 +540,7 @@ bool Translator::supports_opcode(uint8_t op) {
         case IR_NEG:
         case IR_AND: case IR_OR: case IR_XOR: case IR_NOT:
         case IR_SHL: case IR_SHR: case IR_CMP: case IR_TEST:
+        case IR_TABLE_JUMP:
         case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
         case IR_CALL: case IR_DISPATCH: case IR_RET: case IR_RET_VOID:
         case IR_SHORT_CIRCUIT_TRUE: case IR_SHORT_CIRCUIT_FALSE:
@@ -761,6 +762,42 @@ std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
                 fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
                 e.i32(0);
                 break;
+            case IR_TABLE_JUMP: {
+                // Dense dispatch, emitted as a compare chain built from the
+                // image's table -- the same shape the if/else-if chain used to
+                // compile to, so nothing regresses. The indirect-jump form
+                // needs a code-address table (the entries here are IR indices);
+                // that is the next step.
+                const size_t toff = static_cast<size_t>(in.imm);
+                auto rd32 = [&](size_t o) -> uint32_t {
+                    if (o + 4 > m.data.size()) return 0;
+                    const uint8_t* d = m.data.data();
+                    return static_cast<uint32_t>(d[o]) |
+                           (static_cast<uint32_t>(d[o + 1]) << 8) |
+                           (static_cast<uint32_t>(d[o + 2]) << 16) |
+                           (static_cast<uint32_t>(d[o + 3]) << 24);
+                };
+                const uint32_t count = rd32(toff);
+                const uint32_t deflt = rd32(toff + 4);
+                const uint8_t idx = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                for (uint32_t k = 0; k < count; ++k) {
+                    const uint32_t t = rd32(toff + 8 + static_cast<size_t>(k) * 4);
+                    if (k <= 127) {
+                        gpr_cmp_imm8(e, idx, static_cast<int8_t>(k));
+                    } else {
+                        e.b(rex_r(idx)); e.b(0x81);
+                        e.b(static_cast<uint8_t>(0xF8 | (idx & 7)));
+                        e.i32(static_cast<int32_t>(k));
+                    }
+                    e.seq({0x0F, 0x84});
+                    fixups.push_back({e.here(), t});
+                    e.i32(0);
+                }
+                e.b(0xE9);
+                fixups.push_back({e.here(), deflt});
+                e.i32(0);
+                break;
+            }
             case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
                 // A compile-time-proved loop (flags bit0, see codegen's
                 // bounded_loop) cannot run forever, so its back edge needs no
@@ -1340,6 +1377,40 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
             case IR_NOP:
                 e.b(0x90);
                 break;
+            case IR_TABLE_JUMP: {
+                // Dense dispatch: compare chain over the image's table (the
+                // same shape the if/else-if chain used to produce, so nothing
+                // regresses; the indirect-jump form needs code addresses).
+                const size_t toff = static_cast<size_t>(in.imm);
+                auto rd32 = [&](size_t o) -> uint32_t {
+                    if (o + 4 > m.data.size()) return 0;
+                    const uint8_t* d = m.data.data();
+                    return static_cast<uint32_t>(d[o]) |
+                           (static_cast<uint32_t>(d[o + 1]) << 8) |
+                           (static_cast<uint32_t>(d[o + 2]) << 16) |
+                           (static_cast<uint32_t>(d[o + 3]) << 24);
+                };
+                const uint32_t count = rd32(toff);
+                const uint32_t deflt = rd32(toff + 4);
+                const uint8_t idx = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                for (uint32_t k = 0; k < count; ++k) {
+                    const uint32_t t = rd32(toff + 8 + static_cast<size_t>(k) * 4);
+                    if (k <= 127) {
+                        gpr_cmp_imm8(e, idx, static_cast<int8_t>(k));
+                    } else {
+                        e.b(rex_r(idx)); e.b(0x81);
+                        e.b(static_cast<uint8_t>(0xF8 | (idx & 7)));
+                        e.i32(static_cast<int32_t>(k));
+                    }
+                    e.seq({0x0F, 0x84});
+                    fixups.push_back({e.here(), t});
+                    e.i32(0);
+                }
+                e.b(0xE9);
+                fixups.push_back({e.here(), deflt});
+                e.i32(0);
+                break;
+            }
             default:
                 if (!needs_service(in.opcode)) return nullptr;
                 emit_svc();

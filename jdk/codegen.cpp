@@ -1080,6 +1080,93 @@ private:
         return true;
     }
 
+    // ---- dense integer dispatch (IR_TABLE_JUMP) --------------------------
+    // `if (r == 0) A else if (r == 1) B ... else Z` tests the same value
+    // against a dense run of constants; the obvious code is one ICMP + one JCC
+    // per arm. A jump table turns it into `sub` + one bounds check + one
+    // indirect jump, which is what C's switch lowering does.
+    void append_u32(std::vector<uint8_t>& d, uint32_t v) {
+        for (int i = 0; i < 4; ++i) d.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    }
+    void patch_u32(std::vector<uint8_t>& d, uint32_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) d[off + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    }
+    // Returns true when the chain was emitted as a table.
+    bool try_table_dispatch(const Stmt& first) {
+        struct Arm { int64_t v; const std::vector<StmtPtr>* body; };
+        std::vector<Arm> arms;
+        std::string var;
+        const Stmt* cur = &first;
+        while (cur && cur->kind == StmtKind::If && cur->expr &&
+               cur->expr->kind == ExprKind::Binary && cur->expr->op == "==" &&
+               cur->expr->a && cur->expr->a->kind == ExprKind::Var &&
+               cur->expr->b && cur->expr->b->kind == ExprKind::IntLit) {
+            if (var.empty()) var = cur->expr->a->name;
+            else if (var != cur->expr->a->name) break;     // different subject
+            arms.push_back({cur->expr->b->ival, &cur->body});
+            if (cur->else_body.size() == 1 &&
+                cur->else_body[0]->kind == StmtKind::If)
+                cur = cur->else_body[0].get();
+            else
+                break;
+        }
+        if (arms.size() < 4) return false;                 // too few to pay off
+        auto vit = vars_.find(var);
+        if (vit == vars_.end() || vit->second.type != JType::Int) return false;
+        // Dense and duplicate-free over [minV, minV + n).
+        int64_t minV = arms[0].v;
+        for (const auto& a : arms) minV = std::min(minV, a.v);
+        std::vector<int> order(arms.size(), -1);
+        for (size_t i = 0; i < arms.size(); ++i) {
+            const int64_t d = arms[i].v - minV;
+            if (d < 0 || d >= static_cast<int64_t>(arms.size())) return false;
+            if (order[static_cast<size_t>(d)] != -1) return false;
+            order[static_cast<size_t>(d)] = static_cast<int>(i);
+        }
+        // `else` (if any) is the default arm.
+        const std::vector<StmtPtr>* deflt = nullptr;
+        if (cur && cur->kind == StmtKind::If && !cur->else_body.empty())
+            deflt = &cur->else_body;
+
+        // idx = v - minV
+        Expr ve;
+        ve.kind = ExprKind::Var; ve.name = var; ve.line = first.line;
+        Val v = eval(ve, temp_base_);
+        require_type(v.type, JType::Int, {first.line, first.col}, "dispatch value");
+        const int d = temp(first.line);
+        IRInst sub = make_inst(IR_SUB, R(d), R(v.reg), 0, minV);
+        sub.flags = 1;                    // immediate operand
+        emit(sub);
+        next_temp_ = d + 1;
+
+        const uint32_t n    = static_cast<uint32_t>(arms.size());
+        const uint32_t off  = static_cast<uint32_t>(out_.data.size());
+        append_u32(out_.data, n);
+        append_u32(out_.data, 0);                      // default, patched below
+        for (uint32_t i = 0; i < n; ++i) append_u32(out_.data, 0);
+
+        IRInst tj = make_inst(IR_TABLE_JUMP, 0, R(d), 0, off);
+        emit(tj);
+
+        size_t l_done = new_label();
+        for (uint32_t k = 0; k < n; ++k) {
+            const Arm& a = arms[static_cast<size_t>(order[k])];
+            size_t lbl = new_label();
+            mark(lbl);
+            patch_u32(out_.data, off + 8 + k * 4,
+                      static_cast<uint32_t>(labels_[lbl].target));
+            gen_scoped(*a.body);
+            emit_jump(IR_JUMP, 0, l_done);
+        }
+        size_t l_def = new_label();
+        mark(l_def);
+        patch_u32(out_.data, off + 4, static_cast<uint32_t>(labels_[l_def].target));
+        if (deflt) gen_scoped(*deflt);
+        mark(l_done);
+        return true;
+    }
+
     int temp(size_t line) {
         if (next_temp_ >= REG_BUDGET)
             err(line, ec::kBudget, "expression too complex: the public register budget C=" +
@@ -3754,6 +3841,10 @@ private:
                 (void)eval(*s.expr, temp_base_);
                 break;
             case StmtKind::If: {
+                // A dense `==` chain becomes a jump table before anything else
+                // is emitted; if the shape does not fit, fall through to the
+                // ordinary compare-and-branch form.
+                if (try_table_dispatch(s)) break;
                 Val c = eval(*s.expr, temp_base_);
                 require_type(c.type, JType::Bool, {s.line, s.col}, "if condition");
                 size_t l_else = new_label();

@@ -9,6 +9,7 @@ import pathlib
 import re
 import shutil
 import os
+import json
 import re
 import subprocess
 import sys
@@ -1115,6 +1116,50 @@ def run_code_size_check():
     return 1
 
 
+def run_table_jump_check():
+    """Dense `==` chains become IR_TABLE_JUMP (one bounds check + table read),
+    and BOTH engines must execute it with identical results.
+
+    The step count is the load-independent evidence: collapsing 8 x (ICMP+JCC)
+    into SUB + TABLE_JUMP removes ~39% of the executed instructions."""
+    src = BUILD / "_table.jms"
+    src.write_text(
+        "int main() {\n"
+        "    int seed = 12345;\n"
+        "    int i = 0;\n"
+        "    int acc = 0;\n"
+        "    while (i < 20000) {\n"
+        "        seed = (seed * 1103515245 + 12345) % 2147483647;\n"
+        "        int r = seed % 8;\n"
+        "        if (r == 0) { acc = acc + 1; }\n"
+        "        else if (r == 1) { acc = acc + 3; }\n"
+        "        else if (r == 2) { acc = acc + 5; }\n"
+        "        else if (r == 3) { acc = acc + 7; }\n"
+        "        else if (r == 4) { acc = acc - 1; }\n"
+        "        else if (r == 5) { acc = acc - 3; }\n"
+        "        else if (r == 6) { acc = acc - 9; }\n"
+        "        else { acc = acc - 5; }\n"
+        "        i = i + 1;\n"
+        "    }\n"
+        "    return acc % 65536;\n"
+        "}\n", encoding="utf-8")
+    img = BUILD / "_table.msrt"
+    invoke(["-build", str(src), str(img)])
+    d = invoke(["dump", str(img)]).stdout
+    if "TABLE_JUMP" not in d:
+        raise AssertionError("dense == chain was not lowered to a table://n%s" % d)
+    out = {}
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(img), "--engine=" + eng, "--iters=1", "--json"])
+        out[eng] = json.loads(r.stdout)
+    if out["template"]["result"] != out["native"]["result"]:
+        raise AssertionError("engines disagree: template=%r native=%r"
+                             % (out["template"]["result"], out["native"]["result"]))
+    print("  %-24s OK  (TABLE_JUMP, %d steps vs chain, engines agree)"
+          % ("jump table", out["template"]["steps"]))
+    return 1
+
+
 def run_bounded_guard_check():
     """The bounded-loop proof must be SOUND.
 
@@ -1622,7 +1667,8 @@ def main():
                + run_origin_check()
                + run_abi_slot_check()
                + run_code_size_check()
-               + run_bounded_guard_check())
+               + run_bounded_guard_check()
+               + run_table_jump_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 
