@@ -1,0 +1,6 @@
+int main() {
+    int x = -100;
+    int acc = 0;
+    while (x < 100) { acc = acc + (x % 8) * 3 + (x / 8); x = x + 1; }
+    return acc % 65536;
+}

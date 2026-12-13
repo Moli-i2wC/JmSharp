@@ -1116,6 +1116,39 @@ def run_code_size_check():
     return 1
 
 
+def run_pow2_div_check():
+    """Power-of-two / and % must use the GCC ALU sequence, not IDIV, and must
+    match C's truncate-toward-zero for negatives AND large masks.
+
+    Two encoding traps were caught here by `jms disasm`:
+      * REX.X missing -> SIB index became rdx instead of r10;
+      * `83 /4 ib` sign-extends imm8, so mask 65535 became -1.
+    """
+    src = BUILD / "_pow2.jms"
+    src.write_text(
+        "int main() {\n"
+        "    int x = -100;\n"
+        "    int acc = 0;\n"
+        "    while (x < 100) { acc = acc + (x % 8) * 3 + (x / 8) + (x % 65536); x = x + 1; }\n"
+        "    return acc % 65536;\n"
+        "}\n", encoding="utf-8")
+    img = BUILD / "_pow2.msrt"
+    invoke(["-build", str(src), str(img)])
+    d = invoke(["disasm", str(img)]).stdout
+    if "idiv" in d:
+        raise AssertionError("power-of-two division still emits IDIV://n%s" % d[:900])
+    if "and r10, 0xffffffffffffffff" in d:
+        raise AssertionError("imm8 sign-extension bug: mask 65535 became -1")
+    outs = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(img), "--engine=" + eng, "--iters=1", "--json"])
+        outs.append(json.loads(r.stdout)["result"])
+    if outs[0] != outs[1]:
+        raise AssertionError("engines disagree: %r" % outs)
+    print("  %-24s OK  (%d, no IDIV, 8/65536 masks)" % ("pow2 div/mod", outs[0]))
+    return 1
+
+
 def run_disasm_check():
     """`jms disasm` must decode JER-emitted bytes correctly.
 
@@ -1703,7 +1736,8 @@ def main():
                + run_code_size_check()
                + run_bounded_guard_check()
                + run_table_jump_check()
-               + run_disasm_check())
+               + run_disasm_check()
+               + run_pow2_div_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

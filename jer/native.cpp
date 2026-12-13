@@ -1213,6 +1213,66 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
             // The slow path re-enters this instruction's 3.3 service stub,
             // which raises the same errors the interpreter does.
             case IR_DIV: case IR_MOD: {
+                // ---- power-of-two divisor: pure ALU, no IDIV --------------
+                // `x % 8` compiled to cqo+idiv (20-40 cycles); GCC emits four
+                // ALU instructions for the same result, including the
+                // truncate-toward-zero fix for negative x:
+                //
+                //   bias = (uint64)x >> (64-k)     (d-1 when x<0, else 0)
+                //   rem  = ((x + bias) & (d-1)) - bias
+                //
+                // The old fast path explicitly EXCLUDED powers of two
+                // ((imm & (imm-1)) != 0), so `% 8` never got it.
+                if (in.flags && in.imm > 1 &&
+                    (in.imm & (in.imm - 1)) == 0 &&
+                    (in.imm >> 40) == 0) {                    // 2^k, k <= 40
+                    const uint32_t k = static_cast<uint32_t>(
+                        __builtin_ctzll(static_cast<uint64_t>(in.imm)));
+                    const uint8_t s1 =
+                        gpr_operand(e, p_, in.src1, GPR_TMP1);
+                    const uint8_t d = gpr_dest(p_, in.dst);
+                    if (in.opcode == IR_MOD) {
+                        gpr_mov(e, GPR_TMP1, s1);              // x
+                        gpr_mov(e, GPR_TMP2, s1);              // bias source
+                        e.b(rex_r(GPR_TMP2)); e.b(0xC1);        // shr r11, 64-k
+                        e.b(static_cast<uint8_t>(0xE8 | (GPR_TMP2 & 7)));
+                        e.b(static_cast<uint8_t>(64 - k));
+                        e.b(rex_rr(GPR_TMP1, GPR_TMP2)); e.b(0x01);  // add r10, r11
+                        e.b(static_cast<uint8_t>(0xC0 | ((GPR_TMP2 & 7) << 3) |
+                                                 (GPR_TMP1 & 7)));
+                        // `83 /4 ib` SIGN-EXTENDS the imm8, so d-1 = 65535
+                        // became -1 (`and r10, 0xffffffffffffffff`) -- caught
+                        // by `jms disasm`. Anything above 127 needs `81 /4 id`.
+                        if (in.imm - 1 <= 127) {
+                            e.b(rex_r(GPR_TMP1)); e.b(0x83);
+                            e.b(static_cast<uint8_t>(0xE0 | (GPR_TMP1 & 7)));
+                            e.b(static_cast<uint8_t>(in.imm - 1));
+                        } else {
+                            e.b(rex_r(GPR_TMP1)); e.b(0x81);
+                            e.b(static_cast<uint8_t>(0xE0 | (GPR_TMP1 & 7)));
+                            e.i32(static_cast<int32_t>(in.imm - 1));
+                        }
+                        e.b(rex_rr(GPR_TMP1, GPR_TMP2)); e.b(0x29);  // sub r10, r11
+                        e.b(static_cast<uint8_t>(0xC0 | ((GPR_TMP2 & 7) << 3) |
+                                                 (GPR_TMP1 & 7)));
+                        gpr_store(e, p_, in.dst, GPR_TMP1);
+                    } else {
+                        gpr_mov(e, GPR_TMP1, s1);
+                        gpr_mov(e, GPR_TMP2, s1);
+                        e.b(rex_r(GPR_TMP2)); e.b(0xC1);        // shr r11, 64-k
+                        e.b(static_cast<uint8_t>(0xE8 | (GPR_TMP2 & 7)));
+                        e.b(static_cast<uint8_t>(64 - k));
+                        e.b(rex_rr(GPR_TMP1, GPR_TMP2)); e.b(0x01);  // add r10, r11
+                        e.b(static_cast<uint8_t>(0xC0 | ((GPR_TMP2 & 7) << 3) |
+                                                 (GPR_TMP1 & 7)));
+                        e.b(rex_r(GPR_TMP1)); e.b(0xC1);        // sar r10, k
+                        e.b(static_cast<uint8_t>(0xF8 | (GPR_TMP1 & 7)));
+                        e.b(static_cast<uint8_t>(k));
+                        gpr_store(e, p_, in.dst, GPR_TMP1);
+                    }
+                    (void)d;
+                    break;
+                }
                 // RAX and RDX are slots 0 and 2 under both descriptors, so the
                 // divide implicitly clobbers two live slots. Two pushes (16 B)
                 // keep the 16-byte call alignment the stub needs, and cost
