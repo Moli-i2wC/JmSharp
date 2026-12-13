@@ -2737,7 +2737,12 @@ int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
         service_steps_total_ += result_.steps;
         return 0;
     } catch (const JmsError& e) {
-        last_error_ = e.what();
+        // Mirror the template path's origin annotation (run(): `at $Core::x:N`).
+        // Without it, an error raised inside a native service call loses the
+        // package name -- e.g. double-free reported only as a bare message.
+        const std::string where = origin_text(func_index, pc);
+        last_error_ = where.empty() ? e.what()
+                                    : std::string(e.what()) + "\n  at " + where;
         service_steps_total_ += result_.steps;
         return 1;
     } catch (const std::exception& e) {

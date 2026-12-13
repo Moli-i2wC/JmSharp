@@ -546,6 +546,7 @@ bool Translator::supports_opcode(uint8_t op) {
         case IR_SHORT_CIRCUIT_TRUE: case IR_SHORT_CIRCUIT_FALSE:
         case IR_SHORT_CIRCUIT_VAR:
         case IR_POOL_ALLOC: case IR_POOL_FREE: case IR_POOL_EVAL:
+        case IR_FREE:
         case IR_LOGIC_PUSH: case IR_LOGIC_POP: case IR_LOGIC_AND:
         case IR_LOGIC_OR: case IR_LOGIC_NOT:
         case IR_LOGIC_SCOPE_PUSH: case IR_LOGIC_SCOPE_POP:
@@ -615,6 +616,7 @@ bool Translator::needs_service(uint8_t op) {
         case IR_LOAD: case IR_STORE: case IR_DIV: case IR_MOD: case IR_ALEN:
         case IR_CALL: case IR_DISPATCH:
         case IR_POOL_ALLOC: case IR_POOL_FREE: case IR_POOL_EVAL:
+        case IR_FREE:
         case IR_LOGIC_PUSH: case IR_LOGIC_POP: case IR_LOGIC_AND:
         case IR_LOGIC_OR: case IR_LOGIC_NOT:
         case IR_LOGIC_SCOPE_PUSH: case IR_LOGIC_SCOPE_POP:

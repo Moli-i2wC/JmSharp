@@ -378,3 +378,34 @@ x mod (2^k - 1) = fold(fold(x))    where fold(v) = (v & M) + (v >> k)
 
 sparse 维度也用同一个 LCG（模 2147483647），所以这次修复对它也有效——
 只是 sparse 目前整体回落 template（native 不支持 POOL），要等 native 子集扩展才能体现。
+
+---
+
+## 14. IR_FREE 解锁 sparse native + service 错误 origin（2026-12-13）
+
+### 14.1 sparse 为何回落 template
+
+`IR_FREE` opcode **完全没在 native.cpp 的 supports_opcode / needs_service 里**，
+导致整个 sparse 函数 TRACK_UNRESOLVED → 回落 template。加到两个白名单后
+sparse 能用 native（结果 63918 正确）。
+
+sparse 从 0.7%（template）→ **2.1%**（native），3x 提升。
+
+### 14.2 service 错误的 origin 标注
+
+IR_FREE 走 service（double-free 要报错），但 `Interpreter::service_step` 的 catch
+只写 `last_error_ = e.what()`，**丢了 origin 标注**（template 路径在 run() 里加
+`at $Core::mpit::free:N`）。导致 `origin` 守卫失败。修：service_step catch 里
+用 `origin_text(func_index, pc)` 补上。
+
+### 14.3 branch 剩余差距的根因（对比 C 反汇编）
+
+C 的 branch 循环用 **64 位 magic 除法**：
+```
+movabs $0x8000000100000003, %r11
+imul   %r11          ; 128 位乘积
+...
+```
+它对超 2^31 的 seed 做 `% 2147483647` 走 magic（无 IDIV、无分支）。
+我们的 Mersenne 折叠避免了 IDIV 但要 2 次 fold + 条件跳转 + sign 处理，
+仍比 C 的纯 ALU 序列长。这是 branch 剩余 ~15ns 中除间接跳转外的主要来源。
