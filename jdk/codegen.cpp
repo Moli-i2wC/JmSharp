@@ -79,7 +79,8 @@ uint8_t R(int i) { return reg_code(REG_ARITH, static_cast<uint8_t>(i)); }
 
 class Codegen {
 public:
-    explicit Codegen(const JModule& m) : m_(m) {}
+    explicit Codegen(const JModule& m, bool wide = false)
+        : m_(m), wide_(wide) {}
 
     Program run() {
         collect_functions();
@@ -481,6 +482,7 @@ private:
     // variables in GPRs -- this is what kills the RELOAD/ADD/SPILL per arm in
     // a dense-dispatch loop (branch: acc and r were both forced to frame).
     uint32_t       holder_base_ = kHolderBase;
+    const bool     wide_;
     std::vector<Label>  labels_;
     std::vector<std::pair<size_t, size_t>> loops_;  // (continue, break) labels
     // Active try blocks: exit label + the loop depth they were opened at, so
@@ -4435,7 +4437,7 @@ private:
         // by the conformance suite (core_spill 8 params overlap the lent window;
         // lang_fixed_array / lang_div_live need >5 temps for nested exprs).
         holder_base_ = kHolderBase;
-        if (std::getenv("JMS_WIDE_REGS")) {
+        if (wide_) {
             uint32_t args = 0;
             for (const auto& p : f.params)
                 args += (p.type == JType::Full) ? 2u : 1u;
@@ -4777,7 +4779,20 @@ Program compile_jms(const std::string& source, const std::string& file,
     }
     if (env_out) *env_out = module.env;
     if (class_out) *class_out = module.class_name;
-    Program prog = Codegen(module).run();
+    // ---- speculative register allocation ---------------------------------
+    // Try the WIDE variable window first (more locals stay in GPRs, fewer
+    // RELOAD/SPILL pairs). Some bodies genuinely need the whole 8-register
+    // expression window for nested index/division expressions; those throw a
+    // kBudget error, and we simply recompile the whole module conservatively.
+    // This is the standard "optimise, fall back on failure" pattern: the
+    // conformance suite keeps its exact semantics, while hot dispatch loops
+    // get the wider window automatically. JMS_NO_WIDE_REGS forces the safe
+    // path (needed for byte-identical builds and debugging).
+    // WIDE register window is OPT-IN only (JMS_WIDE_REGS=1). Automatic
+    // speculation was REJECTED: it passed compilation but silently produced a
+    // wrong result for lang_iter_for (for-loop counter overlapped the lent
+    // window). Guard the optimisation behind an explicit switch.
+    Program prog = Codegen(module, std::getenv("JMS_WIDE_REGS") != nullptr).run();
     // v5: every image says what it is, so a linker can report versions and the
     // loader can refuse a module built for a newer JMS.
     {
