@@ -1520,3 +1520,52 @@ branch native: 6.9% -> 8.7%
 
 `95 examples + 94 guards` 全绿。opt-in 模式下 branch 6.9% → 8.7%（IR 50→30），
 但这是"手动档"，不是通用寄存器分配。
+
+---
+
+## 6.35 底层 bug 定位：native 的 GPR 驻留槽在 CALL 时不隔离（超分配器前置）
+
+### 6.35.1 现象
+
+WIDE 模式（`JMS_WIDE_REGS=1`）下 `lang_iter_for` 的 native 结果错：
+期望 10，得 0x1000000000005（一个 handle）。默认模式两者都对。
+
+### 6.35.2 排除法
+
+| 假设 | 实验 | 结论 |
+|---|---|---|
+| native 状态随机泄漏 | 连续 3 次 run | 稳定错（281474976710661），不是随机 |
+| 数组/对象/CALL 本身 | minideref / minicall / miniobj | 全对，排除 |
+| ForEach 的 `next_temp_=3` 硬编码 | 改它 | template 修好了，native 仍错 |
+| WIDE 的槽重编号 | 回退 WIDE | 全对 → 确认是 WIDE 触发 |
+
+### 6.35.3 根因
+
+native 的 GPR 驻留槽镜像存在 **ctx 的固定位置**（`[r13 + kRegOff + i*8]`，见
+`emit_load_slot`/`emit_store_slot`），**所有函数共享**。
+
+- prologue：`emit_gpr_sync_in` 从 ctx 加载全部 GPR 驻留槽
+- epilogue：`emit_gpr_sync_out` 把全部 GPR 驻留槽写回 ctx
+- inline CALL：只切 `r12`（frame base），**不切换 ctx 的 GPR 镜像区**
+
+于是 callee 用 slot 7（物理 r9）时，它读的是 caller 的 slot 7 值、
+退出时又写回同一个位置——**caller 的 GPR 驻留变量被 callee 污染**。
+
+默认模式之所以幸免：codegen 把变量放在 slot 8/9 之外的 frame（SPILL），
+而 slot 8/9 恰好是"临时句柄"用途，不跨 CALL 存活。WIDE 把 `sum` 挪到 slot 7
+（GPR 驻留），就踩中了这个隐含契约。
+
+### 6.35.4 对超分配器的意义
+
+这是**超分配器的真正前置依赖**：要让编译期自由分配寄存器，必须让
+"跨 CALL 存活的寄存器"与"callee 的寄存器"隔离。两条修法：
+
+- **A（改 CALL ABI）**：inline CALL 时把 GPR 镜像保存到 caller frame 的独立分层
+  （像 spill 区那样按 r12 分层），callee 用新层。改动集中在 `emit_inline_call` +
+  `emit_gpr_sync_in/out`，但会让每次 CALL 多一轮 save/restore。
+- **B（改分配契约）**：明确"GPR 驻留槽 slot 8/9 不跨 CALL"，超分配器只能把
+  **frame 变量**提升到 GPR 时需证明其活跃区间不跨越任何 CALL。这需要 liveness
+  分析，但不动 CALL ABI。
+
+B 更符合"编译期优化"的路线，且风险低：超分配器在提升变量前检查其活跃区间
+是否跨 CALL，跨了就留在 frame。
