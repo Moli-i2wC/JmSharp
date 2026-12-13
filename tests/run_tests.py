@@ -1116,6 +1116,40 @@ def run_code_size_check():
     return 1
 
 
+def run_disasm_check():
+    """`jms disasm` must decode JER-emitted bytes correctly.
+
+    This tool exists because a hand-written encoder cannot be debugged by
+    reasoning (the first indirect-jump attempt produced wrong answers and the
+    cause was invisible). Its own first bug was `sib = true`, which overwrote
+    the SIB byte and printed every SIB operand as [r9+rax] -- so the tool gets
+    a test too, against sequences whose meaning is known.
+    """
+    src = BUILD / "_disasm.jms"
+    src.write_text("int main() {\n"
+                   "    int i = 0;\n"
+                   "    int acc = 0;\n"
+                   "    while (i < 8) { acc = acc + i * 3 - (i / 7); i = i + 1; }\n"
+                   "    return acc % 65536;\n"
+                   "}\n", encoding="utf-8")
+    img = BUILD / "_disasm.msrt"
+    invoke(["-build", str(src), str(img)])
+    out = invoke(["disasm", str(img)]).stdout
+    # The prologue loads slot 8 (r14) from ctx+0x78 -- a SIB-free disp32 load.
+    if "mov r14, [r13+0x78]" not in out:
+        raise AssertionError("prologue load not decoded://n%s" % out[:800])
+    # `mov r13, rcx` / `mov r12, rdx` are the entry-context setup.
+    if "mov r13, rcx" not in out:
+        raise AssertionError("context setup not decoded://n%s" % out[:800])
+    # A SIB-form store to the frame base must name r12, not a garbage base.
+    if "[r9+rax]" in out:
+        raise AssertionError("SIB operands decoded as [r9+rax] (the sib=true bug)")
+    if not any(("cmp r" in ln and "0x8" in ln) for ln in out.splitlines()):
+        raise AssertionError("loop bound compare not decoded://n%s" % out[:800])
+    print("  %-24s OK  (%d lines decoded)" % ("disasm", len(out.splitlines())))
+    return 1
+
+
 def run_table_jump_check():
     """Dense `==` chains become IR_TABLE_JUMP (one bounds check + table read),
     and BOTH engines must execute it with identical results.
@@ -1668,7 +1702,8 @@ def main():
                + run_abi_slot_check()
                + run_code_size_check()
                + run_bounded_guard_check()
-               + run_table_jump_check())
+               + run_table_jump_check()
+               + run_disasm_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

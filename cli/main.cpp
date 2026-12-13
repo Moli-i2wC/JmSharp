@@ -1,6 +1,7 @@
 #include "jdk/assembler.h"
 #include "jdk/jms_lang.h"
 #include "jdk/bundle.h"
+#include "jer/disasm.h"
 #include "jer/runtime.h"
 #include "common/archive.h"
 #include "common/classfile.h"
@@ -395,6 +396,37 @@ int cmd_link(int argc, char** argv) {
     }
     write_msrt(linked, out);
     std::cout << "linked " << inputs.size() << " module(s) -> " << out << "\n";
+    return 0;
+}
+
+// `jms disasm <image> [func_index]` -- native listing.
+//
+// This exists because a hand-written encoder cannot be debugged by reasoning:
+// the indirect-jump attempt produced wrong results and the cause was invisible.
+// With a listing, an encoding error shows up as the wrong mnemonic instead of
+// a wrong answer.
+int cmd_disasm(int argc, char** argv) {
+    if (argc < 3) {
+        std::cerr << "usage: jms disasm <image> [func_index]\n";
+        return 1;
+    }
+    JER jer;
+    jer.init(argv[2]);
+    const LoadedMsrt& m = jer.image();
+    const bool all = (argc < 4);
+    const uint32_t only = all ? 0 : static_cast<uint32_t>(std::stoul(argv[3]));
+    for (uint32_t i = 0; i < m.functions.size(); ++i) {
+        if (!all && i != only) continue;
+        const std::vector<uint8_t> code = jer.native_code_of(i);
+        std::cout << ";; function " << i << "  (" << m.functions[i].insts.size()
+                  << " IR insts, " << code.size() << " bytes)\n";
+        if (code.empty()) {
+            std::cout << ";; not translated (outside the native subset)\n\n";
+            continue;
+        }
+        std::cout << disasm_x64(code);
+        std::cout << "\n";
+    }
     return 0;
 }
 
@@ -1098,6 +1130,7 @@ int main(int argc, char** argv) {
         if (!cmd.empty() && cmd[0] == '-' && cmd.size() > 1) cmd.erase(cmd.begin());
         if (cmd == "build")    return cmd_build(argc, argv);
         if (cmd == "dump")     return cmd_dump(argc, argv);
+        if (cmd == "disasm")   return cmd_disasm(argc, argv);
         if (cmd == "link")     return cmd_link(argc, argv);
         if (cmd == "run")      return cmd_run(argc, argv);
         if (cmd == "pack")     return cmd_pack(argc, argv);

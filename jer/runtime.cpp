@@ -2911,6 +2911,16 @@ LoadedMsrt* JER::load(const std::string& path) {
     return init(path) ? msrt_.get() : nullptr;
 }
 
+std::vector<uint8_t> JER::native_code_of(uint32_t func_index) {
+    if (func_index >= states_.size()) return {};
+    // Entry=false keeps the emitted code comparable for every function: the
+    // entry prologue differs (it sets up the context), which would make a
+    // listing of `main` look unlike the same code called inline.
+    NativeFunction* nf = translate(func_index, true);
+    if (!nf) return {};
+    return nf->code;
+}
+
 NativeFunction* JER::translate(uint32_t func_index, bool is_entry) {
     if (!msrt_ || !cache_ || func_index >= states_.size()) return nullptr;
     FunctionState& st = states_[func_index];

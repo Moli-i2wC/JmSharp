@@ -554,6 +554,11 @@ public:
         for (const auto& kv : code_bytes_) n += kv.second;
         return n;
     }
+    // The loaded image (read-only view); `jms disasm` walks its function list.
+    const LoadedMsrt& image() const { return *msrt_; }
+    // Translate on demand and hand back the emitted bytes, for `jms disasm`.
+    // Returns empty when the function is outside the translated subset.
+    std::vector<uint8_t> native_code_of(uint32_t func_index);
     uint32_t     native_code_bytes(uint32_t func_index) const {
         auto it = code_bytes_.find(func_index);
         return it == code_bytes_.end() ? 0 : it->second;
