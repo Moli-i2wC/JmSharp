@@ -1168,11 +1168,14 @@ def run_mod_magic_check():
         outs.append(json.loads(r.stdout)["result"])
     if outs[0] != outs[1]:
         raise AssertionError("MOD magic engines disagree: %r" % outs)
-    # Native must not fall back to IDIV on the hot path. The listing contains
-    # one IDIV in the (untaken) slow path, so check the magic multiply exists.
+    # Native must not fall back to IDIV on the hot path. Two legal fast forms:
+    # magic multiply (imul+shr) or Mersenne folding (shr+and+add pairs for
+    # modulus 2^31-1). One IDIV remains in the untaken slow path.
     d = invoke(["disasm", str(img)]).stdout
-    if "imul" not in d or "shr" not in d:
-        raise AssertionError("magic sequence missing from native listing")
+    has_magic = "imul" in d and "shr" in d
+    has_fold  = d.count("shr rdx, 0x1f") >= 2 and d.count("and rax") >= 2
+    if not (has_magic or has_fold):
+        raise AssertionError("neither magic nor Mersenne sequence in native listing")
     print("  %-24s OK  (result %d, magic present)" % ("mod magic", outs[0]))
     return 1
 

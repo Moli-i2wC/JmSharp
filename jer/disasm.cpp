@@ -183,6 +183,9 @@ std::string disasm_x64(const std::vector<uint8_t>& code, size_t base) {
             }
             case 0x05: text = "add rax, " + hex((uint64_t)(int64_t)d.i32()); break;
             case 0x2D: text = "sub rax, " + hex((uint64_t)(int64_t)d.i32()); break;
+            case 0x25: text = "and rax, " + hex((uint64_t)(uint32_t)d.i32()); break;
+            case 0x35: text = "xor rax, " + hex((uint64_t)(uint32_t)d.i32()); break;
+            case 0x09: text = "or  rax, " + hex((uint64_t)(uint32_t)d.i32()); break;
             case 0xB8: case 0xB9: case 0xBA: case 0xBB:
             case 0xBC: case 0xBD: case 0xBE: case 0xBF: {
                 int r = (op - 0xB8) + (d.rex_b ? 8 : 0);

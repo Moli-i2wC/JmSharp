@@ -1313,6 +1313,21 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     const_div && in.imm > 1 &&
                     (in.imm & (in.imm - 1)) != 0 &&
                     div_magic(in.imm, &magic, &magic_sh);
+                // Mersenne divisors (2^k - 1) have a special folding identity:
+                //   x mod (2^k-1) = fold(fold(x))   with fold(v)=(v & M)+(v>>k)
+                // It handles a 64-bit dividend with only AND/SHR/ADD -- no
+                // multiply, no 2^31 range check. This is the LCG modulus case
+                // (2147483647 = 2^31-1) whose growing seed ALWAYS missed the
+                // magic path's |x|<2^31 window and fell back to IDIV (~20ns).
+                int mersenne_k = 0;
+                if (const_div && (in.imm & (in.imm + 1)) == 0) {  // imm = 2^k-1
+                    uint64_t v = static_cast<uint64_t>(in.imm) + 1;
+                    int k = 0;
+                    while ((v >> k) > 1) ++k;
+                    if ((static_cast<uint64_t>(1) << k) == v && k >= 2 && k <= 31)
+                        mersenne_k = k;
+                }
+                const bool mersenne_ok = in.opcode == IR_MOD && mersenne_k > 0;
                 uint8_t div;
                 if (in.flags) {
                     // Deferred: the constant divisor is only needed by IDIV,
@@ -1357,7 +1372,35 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 // Constant-divisor fast path. `rax` already holds the
                 // dividend; a magic multiply replaces a ~40-cycle IDIV.
                 size_t j_hi = 0, j_lo = 0, j_fast = 0;
-                if (fast_ok) {
+                if (mersenne_ok) {
+                    // x mod (2^k-1), x signed. rax = dividend.
+                    // 1) sign: r11 = x>>63; rax = |x| = (x^r11)-r11
+                    e.seq({0x49, 0x89, 0xC3});              // mov r11, rax
+                    e.seq({0x49, 0xC1, 0xFB, 0x3F});        // sar r11, 63
+                    e.seq({0x4C, 0x31, 0xD8});              // xor rax, r11
+                    e.seq({0x4C, 0x29, 0xD8});              // sub rax, r11 -> |x|
+                    // 2) fold twice: v = (v & M) + (v >> k). For |x|<2^62 two
+                    //    folds bring v into [0, 2^k]; v==M means remainder 0.
+                    const uint32_t M = static_cast<uint32_t>((1ULL << mersenne_k) - 1);
+                    for (int pass = 0; pass < 2; ++pass) {
+                        e.seq({0x48, 0x89, 0xC2});          // mov rdx, rax
+                        e.seq({0x48, 0xC1, 0xEA});          // shr rdx, k
+                        e.b(static_cast<uint8_t>(mersenne_k));
+                        e.seq({0x48, 0x25}); e.i32(M);       // and rax, M
+                        e.seq({0x48, 0x01, 0xD0});          // add rax, rdx
+                    }
+                    e.seq({0x48, 0x3D}); e.i32(M);           // cmp rax, M
+                    j_hi = jcc(0x85);                        // jne keep
+                    e.seq({0x48, 0x31, 0xC0});              // xor rax, rax (v==M -> 0)
+                    // keep: re-apply sign: r = (r ^ sign) - sign
+                    const size_t mersenne_keep = e.here();
+                    j_lo = mersenne_keep;                    // reuse j_lo to carry it
+                    e.seq({0x4C, 0x31, 0xD8});              // xor rax, r11
+                    e.seq({0x4C, 0x29, 0xD8});              // sub rax, r11 -> signed r
+                    e.seq({0x48, 0x89, 0xC2});              // mov rdx, rax (MOD result slot)
+                    // no low-bound jump; j_lo unused (0), j_fast unused (0)
+                    e.b(0xE9); j_fast = e.here(); e.i32(0);  // jmp res_ready
+                } else if (fast_ok) {
                     e.seq({0x48, 0x3D}); e.i32(0x7FFFFFFF);   // cmp rax, 2^31-1
                     j_hi = jcc(0x8F);                         // jg  idiv
                     e.seq({0x48, 0x3D});
@@ -1434,7 +1477,14 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     link(j_ovf, slow);
                 }
                 link(j_done, done);
-                if (fast_ok) {
+                if (mersenne_ok) {
+                    // j_hi is `jne keep` inside the mersenne sequence: target is
+                    // the instruction right after this jump (the xor sign block).
+                    // It was emitted before `keep`; keep points there.
+                    // j_fast jumps to res_ready; j_lo unused.
+                    link(j_hi, j_lo);           // jne -> keep (sign restore)
+                    link(j_fast, res_ready);
+                } else if (fast_ok) {
                     link(j_hi, go);
                     link(j_lo, go);
                     link(j_fast, res_ready);

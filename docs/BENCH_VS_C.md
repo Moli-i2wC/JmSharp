@@ -338,3 +338,43 @@ native **不支持**该 opcode 子集（POOL_ALLOC/FREE 走 service，整函数�
 | branch | **LCG 超 2^31 走 IDIV** + 间接跳转 | 64 位 magic 除法 |
 | calls | 每次 CALL 的 GPR 同步 | inline cache / 窄同步 |
 | sparse | native 不支持 POOL 指令 | 扩展 native 子集 |
+
+---
+
+## 13. Mersenne 折叠：branch 的真正修复（2026-12-13）
+
+### 13.1 为什么 mod magic 不够
+
+mod2147483647 的单操作微基准从 20ns 降到 3.7ns（magic 修复），但 branch 纹丝不动。
+根因：LCG 的 `seed * 1103515245 + 12345` 被除数超 2^31，magic fast path 的
+边界检查 `cmp rax, 2^31-1; jg idiv` **永远跳到慢路径 IDIV**。
+
+### 13.2 Mersenne 折叠
+
+2147483647 = 2^31 - 1 是 Mersenne 数，有恒等式：
+
+```
+x mod (2^k - 1) = fold(fold(x))    where fold(v) = (v & M) + (v >> k)
+```
+
+对 64 位被除数只需两次 AND/SHR/ADD（无乘法、无 2^31 边界限制），
+负数用 sign 修正（r = (r^sign)-sign）。20 万随机大数穷举验证零错误。
+
+### 13.3 效果（native）
+
+| 基准 | 之前 | 之后 |
+|---|---|---|
+| LCG 核心 (b_lcg) | 20.98 ns/iter | **6.9 ns/iter** |
+| 完整 branch | ~37 ns/iter | **22.1 ns/iter** |
+| branch 总时间 | ~11 ms | **6.6 ms** |
+
+全量回归 `95 examples + 96 guards` 全绿（含负数取模一致性用例）。
+守卫同时接受 magic 乘法与 Mersenne 折叠两种合法 fast 形式。
+
+### 13.4 意义
+
+这印证了之前分解报告的结论：**branch 的瓶颈不是分派方式，是 64 位除法**。
+前面几轮优化间接跳转/跳转表方向没错但不打痛点；这次直接命中 +19.75ns 的最大项。
+
+sparse 维度也用同一个 LCG（模 2147483647），所以这次修复对它也有效——
+只是 sparse 目前整体回落 template（native 不支持 POOL），要等 native 子集扩展才能体现。
