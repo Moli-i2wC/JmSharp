@@ -1509,7 +1509,12 @@ size_t ChangeTable::ext_count(uint32_t owner) const {
 Interpreter::Interpreter(const LoadedMsrt& m, FfiRuntime& ffi,
                          JerComponents& comps, RunOptions opt)
     : m_(m), ffi_(ffi), opt_(opt),
-      pool_(*comps.pools), change_(*comps.change) {}
+      pool_(*comps.pools), change_(*comps.change) {
+    // Preallocate the frame pool so no Frame is constructed on the call path.
+    // 512 is the JER's documented call-depth limit (push_frame enforced it),
+    // so the pool can never need to grow during execution.
+    frame_pool_.resize(512);
+}
 
 int64_t& Interpreter::slot_ref(Frame& f, uint8_t reg) {
     // Whitepaper 3.4: the low nibble is the platform-independent slot number;
@@ -1523,7 +1528,7 @@ int64_t Interpreter::slot_val(const Frame& f, uint8_t reg) {
 void Interpreter::push_frame(uint32_t target, const Frame& caller, uint8_t ret_dst) {
     if (target >= m_.functions.size())
         fk(EK_RANGE, "call target out of range: " + std::to_string(target));
-    if (frames_.size() >= 512) fk(EK_RANGE, "call stack overflow");
+    if (frames_size() >= 512) fk(EK_RANGE, "call stack overflow");
     Frame nf;
     nf.func_index = target;
     nf.pc = 0;
@@ -1531,18 +1536,18 @@ void Interpreter::push_frame(uint32_t target, const Frame& caller, uint8_t ret_d
     spill_init(nf, std::max<size_t>(8, m_.functions[target].spill_count), 0);
     nf.ret_dst = ret_dst;
     nf.has_ret = true;
-    frames_.push_back(std::move(nf));
+    frames_push(std::move(nf));
 }
 
 void Interpreter::finish_frame(int64_t value) {
-    bool    has_ret = frames_.back().has_ret;
-    uint8_t ret_dst = frames_.back().ret_dst;
-    frames_.pop_back();
-    if (frames_.empty()) {
+    bool    has_ret = frames_back().has_ret;
+    uint8_t ret_dst = frames_back().ret_dst;
+    frames_pop();
+    if (frames_empty()) {
         result_.value = value;
         return;
     }
-    Frame& caller = frames_.back();
+    Frame& caller = frames_back();
     if (has_ret) slot_ref(caller, ret_dst) = value;
     ++caller.pc;   // step over the CALL / DISPATCH instruction
 }
@@ -1585,7 +1590,7 @@ RunResult Interpreter::run_loop(uint32_t start_func,
                                 const int64_t* args, uint32_t argc) {
     result_ = RunResult{};
     err_kind_ = EK_NONE;
-    frames_.clear();
+    frames_clear();
     logic_.clear();
 
     if (start_func >= m_.functions.size())
@@ -1596,7 +1601,7 @@ RunResult Interpreter::run_loop(uint32_t start_func,
     f0.has_ret = false;
     if (args)
         for (uint32_t i = 0; i < argc && i < SLOT_COUNT; ++i) f0.regs[i] = args[i];
-    frames_.push_back(std::move(f0));
+    frames_push(std::move(f0));
 
     // The handler sits OUTSIDE the step loop: one landing pad per run instead
     // of one per instruction. `handle_error` rewinds the frame's pc, so
@@ -1604,15 +1609,15 @@ RunResult Interpreter::run_loop(uint32_t start_func,
     for (;;) {
         try {
             for (;;) {
-                if (frames_.empty()) return result_;
+                if (frames_empty()) return result_;
                 if (step_once() == StepOutcome::DONE) return result_;
             }
         } catch (const JmsError& e) {
             // Where were we? Snapshot BEFORE unwinding: handle_error pops
             // frames, so the failing frame is gone by the time we rethrow.
             const uint32_t at_func =
-                frames_.empty() ? 0u : frames_.back().func_index;
-            const uint32_t at_pc = frames_.empty() ? 0u : frames_.back().pc;
+                frames_empty() ? 0u : frames_back().func_index;
+            const uint32_t at_pc = frames_empty() ? 0u : frames_back().pc;
             // Fatal errors bypass every handler (pool exhaustion, step budget,
             // internal faults). Everything else unwinds to the nearest `try`.
             if (e.fatal || !handle_error(e.code, e.kind)) {
@@ -1629,8 +1634,8 @@ RunResult Interpreter::run_loop(uint32_t start_func,
 
 bool Interpreter::handle_error(int64_t code, int64_t kind) {
     err_kind_ = kind;
-    while (!frames_.empty()) {
-        Frame& f = frames_.back();
+    while (!frames_empty()) {
+        Frame& f = frames_back();
         if (!f.handlers.empty()) {
             Handler& h = f.handlers.back();
             h.caught    = true;
@@ -1639,7 +1644,7 @@ bool Interpreter::handle_error(int64_t code, int64_t kind) {
             f.pc = h.catch_pc;
             return true;
         }
-        frames_.pop_back();        // the error crosses this frame
+        frames_pop();        // the error crosses this frame
     }
     return false;
 }
@@ -1652,11 +1657,11 @@ Interpreter::StepOutcome Interpreter::step_once() {
         fk(EK_STEP, "step limit exceeded (possible infinite loop)", true);
 
     {
-        Frame& f = frames_.back();
+        Frame& f = frames_back();
         const LoadedFunction& fn = m_.functions[f.func_index];
         if (f.pc >= fn.insts.size()) {   // implicit RET_VOID
             finish_frame(0);
-            return frames_.empty() ? StepOutcome::DONE : StepOutcome::CONTINUE;
+            return frames_empty() ? StepOutcome::DONE : StepOutcome::CONTINUE;
         }
 
         const IRInst& in = fn.insts[f.pc];
@@ -1857,7 +1862,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 h.catch_pc  = static_cast<uint32_t>(in.imm);
                 h.try_pc    = f.pc + 1;
                 h.watermark = pool_.watermark();
-                h.try_depth = static_cast<uint32_t>(frames_.size());
+                h.try_depth = static_cast<uint32_t>(frames_size());
                 h.code_slot = static_cast<uint8_t>(in.src1);
                 h.wundo     = (in.flags & 1) != 0;   // body has again(wundo)
                 f.handlers.push_back(h);
@@ -2046,7 +2051,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                                    std::to_string(bytes));
                 slot_ref(f, in.dst) = pool_.alloc_typed(
                     htype ? htype : HT_RAW, 0, static_cast<uint32_t>(bytes),
-                    form != 0, static_cast<uint32_t>(frames_.size()));
+                    form != 0, static_cast<uint32_t>(frames_size()));
                 break;
             }
             case IR_POOL_FREE:
@@ -2651,9 +2656,9 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     std::ostringstream s; s << std::hex << static_cast<int>(in.opcode); return s.str();
                 }());
         }
-        if (advance) ++frames_.back().pc;
+        if (advance) ++frames_back().pc;
     }
-    return frames_.empty() ? StepOutcome::DONE : StepOutcome::CONTINUE;
+    return frames_empty() ? StepOutcome::DONE : StepOutcome::CONTINUE;
 }
 
 // ---------------------------------------------------------------------------
@@ -2675,7 +2680,7 @@ int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
 
         // The service Interpreter is long-lived: the logic stack and any
         // dispatch-slot state must survive across service calls (6.1).
-        frames_.clear();
+        frames_clear();
         Frame f;
         f.func_index = func_index;
         f.pc = pc;
@@ -2684,21 +2689,21 @@ int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
         for (uint32_t i = 0; i < frame_count; ++i)
             spill_ref(f, i) = frame[i];
         f.has_ret = false;
-        frames_.push_back(std::move(f));
+        frames_push(std::move(f));
 
         // A CALL/DISPATCH pushes a frame; keep stepping until control returns
         // to the translated function (or the entry frame finishes).
-        const size_t depth = frames_.size();
+        const size_t depth = frames_size();
         uint32_t guard = 0;
         do {
             if (step_once() == StepOutcome::DONE) break;
             if (++guard > 10000000u)
                 fk(EK_STEP, "service: step limit exceeded inside a call");
-        } while (frames_.size() > depth ||
-                 (!frames_.empty() && frames_.back().pc == pc));
+        } while (frames_size() > depth ||
+                 (!frames_empty() && frames_back().pc == pc));
 
-        if (!frames_.empty()) {
-            const Frame& out = frames_.back();
+        if (!frames_empty()) {
+            const Frame& out = frames_back();
             std::copy(out.regs, out.regs + SLOT_COUNT, slots);
             const size_t n = std::min<size_t>(frame_count, spill_size(out));
             for (size_t i = 0; i < n; ++i) frame[i] = spill_ref(

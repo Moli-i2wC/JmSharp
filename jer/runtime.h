@@ -405,6 +405,39 @@ private:
         std::vector<Handler> handlers;
     };
 
+    // ---- frame pool -------------------------------------------------------
+    // Frames are REUSED, not constructed/destroyed per call. `push_frame` used
+    // to build a Frame (with its two vectors) and `finish_frame` destroy it --
+    // for fib(24) that is 46k constructor+destructor pairs. The pool keeps the
+    // storage and the vectors' capacity; only the fields are reset.
+    std::vector<Frame> frame_pool_;
+    uint32_t           frame_n_ = 0;
+    Frame& frames_back() { return frame_pool_[frame_n_ - 1]; }
+    const Frame& frames_back() const { return frame_pool_[frame_n_ - 1]; }
+    size_t frames_size() const { return frame_n_; }
+    bool   frames_empty() const { return frame_n_ == 0; }
+    void   frames_clear() { frame_n_ = 0; }
+    void   frames_pop() { if (frame_n_) --frame_n_; }
+    void   frames_push(Frame&& f) {
+        if (frame_n_ < frame_pool_.size()) {
+            Frame& slot = frame_pool_[frame_n_];
+            slot.func_index = f.func_index;
+            slot.pc         = f.pc;
+            std::memcpy(slot.regs, f.regs, sizeof slot.regs);
+            slot.spill_n = f.spill_n;
+            std::memcpy(slot.spill, f.spill, sizeof slot.spill);
+            slot.spill_over.swap(f.spill_over);
+            slot.ret_dst = f.ret_dst;
+            slot.has_ret = f.has_ret;
+            slot.handlers.clear();            // keep the capacity
+            slot.handlers.swap(f.handlers);
+            ++frame_n_;
+            return;
+        }
+        frame_pool_.push_back(std::move(f));
+        ++frame_n_;
+    }
+
     const LoadedMsrt& m_;
     FfiRuntime&       ffi_;
     RunOptions        opt_;

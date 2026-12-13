@@ -1333,3 +1333,33 @@ native 相反：它已经内联了 `div_magic`，不需要 IR 层展开。
 
 `bench --json` 输出翻译后的字节数。本机时间抖动 2–10 倍（同程序 29ms / 72ms），
 百分比级别的优化只能靠字节数判断。当前 arith：**883 字节 / 12 条 IR**。
+
+
+---
+
+## 6.30 帧池：调用路径不再构造/析构 Frame（2026-12-13 落地）
+
+`push_frame` / `finish_frame` 原来是 `deque<Frame>` 的 push_back/pop_back，
+每帧都会构造一次 Frame（含两个 `std::vector`）再析构。`fib(24)` = 46368 次调用
+= 46368 对构造+析构。
+
+现在：
+
+```cpp
+std::vector<Frame> frame_pool_;   // 构造时 resize(512) —— 512 是 JER 的调用深度上限
+uint32_t           frame_n_ = 0;  // 当前深度
+```
+
+- `frames_push`：栈未满时**复用**池槽，只重置字段；两个 vector 用 `swap` 换出旧内容，
+  **容量留用**（下一次不再分配）。
+- `frames_pop`：只 `--frame_n_`，不析构。
+- `frames_clear`：`frame_n_ = 0`。
+
+复用的正确性靠"逐字段重置"：`func_index/pc/regs/spill/spill_n/ret_dst/has_ret`
+全部重写，`handlers` 先 `clear()` 再 `swap`（不继承上一个调用的 try 栈）。
+
+顺带修了两处：`spill` 区在 6.29 之前是 `std::vector`（每次 assign = malloc），
+现在是内联 `int64_t spill[8]` + 溢出 vector。
+
+验证：95 examples + 91 guards。**性能数字本轮不可用** —— 采样期间机器负载
+达到 11.75x（连 C 侧的基准都被拖慢 4 倍），归一化在校准本身失效时没有意义。
