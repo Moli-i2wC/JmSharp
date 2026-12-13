@@ -409,3 +409,27 @@ imul   %r11          ; 128 位乘积
 它对超 2^31 的 seed 做 `% 2147483647` 走 magic（无 IDIV、无分支）。
 我们的 Mersenne 折叠避免了 IDIV 但要 2 次 fold + 条件跳转 + sign 处理，
 仍比 C 的纯 ALU 序列长。这是 branch 剩余 ~15ns 中除间接跳转外的主要来源。
+
+---
+
+## 15. 两次失败尝试的记录（2026-12-13）
+
+### 15.1 LOAD/STORE 窄同步（第三次踩同一坑）
+
+想给 sparse 提速，尝试把 LOAD/STORE 加入 `narrow_sync`（只同步 src1/src2/dst，
+而非全部 16 slot）。`narrow_slots` 的定义看起来正确，但全量回归
+`lang_array` 从 42 变 32。**已回退**。
+
+这是同一个坑的第三次出现（注释里已有警告 "a[0] read back as 0"）。根因未完全定位：
+LOAD handler 除 in.* 外还会读 handle 指向的 block（通过 pool），若 handle 本身在
+一个"spilled holder"里，窄同步漏掉的 slot 恰好是它。**结论：LOAD/STORE 必须 FULL sync**。
+
+### 15.2 branch 剩余开销 = 分支预测固有成本
+
+分解显示 branch 现在是：空循环 1.49 + LCG 5.33 + mod8/acc 1.39 + 8路分派 13.54 ns。
+对比 C 反汇编：C 用完全相同的间接跳转（`movslq table[idx]; add; jmp *rax`），
+8 路随机分派的 +13.5ns 是 CPU BTB 预测失败的固有成本，**C 也付**。
+
+C 的总时间低，是因为它的 LCG 用 64 位 magic（128 位 imul 无分支），
+而我们的 Mersenne 折叠要 2 次 fold + 条件跳转。进一步压缩需要实现 Hacker's
+Delight 的 `magicu(2^31-1)` 64 位变体——这是明确可做但收益有限的一项。
