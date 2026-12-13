@@ -494,6 +494,10 @@ private:
 
     struct TryCtx { size_t exit_label; size_t loop_depth; };
     std::vector<TryCtx> tries_;
+    // Variables whose value is a LITERAL at their declaration (`int i = 0`).
+    // Only used by the bounded-loop proof below; any assignment or rebinding
+    // erases the entry, so a stale value can never justify dropping a guard.
+    std::map<std::string, int64_t> const_int_;
     // Origin table (`out_.origins`) + the id currently being emitted.
     uint16_t cur_origin_ = 0;
     uint16_t add_origin(const std::string& name, size_t line) {
@@ -958,9 +962,122 @@ private:
     size_t new_label() { labels_.push_back(Label{}); return labels_.size() - 1; }
     void   mark(size_t id) { labels_[id].target = static_cast<int>(here()); }
 
-    void emit_jump(uint8_t op, uint8_t cond, size_t label) {
-        emit(make_inst(op, 0, cond, 0, 0));
+    void emit_jump(uint8_t op, uint8_t cond, size_t label, uint8_t flags = 0) {
+        IRInst j = make_inst(op, 0, cond, 0, 0);
+        j.flags = flags;
+        emit(j);
         fixups_.push_back({here() - 1, label});
+    }
+
+    // ---- bounded-loop proof (docs/FIXPLAN.md P10.3) ----------------------
+    // A `while (i < N) { ...; i = i + k }` whose counter starts at a known
+    // literal, is written EXACTLY ONCE (that increment), never escapes, and
+    // cannot overflow, has a trip count decided at compile time. Its back edge
+    // needs no step accounting: the JER's "possible infinite loop" guard exists
+    // to stop runaway programs, and this one provably terminates.
+    //
+    // Every condition is conservative on purpose. A wrong "bounded" answer
+    // means a genuinely infinite loop runs forever -- worse than a slow loop.
+    struct LoopScan {
+        int     writes  = 0;
+        int64_t step    = 0;
+        bool    jumps   = false;   // break / continue / return
+        bool    opaque  = false;   // anything we cannot reason about
+    };
+    static bool mentions(const Expr& e, const std::string& v) {
+        if (e.kind == ExprKind::Var && e.name == v) return true;
+        for (const auto& c : e.args) if (mentions(*c, v)) return true;
+        if (e.a && mentions(*e.a, v)) return true;
+        if (e.b && mentions(*e.b, v)) return true;
+        return false;
+    }
+    static void scan_expr(const Expr& e, const std::string& v, LoopScan& s) {
+        // READING the counter is fine (`acc = acc + i*3`), but passing it to a
+        // call could let the callee write it through an alias, so a call with
+        // the counter as an argument makes the loop opaque. (The first version
+        // treated every mention as opaque and the proof never fired.)
+        if (e.kind == ExprKind::Call) {
+            for (const auto& c : e.args)
+                if (mentions(*c, v)) { s.opaque = true; return; }
+        }
+        for (const auto& c : e.args) scan_expr(*c, v, s);
+        if (e.a) scan_expr(*e.a, v, s);
+        if (e.b) scan_expr(*e.b, v, s);
+        if (e.lbody) {
+            for (const auto& st : *e.lbody) scan_stmt(*st, v, s);
+        }
+    }
+    static void scan_stmt(const Stmt& st, const std::string& v, LoopScan& s) {
+        switch (st.kind) {
+            case StmtKind::Break:
+            case StmtKind::Continue:
+            case StmtKind::Return:
+                s.jumps = true;
+                return;
+            case StmtKind::Assign:
+                if (st.name == v) {
+                    // Only `v = v + k` counts; anything else (including
+                    // `v = v * 2`, a call result, a shadowing declaration)
+                    // makes the counter opaque.
+                    ++s.writes;
+                    if (st.expr && st.expr->kind == ExprKind::Binary &&
+                        (st.expr->op == "+") && st.expr->a &&
+                        st.expr->a->kind == ExprKind::Var &&
+                        st.expr->a->name == v && st.expr->b &&
+                        st.expr->b->kind == ExprKind::IntLit) {
+                        s.step = st.expr->b->ival;
+                    } else {
+                        s.opaque = true;
+                    }
+                    if (st.expr) scan_expr(*st.expr, "(none)", s);  // no-op
+                    return;
+                }
+                if (st.expr) scan_expr(*st.expr, v, s);
+                return;
+            case StmtKind::VarDecl:
+                if (st.name == v) { s.opaque = true; return; }  // shadowing
+                if (st.expr) scan_expr(*st.expr, v, s);
+                return;
+            case StmtKind::If:
+            case StmtKind::While:
+            case StmtKind::For:
+            case StmtKind::Switch:
+            case StmtKind::Try:
+                // Control flow inside the body can change how many times the
+                // increment runs, so a counter touched in ANY nested statement
+                // is not provable by this (deliberately trivial) analysis.
+                if (st.expr) scan_expr(*st.expr, v, s);
+                for (const auto& c : st.body) scan_stmt(*c, v, s);
+                for (const auto& c : st.else_body) scan_stmt(*c, v, s);
+                if (st.update) scan_stmt(*st.update, v, s);
+                if (s.writes > 1 || s.step != 0) s.opaque = true;
+                return;
+            default:
+                if (st.expr) scan_expr(*st.expr, v, s);
+                if (st.index) scan_expr(*st.index, v, s);
+                for (const auto& c : st.body) scan_stmt(*c, v, s);
+                return;
+        }
+    }
+    // True when the loop provably terminates.
+    bool bounded_loop(const Expr& cond, const std::vector<StmtPtr>& body) {
+        if (cond.kind != ExprKind::Binary) return false;
+        if (cond.op != "<" && cond.op != "<=") return false;
+        if (!cond.a || cond.a->kind != ExprKind::Var) return false;
+        if (!cond.b || cond.b->kind != ExprKind::IntLit) return false;
+        const std::string& v = cond.a->name;
+        auto ci = const_int_.find(v);
+        if (ci == const_int_.end()) return false;      // start not a literal
+        LoopScan sc;
+        for (const auto& st : body) scan_stmt(*st, v, sc);
+        if (sc.jumps || sc.opaque || sc.writes != 1 || sc.step <= 0) return false;
+        // Overflow: the last executed increment is i+step at most, so requiring
+        // limit + step + 1 <= INT64_MAX keeps the counter monotonically
+        // increasing and the comparison honest.
+        __int128 max_i = (__int128)cond.b->ival + (__int128)sc.step + 1;
+        if (max_i > (__int128)INT64_MAX) return false;
+        if (ci->second > cond.b->ival) return true;    // never enters: also bounded
+        return true;
     }
 
     int temp(size_t line) {
@@ -3290,6 +3407,12 @@ private:
                 vi.cls = (decl == JType::Obj) ? s.type_name : std::string();
                 vars_[s.name] = vi;
                 store_var(vi, v, s.line);
+                // Remember a literal initialiser: the bounded-loop proof needs
+                // to know the counter's starting value.
+                const_int_.erase(s.name);
+                if (decl == JType::Int && s.expr &&
+                    s.expr->kind == ExprKind::IntLit && s.array_len == 0)
+                    const_int_[s.name] = s.expr->ival;
                 break;
             }
             case StmtKind::ChangeLoad: {
@@ -3322,6 +3445,8 @@ private:
                 break;
             }
             case StmtKind::Assign: {
+                // Any write invalidates the "literal initialiser" fact.
+                const_int_.erase(s.name);
                 auto it = vars_.find(s.name);
                 // `x = v` inside a method, where `x` is a field: that is
                 // `this.x = v`, so it goes through the handle.
@@ -3977,9 +4102,12 @@ private:
                 size_t l_done = new_label();
                 emit_jump(IR_BRANCH_FALSE, R(c.reg), l_done);
                 loops_.push_back({l_loop, l_done});
+                // Proven BEFORE codegen of the body: the proof looks at the AST,
+                // not at the emitted instructions.
+                const bool bounded = bounded_loop(*s.expr, s.body);
                 gen_scoped(s.body);
                 loops_.pop_back();
-                emit_jump(IR_JUMP, 0, l_loop);
+                emit_jump(IR_JUMP, 0, l_loop, bounded ? 1 : 0);
                 mark(l_done);
                 break;
             }

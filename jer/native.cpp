@@ -751,13 +751,23 @@ std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
                 }
                 break;
             case IR_JUMP:
-                if (in.imm <= static_cast<int64_t>(pc)) emit_step_guard(e, limit_fixups);
+                // A compile-time-proved loop (flags bit0, see codegen's
+                // bounded_loop) cannot run forever, so its back edge needs no
+                // step accounting -- four instructions removed from EVERY
+                // iteration. BRANCH_* never carries the bit, so it is unaffected.
+                if (!(in.flags & 1) && in.imm <= static_cast<int64_t>(pc))
+                    emit_step_guard(e, limit_fixups);
                 e.b(0xE9);
                 fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
                 e.i32(0);
                 break;
             case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
-                if (in.imm <= static_cast<int64_t>(pc)) emit_step_guard(e, limit_fixups);
+                // A compile-time-proved loop (flags bit0, see codegen's
+                // bounded_loop) cannot run forever, so its back edge needs no
+                // step accounting -- four instructions removed from EVERY
+                // iteration. BRANCH_* never carries the bit, so it is unaffected.
+                if (!(in.flags & 1) && in.imm <= static_cast<int64_t>(pc))
+                    emit_step_guard(e, limit_fixups);
                 emit_load_slot(e, a, 0);
                 e.seq({0x48, 0x85, 0xC0, 0x0F});
                 e.b(in.opcode == IR_BRANCH_TRUE ? 0x85 : 0x84);
@@ -1011,13 +1021,23 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 break;
             }
             case IR_JUMP:
-                if (in.imm <= static_cast<int64_t>(pc)) emit_step_guard(e, limit_fixups);
+                // A compile-time-proved loop (flags bit0, see codegen's
+                // bounded_loop) cannot run forever, so its back edge needs no
+                // step accounting -- four instructions removed from EVERY
+                // iteration. BRANCH_* never carries the bit, so it is unaffected.
+                if (!(in.flags & 1) && in.imm <= static_cast<int64_t>(pc))
+                    emit_step_guard(e, limit_fixups);
                 e.b(0xE9);
                 fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
                 e.i32(0);
                 break;
             case IR_BRANCH_TRUE: case IR_BRANCH_FALSE: {
-                if (in.imm <= static_cast<int64_t>(pc)) emit_step_guard(e, limit_fixups);
+                // A compile-time-proved loop (flags bit0, see codegen's
+                // bounded_loop) cannot run forever, so its back edge needs no
+                // step accounting -- four instructions removed from EVERY
+                // iteration. BRANCH_* never carries the bit, so it is unaffected.
+                if (!(in.flags & 1) && in.imm <= static_cast<int64_t>(pc))
+                    emit_step_guard(e, limit_fixups);
                 uint8_t s = gpr_operand(e, p_, in.src1, GPR_TMP1);
                 e.b(rex_rr(s, s)); e.b(0x85);
                 e.b(static_cast<uint8_t>(0xC0 | ((s & 7) << 3) | (s & 7)));

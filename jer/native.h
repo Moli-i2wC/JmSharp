@@ -92,9 +92,9 @@ public:
     // Bump this whenever the emitter can produce different machine code for
     // the same IR. The cache path embeds it, so a stale `.ump` from an older
     // emitter can never be served to a newer one.
-    // r6: self-moves are no longer emitted (the compile-time peephole folds
-    // MOV_IMM+MOV_REG into one load and leaves a self-move as the marker).
-    static const char* revision() { return "r6"; }
+    // r8: back edges of compile-time-proved bounded loops skip the step guard
+    // (all four emission strategies), plus the r6/r7 peephole changes.
+    static const char* revision() { return "r8"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never

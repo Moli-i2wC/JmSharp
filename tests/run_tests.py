@@ -1115,6 +1115,56 @@ def run_code_size_check():
     return 1
 
 
+def run_bounded_guard_check():
+    """The bounded-loop proof must be SOUND.
+
+    A loop whose counter only ever increases is provably finite, so its back
+    edge drops the step guard (4 instructions per iteration). A loop WITHOUT
+    the increment must keep it -- a wrong "bounded" verdict would let a real
+    infinite loop run forever, which is worse than a slow loop."""
+    # (a) counter never advances -> NOT bounded -> step limit must still fire.
+    bad = BUILD / "_unbounded.jms"
+    bad.write_text("int main() {\n"
+                   "    int i = 0;\n"
+                   "    while (i < 10) { }\n"
+                   "    return 0;\n"
+                   "}\n", encoding="utf-8")
+    bimg = BUILD / "_unbounded.msrt"
+    invoke(["-build", str(bad), str(bimg)])
+    r = invoke(["run", str(bimg)], expect_ok=False)
+    if "step limit exceeded" not in (r.stdout + r.stderr):
+        raise AssertionError("a non-terminating loop was not caught://n%s%s"
+                             % (r.stdout, r.stderr))
+    # (b) `while (i < N) { ...; i = i + 1 }` IS bounded -> the back edge is marked.
+    good = BUILD / "_bounded.jms"
+    good.write_text("int main() {\n"
+                    "    int i = 0;\n"
+                    "    int acc = 0;\n"
+                    "    while (i < 100) { acc = acc + i; i = i + 1; }\n"
+                    "    return acc % 100;\n"
+                    "}\n", encoding="utf-8")
+    gimg = BUILD / "_bounded.msrt"
+    invoke(["-build", str(good), str(gimg)])
+    d = invoke(["dump", str(gimg)]).stdout
+    if not any("JUMP" in ln and "f=1" in ln for ln in d.splitlines()):
+        raise AssertionError("the bounded back edge carries no marker://n%s" % d)
+    # (c) a break inside the body keeps the guard (conservative on purpose).
+    brk = BUILD / "_bounded_break.jms"
+    brk.write_text("int main() {\n"
+                   "    int i = 0;\n"
+                   "    while (i < 100) { if (i > 5) { break; } i = i + 1; }\n"
+                   "    return i;\n"
+                   "}\n", encoding="utf-8")
+    kimg = BUILD / "_bounded_break.msrt"
+    invoke(["-build", str(brk), str(kimg)])
+    d2 = invoke(["dump", str(kimg)]).stdout
+    if any("JUMP" in ln and "f=1" in ln for ln in d2.splitlines()):
+        raise AssertionError("a loop containing `break` was marked bounded://n%s" % d2)
+    print("  %-24s OK  (sound: no-increment kept, bounded marked, break kept)"
+          % "bounded-loop proof")
+    return 1
+
+
 def run_abi_slot_check():
     """ABI slots (P8): a mangled C++ name is claimed by the cxx slot and
     lowered to its C symbol; an unresolvable one names the slots that were
@@ -1571,7 +1621,8 @@ def main():
                + run_bundle_check()
                + run_origin_check()
                + run_abi_slot_check()
-               + run_code_size_check())
+               + run_code_size_check()
+               + run_bounded_guard_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 
