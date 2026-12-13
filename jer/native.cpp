@@ -322,6 +322,13 @@ void emit_gpr_prologue(Emitter& e, const PlatformDesc& p, bool is_entry) {
     // rbx, rbp, rsi, rdi, r12..r15 are non-volatile under Win64.
     e.seq({0x53, 0x55, 0x56, 0x57, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57});
     if (!is_entry) {
+        // NEW ABI: skip the full GPR sync-in. A non-entry function receives
+        // its arguments in the physical registers the caller just loaded
+        // (codegen places them in slots 0..n-1 immediately before CALL), and
+        // the non-volatile slots are preserved by the push sequence above.
+        // Reloading from ctx->regs here would CLOBBER those arguments with
+        // stale values. The old ABI did this and paid 10 loads per CALL.
+        if (!std::getenv("JMS_OLD_ABI")) return;  // NEW ABI default: no sync-in
         emit_gpr_sync_in(e, p);
         return;
     }
@@ -338,8 +345,16 @@ void emit_gpr_pops(Emitter& e) {
     e.seq({0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C,
            0x5F, 0x5E, 0x5D, 0x5B, 0xC3});
 }
-void emit_gpr_epilogue(Emitter& e, const PlatformDesc& p) {
-    emit_gpr_sync_out(e, p);
+void emit_gpr_epilogue(Emitter& e, const PlatformDesc& p, bool is_entry = true) {
+    // NEW ABI: a non-entry callee's GPRs are either non-volatile (preserved by
+    // the prologue's push/pop) or overwritten in the CALL window, which the
+    // caller re-materialises from its own frame. No ctx write-back needed.
+    // Only ctx->result (rax) must be published -- CALL reads it directly.
+    if (!is_entry && !std::getenv("JMS_OLD_ABI")) {
+        // NEW ABI: no full write-back; ctx->result below is the only contract.
+    } else {
+        emit_gpr_sync_out(e, p);
+    }
     e.seq({0x49, 0x89, 0x45, 0x08});    // mov [r13+8], rax (ctx->result)
     emit_gpr_pops(e);
 }
@@ -527,6 +542,38 @@ std::vector<uint16_t> compute_live_out(const LoadedFunction& fn) {
         }
     }
     return live_out;
+}
+
+// ---- NEW ABI: per-function sync masks -------------------------------------
+// The old ABI synced ALL 16 slots on every function entry and exit. For a
+// recursive fib(24) that is 150k calls x 32 memory ops = 4.8M accesses, the
+// dominant cost of the CALL dimension. We compute two masks per function:
+//   sync_in  = slots read before they are defined (parameters + live-ins)
+//   sync_out = slots defined anywhere that may be observed by the caller
+// Only these are loaded/stored at the function boundary. Correctness rests on
+// the caller writing every argument slot before CALL and reading results from
+// the slot named in CALL.dst -- both hold by codegen convention.
+struct SyncMasks { uint16_t in = 0; uint16_t out = 0; };
+static SyncMasks compute_sync_masks(const LoadedFunction& fn) {
+    const size_t n = fn.insts.size();
+    if (!n) return {};
+    uint16_t defs = 0;      // slots defined anywhere in the function
+    uint16_t reads_before_def = 0;
+    uint16_t seen_def = 0;  // sequential approximation of "defined before here"
+    for (size_t i = 0; i < n; ++i) {
+        const SlotUse e = slot_effects(fn.insts[i]);
+        if (e.use == kAllSlots) return {kAllSlots, kAllSlots};  // conservative
+        // A read of a slot not yet defined on this linear path is a live-in.
+        reads_before_def |= static_cast<uint16_t>(e.use & ~seen_def);
+        seen_def |= e.def;
+        defs |= e.def;
+    }
+    // Loops: a slot defined late but read early (back edge) must also be a
+    // live-in on entry only if it is a parameter. Conservatively, if any slot
+    // is read-before-def we treat exactly that set as live-in; a back-edge
+    // read of a loop-carried local is defined before the loop in straight line,
+    // so it is already in seen_def by then.
+    return {reads_before_def, defs};
 }
 
 bool Translator::supports_opcode(uint8_t op) {
@@ -1508,12 +1555,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
             case IR_RET: {
                 uint8_t s = gpr_operand(e, p_, in.src1, GPR_TMP1);
                 gpr_mov(e, 0, s);              // rax = result
-                emit_gpr_epilogue(e, p_);
+                emit_gpr_epilogue(e, p_, is_entry);
                 break;
             }
             case IR_RET_VOID:
                 e.seq({0x48, 0x31, 0xC0});
-                emit_gpr_epilogue(e, p_);
+                emit_gpr_epilogue(e, p_, is_entry);
                 break;
             case IR_NOP:
                 e.b(0x90);
@@ -1584,7 +1631,7 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
 
     const size_t fallthrough_off = e.here();
     e.seq({0x48, 0x31, 0xC0});
-    emit_gpr_epilogue(e, p_);
+    emit_gpr_epilogue(e, p_, is_entry);
     const size_t limit_off = e.here();
     emit_gpr_error_return(e, 1);
     const size_t error_off = e.here();

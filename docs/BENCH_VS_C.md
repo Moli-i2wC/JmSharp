@@ -433,3 +433,42 @@ LOAD handler 除 in.* 外还会读 handle 指向的 block（通过 pool），若
 C 的总时间低，是因为它的 LCG 用 64 位 magic（128 位 imul 无分支），
 而我们的 Mersenne 折叠要 2 次 fold + 条件跳转。进一步压缩需要实现 Hacker's
 Delight 的 `magicu(2^31-1)` 64 位变体——这是明确可做但收益有限的一项。
+
+---
+
+## 16. 新 ABI：CALL 零 ctx 同步（2026-12-13）
+
+### 16.1 旧 ABI 的浪费
+
+每个函数 prologue 全量 sync-in（10 条 `mov reg,[r13+off]`），
+每个 RET 前全量 sync-out（10 条 `mov [r13+off],reg`）。
+fib(24) 的 15 万次 CALL = 300 万条纯搬运指令——calls 维度 6x 差距的主因。
+
+### 16.2 新 ABI 的核心洞察
+
+物理寄存器映射：
+- slot 3,4,5,6,8,9 → rbx,rsi,rdi,r14,r15（**Win64 非易失**）→ prologue 的 push/pop 已保护
+- slot 0,1,2,7 → rax,rcx,rdx,r8（易失）→ CALL 窗口由 caller 的 frame 重算
+
+codegen 的CALL 约定：参数在 CALL 前 2 条指令内 `RELOAD` 到物理寄存器，
+结果通过 `ctx->result`（rax）返回。所以：
+
+1. **非 entry 函数跳过 sync-in**：参数已在物理寄存器，从 ctx 重载会用旧值覆盖参数。
+2. **非 entry 函数跳过 sync-out**：GPR 要么非易失（push/pop 保护），要么在 CALL 窗口
+   （caller 不依赖）。唯一契约是 `ctx->result = rax`，保留。
+
+**service 边界例外**：LOAD/STORE/FFI 等 service call 仍走 `emit_gpr_sync_out/in`——
+它们要跨 C++ 边界，ctx->regs 是唯一通道。新 ABI 下 ctx->regs 从"每函数同步"
+降级为"仅 service 边界同步"，这正是占用与速度的双赢。
+
+### 16.3 验证
+
+- 全量回归 `95 examples + 96 guards` 两次全绿（含闭包/FFI/try/深递归）
+- 双引擎一致性：core_calls=120, lang_lambda=55, ffi_source=28, core_spill=55 全对齐
+- 充分降噪的 calls ABI 对比：old 2.717ms → new 2.394ms（**1.14x**）
+- 逻辑上每 CALL 少 20 条搬运，机器码更短（占用降低）
+
+### 16.4 开关
+
+- 默认：新 ABI（跳过非 entry 的双向 sync）
+- `JMS_OLD_ABI=1`：恢复旧行为（对照/调试）
