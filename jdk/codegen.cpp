@@ -475,6 +475,12 @@ private:
         class_logic_;
     int            temp_base_ = TEMP_BASE;
     uint32_t       next_var_ = kHolderTop;   // holder allocates DOWNWARD
+    // Lower bound of the variable holder. Default kHolderBase (8): the upper
+    // two GPRs, with temps free to use r0..r7. For a function with NO CALL,
+    // nothing overwrites r0..r7, so the holder can grow down to 4 and hold six
+    // variables in GPRs -- this is what kills the RELOAD/ADD/SPILL per arm in
+    // a dense-dispatch loop (branch: acc and r were both forced to frame).
+    uint32_t       holder_base_ = kHolderBase;
     std::vector<Label>  labels_;
     std::vector<std::pair<size_t, size_t>> loops_;  // (continue, break) labels
     // Active try blocks: exit label + the loop depth they were opened at, so
@@ -1080,6 +1086,41 @@ private:
         return true;
     }
 
+    // ---- call-free function detection ------------------------------------
+    // A CALL lowers its arguments into r0..r(n-1) and may clobber the whole
+    // public window; a variable parked there would be corrupted. If there is
+    // no CALL anywhere in the body, the window is just scratch between
+    // statements, so variables may live in it. The scan is deliberately
+    // conservative: any construct we cannot inspect counts as a call.
+    static bool expr_has_call(const Expr& e) {
+        if (e.kind == ExprKind::Call) return true;
+        for (const auto& a : e.args) if (expr_has_call(*a)) return true;
+        if (e.a && expr_has_call(*e.a)) return true;
+        if (e.b && expr_has_call(*e.b)) return true;
+        if (e.lbody)
+            for (const auto& st : *e.lbody) if (stmt_has_call(*st)) return true;
+        return false;
+    }
+    static bool stmt_has_call(const Stmt& st) {
+        if (st.expr && expr_has_call(*st.expr)) return true;
+        if (st.index && expr_has_call(*st.index)) return true;
+        if (st.update && stmt_has_call(*st.update)) return true;
+        if (st.init && stmt_has_call(*st.init)) return true;
+        for (const auto& c : st.body)      if (stmt_has_call(*c)) return true;
+        for (const auto& c : st.else_body) if (stmt_has_call(*c)) return true;
+        for (const auto& c : st.array_init) if (expr_has_call(*c)) return true;
+        // FFI / dispatch / CIT / closures all go through the call ABI.
+        switch (st.kind) {
+            case StmtKind::ExprStmt:
+            case StmtKind::ChangeLoad:
+            case StmtKind::MemberAssign:
+            case StmtKind::Try:
+                return true;     // conservative: may hide a call
+            default:
+                return false;
+        }
+    }
+
     // ---- dense integer dispatch (IR_TABLE_JUMP) --------------------------
     // `if (r == 0) A else if (r == 1) B ... else Z` tests the same value
     // against a dense run of constants; the obvious code is one ICMP + one JCC
@@ -1168,9 +1209,10 @@ private:
     }
 
     int temp(size_t line) {
-        if (next_temp_ >= REG_BUDGET)
-            err(line, ec::kBudget, "expression too complex: the public register budget C=" +
-                      std::to_string(REG_BUDGET) +
+        const int limit = (holder_base_ < kHolderBase) ? 5 : REG_BUDGET;
+        if (next_temp_ >= limit)
+            err(line, ec::kBudget, "expression too complex: register budget " +
+                      std::to_string(limit) +
                       " is exhausted; split the expression");
         return next_temp_++;
     }
@@ -1199,8 +1241,8 @@ private:
     }
     // A slot is a variable (must not be written by an expression) when it is a
     // parameter slot or a register-slot local.
-    static bool is_var_slot(int r) {
-        return r >= static_cast<int>(kHolderBase);
+    bool is_var_slot(int r) const {
+        return r >= static_cast<int>(holder_base_);
     }
     // Destination for an operation that would otherwise write in place: a
     // variable slot must never be clobbered, so such operations land in a
@@ -1228,7 +1270,7 @@ private:
         const uint32_t need = (type == JType::Full) ? 2u : 1u;
         VarInfo vi;
         vi.type = type;
-        if (next_var_ >= kHolderBase + need) {
+        if (next_var_ >= holder_base_ + need) {
             next_var_ -= need;
             vi.slot  = next_var_;
             vi.frame = false;
@@ -4386,6 +4428,20 @@ private:
         // `full` parameter consumes a pair), so a parameter IS its slot: no
         // prologue copies at all. The expression window starts right above
         // them and the variable holder grows down from LOCAL_TOP.
+        // WIDE VARIABLE WINDOW (experimental, opt-in via JMS_WIDE_REGS=1):
+        // let variables live in r5..r9 instead of only r8..r9, keeping acc
+        // and r in GPRs through a dense dispatch instead of spilling per arm.
+        // NOT enabled by default: automatic "call-free" detection was REJECTED
+        // by the conformance suite (core_spill 8 params overlap the lent window;
+        // lang_fixed_array / lang_div_live need >5 temps for nested exprs).
+        holder_base_ = kHolderBase;
+        if (std::getenv("JMS_WIDE_REGS")) {
+            uint32_t args = 0;
+            for (const auto& p : f.params)
+                args += (p.type == JType::Full) ? 2u : 1u;
+            if (cur_class_) args += 1;
+            if (args < 5) holder_base_ = 5;
+        }
         next_var_ = kHolderTop;
         // A record method receives its object handle in r0 as `this`.
         int arg_reg = 0;
