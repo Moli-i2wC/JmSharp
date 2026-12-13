@@ -92,9 +92,9 @@ public:
     // Bump this whenever the emitter can produce different machine code for
     // the same IR. The cache path embeds it, so a stale `.ump` from an older
     // emitter can never be served to a newer one.
-    // r10: IR_TABLE_JUMP emitted by BOTH strategies (compare chain over the
-    // image table).
-    static const char* revision() { return "r10"; }
+    // r11: IR_TABLE_JUMP lowers to an indirect jump in the GPR strategy
+    // (table entries are base-relative offsets, so no runtime address needed).
+    static const char* revision() { return "r12"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never

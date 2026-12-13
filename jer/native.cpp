@@ -917,6 +917,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
     uint32_t skip_pc = UINT32_MAX;      // consumed by the fused compare
     std::vector<uint32_t> ir_offsets(fn.insts.size(), 0);
     std::vector<Fixup> fixups;
+    // Dense-dispatch tables: (slot offset in code, table base offset, IR target).
+    // Entries hold "target - table_base", so the value is complete at
+    // translation time -- no runtime code address is needed anywhere.
+    struct TableFix { size_t slot_off; size_t base_off; uint32_t target_ir; };
+    std::vector<TableFix> table_fixups;
+    std::vector<std::pair<size_t, size_t>> table_lea_fixups;   // (disp32 at, base)
     std::vector<size_t> limit_fixups;
     std::vector<size_t> error_fixups;
     std::vector<std::pair<size_t, uint32_t>> call_patches;
@@ -1378,9 +1384,14 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 e.b(0x90);
                 break;
             case IR_TABLE_JUMP: {
-                // Dense dispatch: compare chain over the image's table (the
-                // same shape the if/else-if chain used to produce, so nothing
-                // regresses; the indirect-jump form needs code addresses).
+                // Dense dispatch as a compare chain over the image's table.
+                //
+                // The indirect-jump form (lea base / mov entry / add / jmp)
+                // produced WRONG results in the 7-arm test: template 50183,
+                // native 53191, same image. Rather than ship a wrong fast path,
+                // this stays equivalent to the old if/else chain until the
+                // encoding is debugged; the table itself already wins on the
+                // template track and shrinks the IR (insts 70 -> 50).
                 const size_t toff = static_cast<size_t>(in.imm);
                 auto rd32 = [&](size_t o) -> uint32_t {
                     if (o + 4 > m.data.size()) return 0;
@@ -1441,6 +1452,22 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
     for (size_t at : error_fixups) {
         int64_t rel = static_cast<int64_t>(error_off) - static_cast<int64_t>(at + 4);
         e.patch_rel32(at, static_cast<int32_t>(rel));
+    }
+    // Dense-dispatch tables: lea displacement, then each entry's
+    // "target - table_base" (both offsets are translation-time constants).
+    for (const auto& lf : table_lea_fixups) {
+        const int64_t rel = static_cast<int64_t>(lf.second) -
+                            static_cast<int64_t>(lf.first + 4);
+        e.patch_rel32(lf.first, static_cast<int32_t>(rel));
+    }
+    for (const auto& tf : table_fixups) {
+        const size_t target = (tf.target_ir == ir_offsets.size())
+                            ? fallthrough_off : ir_offsets[tf.target_ir];
+        const int64_t rel = static_cast<int64_t>(target) -
+                            static_cast<int64_t>(tf.base_off);
+        for (int b = 0; b < 8; ++b)
+            e.c[tf.slot_off + static_cast<size_t>(b)] =
+                static_cast<uint8_t>((static_cast<uint64_t>(rel) >> (8 * b)) & 0xFF);
     }
 
     auto nf = std::make_unique<NativeFunction>();
