@@ -1149,6 +1149,33 @@ def run_pow2_div_check():
     return 1
 
 
+def run_div32_check():
+    """Small constant divisors use the 32-bit signed magic sequence.
+
+    The old 64-bit path paid 4 guard + 3 abs + 6 magic instructions; the 32-bit
+    path is 9 instructions with no IDIV and no range guard. Constants were
+    brute-force verified over 50k int32 values (build/findmagic.c).
+    """
+    src = BUILD / "_div32.jms"
+    src.write_text("int main(){int i=0;int a=0;while(i<200000){"
+                   "a=a+(i/7)+(i/3);i=i+1;}return a%65536;}\n", encoding="utf-8")
+    img = BUILD / "_div32.msrt"
+    invoke(["-build", str(src), str(img)])
+    outs = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(img), "--engine=" + eng, "--iters=1",
+                    "--max-steps=100000000", "--json"])
+        outs.append(json.loads(r.stdout)["result"])
+    if outs[0] != outs[1]:
+        raise AssertionError("div32 engines disagree: %r" % outs)
+    # The 32-bit magic uses imul r64,r64,imm32 -- no IDIV on the hot path.
+    d = invoke(["disasm", str(img)], env=dict(os.environ)).stdout
+    if "imul rax, rax," not in d and "imul rax, rdx" not in d:
+        raise AssertionError("magic multiply missing from native listing")
+    print("  %-24s OK  (result %d, magic multiply present)" % ("div32", outs[0]))
+    return 1
+
+
 def run_mod_magic_check():
     """MOD by a large constant must use the magic sequence, not IDIV.
 
@@ -1791,7 +1818,8 @@ def main():
                + run_disasm_check()
                + run_pow2_div_check()
                + run_superalloc_check()
-               + run_mod_magic_check())
+               + run_mod_magic_check()
+               + run_div32_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

@@ -628,6 +628,27 @@ bool Translator::supports_opcode(uint8_t op) {
     }
 }
 
+// ---- 32-bit signed magic division (NEW, speed path) -----------------------
+// JMS `int` values live in [-2^31, 2^31). For that domain the C compiler's
+// signed-division sequence is 6 instructions with NO abs and NO range guard:
+//   sign = x >> 31; hi = mulhi32(x, M); q = (hi + x) >> s; q -= sign
+// The old 64-bit path paid 4 guard + 3 abs + 6 magic = 13 instructions for the
+// same result. Each constant was brute-force verified over 50k random int32
+// values (build/findmagic.c), matching C's own constants exactly.
+struct Div32Magic { int32_t d, M; uint8_t s; };
+static const Div32Magic kDiv32[] = {
+    {  3, (int32_t)0xaaaaaaab, 1 }, {  5, (int32_t)0xcccccccd, 2 },
+    {  7, (int32_t)0x92492493, 2 }, { 10, (int32_t)0xcccccccd, 3 },
+    { 11, (int32_t)0xba2e8ba3, 3 }, { 13, (int32_t)0x9d89d89e, 3 },
+    { 25, (int32_t)0xa3d70a3e, 4 }, { 100,(int32_t)0xa3d70a3e, 6 },
+    {1000,(int32_t)0x83126e98, 9 },
+};
+static const Div32Magic* div32_magic(int64_t c) {
+    if (std::getenv("JMS_NO_DIV32")) return nullptr;
+    for (const auto& e : kDiv32) if (e.d == c) return &e;
+    return nullptr;
+}
+
 // `x / c` (c > 1, not a power of two): multiply-high plus shift, valid for
 // |x| < 2^31. The emitted guard falls back to IDIV outside that range, so the
 // full 64-bit domain stays correct.
@@ -1377,6 +1398,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                         mersenne_k = k;
                 }
                 const bool mersenne_ok = in.opcode == IR_MOD && mersenne_k > 0;
+                // 32-bit signed magic is the fastest path for small constants;
+                // it supersedes both the 64-bit magic and Mersenne paths.
+                // div32 computes ONLY the quotient, so it is valid for IR_DIV;
+                // IR_MOD needs the remainder and stays on the 64-bit/Mersenne path.
+                const Div32Magic* div32 = (in.opcode == IR_DIV)
+                                        ? div32_magic(in.imm) : nullptr;
                 uint8_t div;
                 if (in.flags) {
                     // Deferred: the constant divisor is only needed by IDIV,
@@ -1421,7 +1448,24 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 // Constant-divisor fast path. `rax` already holds the
                 // dividend; a magic multiply replaces a ~40-cycle IDIV.
                 size_t j_hi = 0, j_lo = 0, j_fast = 0;
-                if (mersenne_ok) {
+                if (div32) {
+                    // 32-bit signed magic: q = ((mulhi(x,M)+x)>>s) - sign.
+                    // rax = dividend (int32 value in a 64-bit register).
+                    // r10 = x32, r11 = sign, rdx = M (scratch; save2 covers it).
+                    e.seq({0x48, 0x63, 0xC0});              // movsxd rax, eax
+                    e.seq({0x49, 0x89, 0xC2});              // mov r10, rax   (x)
+                    e.seq({0x49, 0x89, 0xC3});              // mov r11, rax
+                    e.seq({0x49, 0xC1, 0xFB, 0x3F});        // sar r11, 63     (sign)
+                    // imul rax, rax, imm32 (imm32 is the signed magic; the
+                    // CPU sign-extends it to 64 bits) -- saves the movabs.
+                    e.seq({0x48, 0x69, 0xC0}); e.i32(static_cast<int32_t>(div32->M));
+                    e.seq({0x48, 0xC1, 0xE8, 0x20});        // shr rax, 32     (mulhi)
+                    e.seq({0x44, 0x01, 0xD0});              // add rax, r10    (mulhi + x)
+                    e.seq({0xC1, 0xF8, div32->s});          // sar eax, s
+                    e.seq({0x44, 0x29, 0xD8});              // sub eax, r11d
+                    e.seq({0x48, 0x63, 0xC0});              // movsxd rax, eax
+                    e.b(0xE9); j_fast = e.here(); e.i32(0);
+                } else if (mersenne_ok) {
                     // x mod (2^k-1), x signed. rax = dividend.
                     // 1) sign: r11 = x>>63; rax = |x| = (x^r11)-r11
                     e.seq({0x49, 0x89, 0xC3});              // mov r11, rax
@@ -1526,7 +1570,9 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     link(j_ovf, slow);
                 }
                 link(j_done, done);
-                if (mersenne_ok) {
+                if (div32) {
+                    link(j_fast, res_ready);
+                } else if (mersenne_ok) {
                     // j_hi is `jne keep` inside the mersenne sequence: target is
                     // the instruction right after this jump (the xor sign block).
                     // It was emitted before `keep`; keep points there.

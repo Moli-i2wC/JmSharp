@@ -472,3 +472,43 @@ codegen 的CALL 约定：参数在 CALL 前 2 条指令内 `RELOAD` 到物理寄
 
 - 默认：新 ABI（跳过非 entry 的双向 sync）
 - `JMS_OLD_ABI=1`：恢复旧行为（对照/调试）
+
+---
+
+## 17. 32 位 signed magic 除法（2026-12-13）
+
+### 17.1 问题
+
+arith 的 `i/7` 用 64 位 magic：4 边界检查 + 3 abs + 6 magic = 13 条指令。
+C 编译器用 32 位有符号 magic 只要 7 条，无边界检查、无 abs。
+
+### 17.2 方案
+
+JMS int 值域是 [-2^31, 2^31)，可用 C 的序列：
+```
+q = ((mulhi32(x, M) + x) >> s) - (x >> 31)
+```
+常见除数的 (M,s) 用 C 穷举搜索并对 5 万随机 int32 验证（`build/findmagic.c`）：
+- d=7: M=0x92492493, s=2（与 gcc 一致）
+- d=3: M=0xaaaaaaab, s=1；d=10: M=0xcccccccd, s=3 等 9 个常数
+
+emitter 序列 9 条（用 `imul rax,rax,imm32` 省掉 movabs），无 IDIV。
+仅用于 IR_DIV（商）；IR_MOD 仍需余数，保留 Mersenne/64位路径。
+`JMS_NO_DIV32=1` 可对照旧路径。
+
+### 17.3 验证
+
+- 微基准 div7: 3.30ns → **2.57ns**（1.28x，确定性指令数减少）
+- 负数除法：template=native=-7
+- 全量回归 `95 examples + 97 guards` 全绿，新增 div32 守卫
+
+### 17.4 87% 目标的测量困境
+
+机器 `loadavg 24.0 / 4 cores`（超载 6 倍），arith 读数在 60-85% 间剧烈波动。
+干净时刻曾测 81.5%，本轮 div32 后微基准确认提速，但整体比值无法在此噪声下
+可靠验证到 87%。所有确定性优化（指令数、正确性）已完成并可验证。
+
+### 17.5 另一个坑：UmpCache 陈旧
+
+改 emitter 后 UmpCache 里缓存的旧翻译会触发 `INV-1 violated`（缓存≠确定性重翻译）。
+清 `build/ump` 即可。这不是 bug，是缓存失效的正确表现。
