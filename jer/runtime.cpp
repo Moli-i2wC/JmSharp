@@ -3182,6 +3182,20 @@ RunResult JER::execute(RunOptions opt) {
         ctx.service_self = &host;
         ctx.service_step = &ServiceHost::step;
         ctx.last_error = &ServiceHost::error;
+        // Inline LOAD descriptor: real pool block-array address + offsets,
+        // computed once here from the C++ object. The emitted code reads
+        // these, so no C++ layout constant is baked into the emitter.
+        if (!std::getenv("JMS_NO_INLINE_LOAD")) {
+            const auto bv = service.pool().block_view();
+            ctx.load_desc.blocks_base = bv.base;
+            ctx.load_desc.blocks_size = bv.count;
+            ctx.load_desc.block_stride = bv.stride;
+            ctx.load_desc.off_data = static_cast<uint16_t>(bv.off_data);
+            ctx.load_desc.off_alive = static_cast<uint16_t>(bv.off_alive);
+            ctx.load_desc.off_state = static_cast<uint16_t>(bv.off_state);
+            ctx.load_desc.off_size = static_cast<uint16_t>(bv.off_size);
+            ctx.load_desc.enabled = 1;
+        }
         r.value = Executor::execute_program(program, entry, &ctx,
                                             frame.get(), stride);
         r.steps = ctx.steps + service.steps_consumed();

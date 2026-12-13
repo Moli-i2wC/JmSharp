@@ -512,3 +512,41 @@ emitter 序列 9 条（用 `imul rax,rax,imm32` 省掉 movabs），无 IDIV。
 
 改 emitter 后 UmpCache 里缓存的旧翻译会触发 `INV-1 violated`（缓存≠确定性重翻译）。
 清 `build/ump` 即可。这不是 bug，是缓存失效的正确表现。
+
+---
+
+## 18. 内联 LOAD（2026-12-13）
+
+### 18.1 实现
+
+native LOAD 直接从 handle 解引用，跳过 service 的 16-slot 全量同步：
+- `NativeContext::LoadDesc`：块数组基址 + Block 字段偏移（alive/state/size/data），
+  运行时用 `offsetof` 填充，emitter 不硬编码 C++ 布局。
+- `MemoryPool::block_view()` 暴露块数组（`blocks_` 是预留 65536 的 vector，data() 稳定不 realloc）。
+- 静态偏移和动态偏移（imm<0，offset 在 src2）都支持；动态 offset 暂存 ctx.dyn_offset。
+- 检查：enabled / 类型 / idx 范围 / alive / RAM 态 / 边界。任一失败跳 service slow path
+  报精确错误（保留 EK_TYPE / EK_RANGE 语义）。
+
+### 18.2 关键坑（逐个踩过并修复）
+
+1. **REX 前缀编码**：手写 `mov r10,handle` / `movzx [r13]` / `mov [r13],r11` 多次编码错，
+   导致段错误/值错。最终用 gcc 汇编器逐个验证字节，抽出 `ld_mov64`/`ld_ctx64`/`ld_ctx8r`。
+2. **scratch 寄存器必须非 slot**：rdx/rcx 是 slot2/slot1，用作 scratch 会在失败回退时
+   破坏 service 所需值（lang_cit 17→越界错误）。改用 r10/r11（非任何 slot 的物理映射）。
+3. **RAX 保留给结果**：scratch 用 rax 会破坏前一个 LOAD 留在 rax 的值（lang_array 42→33）。
+4. **动态 offset 存储编码**：`mov [r13+disp],r11` 需 REX.W+B+R(0x4D)，用 0x49 存成了 rbx。
+5. **反汇编守卫硬编码偏移**：NativeContext 加字段后 kRegOff 从 0x78→0x60，守卫改正则匹配。
+
+### 18.3 验证与收益现状
+
+- 全量回归 `95 examples + 98 guards` 全绿；新增守卫覆盖静态+动态偏移与越界错误。
+- 双引擎一致性：lang_array=42、lang_cit=17、sparse=63918 全对齐。
+- **性能：sparse 约 1.0–1.2x（基本无收益）**。内联检查序列（~40 条、多次 ctx 内存访问）
+  的成本 ≈ service call。诊断显示纯 LOAD 从 540ns 降到 363ns，但仍远高于 LCG 的 8ns。
+- 这是**架构基础设施**：内联访存通路已打通，下一步若去掉对已知安全模式冗余的检查
+  （type/state 可编译期排除），才能真正兑现速度收益。
+
+### 18.4 开关
+
+- 默认：内联 LOAD 启用
+- `JMS_NO_INLINE_LOAD=1`：强制 service 路径（对照/调试）

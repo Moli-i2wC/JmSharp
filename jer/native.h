@@ -51,6 +51,25 @@ struct NativeContext {
     void*    service_self = nullptr;
     int32_t  (*service_step)(void*, uint32_t, uint32_t, int64_t*) = nullptr;
     const char* (*last_error)(void*) = nullptr;
+
+    // ---- Inline memory access descriptor (NEW) ---------------------------
+    // Filled by the runtime at setup from the REAL MemoryPool object using
+    // offsetof/sizeof, so the emitter needs no hardcoded C++ layout. Native
+    // LOAD does: idx=handle&MASK; block=&blocks_[idx-1]; data=*(block+offData);
+    // any failed check jumps to the service slow path which reports the exact
+    // error. `blocks_` is a RESERVED vector (65536) whose data() never moves.
+    struct LoadDesc {
+        const uint8_t* blocks_base = nullptr;  // &blocks_[0] (Block array)
+        uint64_t       blocks_size = 0;        // blocks_.size() (bounds)
+        uint32_t       block_stride = 0;       // sizeof(Block)
+        uint16_t       off_data = 0;           // offsetof(Block, data)
+        uint16_t       off_alive = 0;          // offsetof(Block, alive)
+        uint16_t       off_state = 0;          // offsetof(Block, state)
+        uint16_t       off_size = 0;           // offsetof(Block, size)
+        uint8_t        enabled = 0;            // 1 = inline LOAD active
+        uint64_t       dyn_offset = 0;         // scratch for dynamic-offset LOAD
+    } load_desc;
+
     // The register file lives INLINE, after the fields above, so the emitter
     // can address every slot as [r13 + kRegOff + i*8]. That frees r14 (which
     // used to hold a pointer to an external array); r14/r15 are now slots 8/9.

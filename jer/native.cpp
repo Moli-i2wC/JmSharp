@@ -968,6 +968,129 @@ std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
     return nf;
 }
 
+// ---- Inline LOAD emission (NEW) -------------------------------------------
+// Direct handle -> data dereference for IR_LOAD with static offset. Any failed
+// check jumps to the service slow path (which reports the exact error), so the
+// fast path only handles: enabled, valid index, RAM state, alive, type-ok,
+// in-bounds. Descriptor field offsets are compile-time; addresses and the
+// Block layout come from ctx.load_desc filled by the runtime (offsetof).
+static constexpr int32_t kLoadDescOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc));
+#define LD_FIELD(t, f) static_cast<int32_t>(offsetof(NativeContext::LoadDesc, f))
+static constexpr int32_t kLD_Base   = LD_FIELD(t, blocks_base);
+static constexpr int32_t kLD_Size   = LD_FIELD(t, blocks_size);
+static constexpr int32_t kLD_Stride = LD_FIELD(t, block_stride);
+static constexpr int32_t kLD_Data   = LD_FIELD(t, off_data);
+static constexpr int32_t kLD_Alive  = LD_FIELD(t, off_alive);
+static constexpr int32_t kLD_State  = LD_FIELD(t, off_state);
+static constexpr int32_t kLD_SizeF  = LD_FIELD(t, off_size);
+static constexpr int32_t kLD_Enabled= LD_FIELD(t, enabled);
+static constexpr int32_t kLD_DynOff = LD_FIELD(t, dyn_offset);
+#undef LD_FIELD
+
+static void ld_ctx64(Emitter& e, uint8_t reg, int32_t disp) {
+    // mov reg, [r13+disp]: REX.W | REX.R(if dest r8+) | REX.B(for r13 base)
+    e.b(static_cast<uint8_t>(0x49 | ((reg & 8) ? 0x04 : 0)));  // W+B + optional R
+    e.b(0x8B);
+    e.b(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 0x05));
+    e.i32(disp);
+}
+static void ld_ctx8r(Emitter& e, uint8_t reg, int32_t disp) { // movzx reg, byte [r13+disp]
+    e.b(static_cast<uint8_t>(0x49 | ((reg & 8) ? 0x04 : 0)));  // REX.W+B + optional R
+    e.seq({0x0F, 0xB6});
+    e.b(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 0x05));
+    e.i32(disp);
+}
+// mov rDst, rSrc (64-bit). 89 /r: source in reg field, dest in r/m field.
+static void ld_mov64(Emitter& e, uint8_t dst, uint8_t src) {
+    e.b(static_cast<uint8_t>(0x48 | ((src & 8) ? 0x04 : 0) | ((dst & 8) ? 0x01 : 0)));
+    e.seq({0x89, static_cast<uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7))});
+}
+
+// Result in RAX. Returns rel32 fixup offsets to patch to the service path.
+static std::vector<size_t> emit_inline_load(Emitter& e, uint8_t handle_reg,
+                                             int64_t off, uint8_t off_reg,
+                                             uint8_t expect) {
+    const bool dyn = (off_reg != 0xFF);
+    std::vector<size_t> fail;
+    auto jcc = [&](uint8_t cc) {
+        e.seq({0x0F, cc}); size_t at = e.here(); e.i32(0); fail.push_back(at);
+    };
+    // Scratch discipline: only R10 and R11 are used -- they are NOT any slot's
+    // physical register (slots map to rax/rcx/rdx/rbx/rsi/rdi/r8/r9/r14/r15).
+    // So a failed check can fall back to the service with all slots intact.
+    // RAX is reserved for the RESULT.
+    // 1) enabled byte -> r10b
+    ld_ctx8r(e, 10, kLoadDescOff + kLD_Enabled);
+    e.seq({0x45, 0x84, 0xD2}); jcc(0x84);                // test r10b,r10b; jz slow
+    // 2) r10 = handle
+    ld_mov64(e, 10, handle_reg);
+    // 3) type check: r11 = (handle>>48)&0xFF; require == expect or == HT_RAW
+    if (expect != 0) {
+        ld_mov64(e, 11, 10);                              // r11 = handle
+        e.seq({0x49, 0xC1, 0xEB, 0x30});                  // shr r11, 48
+        e.seq({0x49, 0x81, 0xE3, 0xFF, 0x00, 0x00, 0x00});// and r11, 0xFF
+        e.seq({0x49, 0x83, 0xFB}); e.b(expect);           // cmp r11, expect
+        jcc(0x84);                                        // je ok
+        e.seq({0x49, 0x83, 0xFB, 0xFF});                  // cmp r11, 255
+        jcc(0x85);                                        // jne slow
+    }
+    // 4) r11 = idx = handle & 0x0000FFFFFFFFFFFF
+    ld_mov64(e, 11, 10);
+    e.seq({0x49, 0xC1, 0xE3, 0x10});                      // shl r11, 16
+    e.seq({0x49, 0xC1, 0xEB, 0x10});                      // shr r11, 16
+    e.seq({0x49, 0x85, 0xDB}); jcc(0x84);                 // test r11,r11; jz slow
+    // 5) idx <= blocks_size
+    ld_ctx64(e, 10, kLoadDescOff + kLD_Size);             // r10 = size
+    e.seq({0x4D, 0x39, 0xD3}); jcc(0x87);                 // cmp r11,r10; jae slow
+    // 6) r11 = idx-1; then r10 = base + r11*stride
+    e.seq({0x49, 0x8D, 0x5B, 0xFF});                      // lea r11,[r11-1]
+    ld_ctx64(e, 10, kLoadDescOff + kLD_Base);             // r10 = base
+    // Save idx-1 into r11, load stride needs another reg -> use r10 then restore? 
+    // Instead: r11=idx-1; load stride into r10; imul r11,r10; load base into r10; add
+    ld_ctx64(e, 10, kLoadDescOff + kLD_Stride);           // r10 = stride
+    e.seq({0x4D, 0x0F, 0xAF, 0xD8});                      // imul r11, r10
+    ld_ctx64(e, 10, kLoadDescOff + kLD_Base);             // r10 = base
+    e.seq({0x4D, 0x01, 0xD8});                            // add r10, r11 -> Block*
+    // 7) alive byte at [r10 + off_alive] -> r11b
+    ld_ctx64(e, 11, kLoadDescOff + kLD_Alive);
+    e.seq({0x4B, 0x0F, 0xB6, 0x1C, 0x1A});               // movzx r11, byte [r10+r11]
+    e.seq({0x45, 0x84, 0xDB}); jcc(0x84);                 // test r11b,r11b; jz slow
+    // 8) state == RAM
+    ld_ctx64(e, 11, kLoadDescOff + kLD_State);
+    e.seq({0x4B, 0x0F, 0xB6, 0x1C, 0x1A});               // movzx r11, byte [r10+r11]
+    e.seq({0x45, 0x84, 0xDB}); jcc(0x85);                 // test r11b,r11b; jnz slow
+    // 9) For a dynamic offset, stash it in ctx.dyn_offset (scratch in ctx,
+    //    so no slot register is clobbered and no stack juggling on fail).
+    if (dyn) {
+        ld_mov64(e, 11, off_reg);                          // r11 = offset
+        e.seq({0x4D, 0x89, 0x9D}); e.i32(kLoadDescOff + kLD_DynOff); // mov [r13+..], r11 (REX.W+B+R)
+    }
+    // 10) size >= eff_off+8. r10=Block*, r11=scratch.
+    ld_ctx64(e, 11, kLoadDescOff + kLD_SizeF);
+    e.seq({0x43, 0x8B, 0x1C, 0x1A});                      // mov r11d, [r10+r11]
+    if (dyn) {
+        ld_ctx64(e, 0, kLoadDescOff + kLD_DynOff);         // rax = offset (temporarily)
+        e.seq({0x48, 0x83, 0xC0, 0x08});                   // add rax, 8
+        e.seq({0x44, 0x39, 0xC3}); jcc(0x82);              // cmp r11d, eax; jb slow
+    } else {
+        e.seq({0x41, 0x81, 0xFB}); e.i32(static_cast<int32_t>(off + 8)); // cmp r11d, imm
+        jcc(0x82);
+    }
+    // 11) data ptr at [r10 + off_data] -> r11
+    ld_ctx64(e, 11, kLoadDescOff + kLD_Data);
+    e.seq({0x4B, 0x8B, 0x1C, 0x1A});                      // mov r11, [r10+r11]
+    // 12) RESULT: rax = [r11 + eff_off]
+    if (dyn) {
+        ld_ctx64(e, 0, kLoadDescOff + kLD_DynOff);         // rax = offset (clobbers result reg, fine now)
+        e.seq({0x4C, 0x03, 0xD8});                         // add r11, rax -> data+off
+        e.seq({0x49, 0x8B, 0x03});                         // mov rax, [r11]
+    } else {
+        e.seq({0x49, 0x8B, 0x83}); e.i32(static_cast<int32_t>(off)); // mov rax, [r11+off]
+    }
+    return fail;
+}
+
 // ---------------------------------------------------------------------------
 // 3.4 GPR-resident emission: the C public slots live in phys_of_slot[] for the
 // whole function. Every emitted instruction uses REX.R / REX.B derived from
@@ -1136,6 +1259,35 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 uint8_t d = gpr_dest(p_, in.dst);
                 emit_frame_load(e, static_cast<int32_t>(in.imm), d);
                 gpr_store(e, p_, in.dst, d);
+                break;
+            }
+            case IR_LOAD: {
+                // NEW: inline direct handle->data dereference. Static offset
+                // only; dynamic offsets (imm<0) stay on the service path.
+                if (!(std::getenv("JMS_NO_INLINE_LOAD"))) {
+                    uint8_t h = gpr_operand(e, p_, in.src1, GPR_TMP1);
+                    const uint8_t expect = static_cast<uint8_t>(in.flags & 0x0F);
+                    // Dynamic offset (imm<0) lives in src2; pass its physical
+                    // register, or 0xFF for a static immediate offset.
+                    uint8_t off_reg = 0xFF;
+                    if (in.imm < 0) off_reg = gpr_operand(e, p_, in.src2, GPR_TMP2);
+                    auto fails = emit_inline_load(e, h, in.imm, off_reg, expect);
+                    // Success: rax holds the value -> store to the destination
+                    // slot. The service path below does the same via ctx->regs.
+                    gpr_store(e, p_, in.dst, 0);   // value in rax -> dst (GPR or spill)
+                    const size_t j_done = e.here();
+                    e.b(0xE9); const size_t j_done_rel = e.here(); e.i32(0);
+                    // Slow path: the ordinary service call reports the error.
+                    const size_t slow = e.here();
+                    for (size_t at : fails)
+                        e.patch_rel32(at, static_cast<int32_t>(slow - (at + 4)));
+                    emit_svc();
+                    const size_t done = e.here();
+                    e.patch_rel32(j_done_rel, static_cast<int32_t>(done - (j_done_rel + 4)));
+                    break;
+                }
+                if (!needs_service(in.opcode)) return nullptr;
+                emit_svc();
                 break;
             }
             case IR_JUMP:

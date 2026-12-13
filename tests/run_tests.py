@@ -1149,6 +1149,46 @@ def run_pow2_div_check():
     return 1
 
 
+def run_inline_load_check():
+    """Native LOAD dereferences the handle directly (static and dynamic offset).
+
+    The descriptor (block array base + Block field offsets) is filled by the
+    runtime with offsetof; checks that fail fall back to the service path so
+    the exact error (type / bounds) is still reported. Both engines must agree.
+    """
+    src = BUILD / "_inline_load.jms"
+    src.write_text(
+        "int main() {\n"
+        "  valt a = alloc(4);\n"
+        "  int k = 0; while (k < 4) { a[k] = k * 10; k = k + 1; }\n"
+        "  int acc = a[0] + a[3];\n"       # static offsets
+        "  int i = 1; acc = acc + a[i];\n"  # dynamic offset
+        "  return acc;\n"
+        "}\n", encoding="utf-8")
+    img = BUILD / "_inline_load.msrt"
+    invoke(["-build", str(src), str(img)])
+    outs = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(img), "--engine=" + eng, "--iters=1",
+                    "--max-steps=100000000", "--json"])
+        outs.append(json.loads(r.stdout)["result"])
+    if outs[0] != outs[1] or outs[0] != 40:
+        raise AssertionError("inline LOAD engines disagree or wrong: %r" % outs)
+    # An out-of-bounds dynamic index must still be reported (service fallback).
+    src2 = BUILD / "_inline_oob.jms"
+    src2.write_text("int main(){valt a=alloc(1);int i=100;return a[i];}\n",
+                    encoding="utf-8")
+    img2 = BUILD / "_inline_oob.msrt"
+    invoke(["-build", str(src2), str(img2)])
+    r = invoke(["run", str(img2), "--engine=native"], expect_ok=False)
+    text = r.stdout + r.stderr
+    if "LOAD out of bounds" not in text:
+        raise AssertionError("inline LOAD lost bounds error: %s" % text[:200])
+    print("  %-24s OK  (static+dynamic=40, bounds error preserved)"
+          % "inline LOAD")
+    return 1
+
+
 def run_div32_check():
     """Small constant divisors use the 32-bit signed magic sequence.
 
@@ -1247,8 +1287,11 @@ def run_disasm_check():
     img = BUILD / "_disasm.msrt"
     invoke(["-build", str(src), str(img)])
     out = invoke(["disasm", str(img)]).stdout
-    # The prologue loads slot 8 (r14) from ctx+0x78 -- a SIB-free disp32 load.
-    if "mov r14, [r13+0x78]" not in out:
+    # The prologue loads slot 8 (r14) from ctx+<kRegOff> -- a SIB-free disp32
+    # load. The exact offset shifts when fields are added to NativeContext
+    # (e.g. the inline-LOAD descriptor), so match the form, not a fixed number.
+    import re as _re
+    if not _re.search(r"mov r14, \[r13\+0x[0-9a-f]+\]", out):
         raise AssertionError("prologue load not decoded://n%s" % out[:800])
     # `mov r13, rcx` / `mov r12, rdx` are the entry-context setup.
     if "mov r13, rcx" not in out:
@@ -1819,7 +1862,8 @@ def main():
                + run_pow2_div_check()
                + run_superalloc_check()
                + run_mod_magic_check()
-               + run_div32_check())
+               + run_div32_check()
+               + run_inline_load_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

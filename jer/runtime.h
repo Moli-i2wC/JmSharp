@@ -5,6 +5,7 @@
 #include "jer/native.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -193,6 +194,28 @@ public:
     bool    exposes_raw_ptr(int64_t handle) const; // RAM only
     size_t  live_count() const;
     size_t  watermark() const { return blocks_.size(); }
+
+    // Native inline LOAD descriptor. `blocks_` is a RESERVED vector whose
+    // storage never moves, so base stays valid for the whole run. The emitter
+    // reads these offsets (computed with offsetof) to dereference a handle
+    // directly, skipping the service call on the hot path.
+    struct BlockView {
+        const uint8_t* base = nullptr;
+        uint64_t       count = 0;
+        uint32_t       stride = 0;
+        uint32_t       off_data = 0, off_alive = 0, off_state = 0, off_size = 0;
+    };
+    BlockView block_view() const {
+        BlockView v;
+        v.base     = reinterpret_cast<const uint8_t*>(blocks_.data());
+        v.count    = blocks_.size();
+        v.stride   = static_cast<uint32_t>(sizeof(Block));
+        v.off_data = static_cast<uint32_t>(offsetof(Block, data));
+        v.off_alive= static_cast<uint32_t>(offsetof(Block, alive));
+        v.off_state= static_cast<uint32_t>(offsetof(Block, state));
+        v.off_size = static_cast<uint32_t>(offsetof(Block, size));
+        return v;
+    }
     void    rollback_to(size_t wm);   // `again`: free everything after wm
     // `again`: free every block allocated at frame depth >= `depth`. This is
     // the ownership-correct rollback (docs/SUSPECTS C6): a block allocated in
