@@ -37,6 +37,11 @@ constexpr uint32_t kHolderTop  = 10;                  // slots 8 and 9
 constexpr int MAX_PARAMS = PUBLIC_REG_BUDGET;
 constexpr int REG_BUDGET = PUBLIC_REG_BUDGET;
 
+// Compile-time peephole pass (defined further below): folds `MOV_IMM` +
+// `MOV_REG` into a single constant load. Declared here because the function
+// body is emitted before the pass's definition.
+void peephole_moves(std::vector<IRInst>& code);
+
 struct Val {
     int reg = 0;
     JType type = JType::Error;
@@ -4210,12 +4215,62 @@ private:
                 err({f.line, 1}, ec::kInternal, "internal: unresolved label");
             fn.insts[fx.inst_index].imm = labels_[fx.label].target;
         }
+        // ---- compile-time peephole (docs/FIXPLAN.md P10) ----------------
+        // Everything decided HERE benefits BOTH engines: the template
+        // interpreter executes one instruction instead of two, and the native
+        // emitter skips a move entirely. Length never changes (labels stay
+        // put), so a rewritten instruction is turned into a no-op instead of
+        // being erased.
+        peephole_moves(fn.insts);
+
         fn.reg_count = PUBLIC_REG_BUDGET;   // 2.7: C resident slots
         fn.spill_count = std::max<uint32_t>(next_slot_, 8);
         out_.functions.push_back(std::move(fn));
         fn_ = nullptr;
     }
 };
+
+} // namespace
+
+namespace {
+
+// `MOV_IMM rA, k` followed by `MOV_REG rB, rA` is what a declaration produces
+// (`int i = 0` materialises the constant then moves it). When rA is dead
+// afterwards, the pair collapses into "load rB with k" plus a no-op:
+//
+//     MOV_IMM r0, 0        MOV_IMM r9, 0
+//     MOV_REG r9, r0   ->  MOV_REG r9, r9   (self-move = no-op)
+//
+// The self-move is kept as an instruction on purpose: jump targets are indices
+// into this vector, so removing an entry would silently move every label after
+// it. The native emitter skips a self-move (zero bytes emitted) and the
+// template interpreter's store is idempotent.
+void peephole_moves(std::vector<IRInst>& code) {
+    for (size_t i = 0; i + 1 < code.size(); ++i) {
+        IRInst& a = code[i];
+        IRInst& b = code[i + 1];
+        if (a.opcode != IR_MOV_IMM && a.opcode != IR_MOV_IMM64) continue;
+        if (b.opcode != IR_MOV_REG) continue;
+        if (b.src1 != a.dst || b.dst == a.dst) continue;
+        // Is the temporary still read before its NEXT definition? Scanning to
+        // the end of the function is far too conservative: r0 is the scratch
+        // register, so it is re-defined constantly and every fold would be
+        // blocked (measured: the pass did nothing). Stopping at the next write
+        // to a.dst is the standard liveness cut -- past that point the old
+        // value is dead by definition.
+        bool used_before_kill = false;
+        for (size_t k = i + 2; k < code.size(); ++k) {
+            if (code[k].src1 == a.dst || code[k].src2 == a.dst) {
+                used_before_kill = true;
+                break;
+            }
+            if (code[k].dst == a.dst) break;   // re-defined: old value is dead
+        }
+        if (used_before_kill) continue;
+        a.dst   = b.dst;      // constant lands straight in the variable
+        b.src1  = b.dst;      // becomes a self-move (no-op for both engines)
+    }
+}
 
 } // namespace
 

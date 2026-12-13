@@ -2889,6 +2889,10 @@ NativeFunction* JER::translate(uint32_t func_index, bool is_entry) {
 
     Translator tr(platform_);
     auto nf = tr.translate(*msrt_, func_index, is_entry);
+    // Deterministic size of the emitted code. Wall-clock on a shared machine
+    // swings 2-10x, so "did this optimisation shrink the code?" can only be
+    // answered by counting bytes; the numbers never move with load.
+    if (nf) code_bytes_[func_index] = static_cast<uint32_t>(nf->code.size());
     if (!nf) {
         // 3.7: unresolvable IR stays on the template stub. pending_count is
         // the number of opcodes outside the emitted subset, NOT a counter.

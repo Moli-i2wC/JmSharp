@@ -916,6 +916,10 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 break;
             }
             case IR_MOV_REG: {
+                // A self-move is the peephole pass's no-op marker (it folds
+                // `MOV_IMM + MOV_REG` without deleting an instruction, so jump
+                // targets stay valid). Emitting nothing is the whole point.
+                if (reg_index(in.dst) == reg_index(in.src1)) break;
                 uint8_t s = gpr_operand(e, p_, in.src1, GPR_TMP1);
                 gpr_store(e, p_, in.dst, s);
                 break;

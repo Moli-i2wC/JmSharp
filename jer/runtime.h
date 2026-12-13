@@ -514,6 +514,17 @@ public:
     bool is_library() const;
     size_t       translated_count() const;
     size_t       unresolved_count() const;
+    // Total bytes emitted by the native emitter for this image (deterministic;
+    // unaffected by machine load). Fill in by translate() as functions map.
+    uint32_t     native_code_bytes() const {
+        uint32_t n = 0;
+        for (const auto& kv : code_bytes_) n += kv.second;
+        return n;
+    }
+    uint32_t     native_code_bytes(uint32_t func_index) const {
+        auto it = code_bytes_.find(func_index);
+        return it == code_bytes_.end() ? 0 : it->second;
+    }
 private:
     int64_t invoke_function(uint32_t func_index, const int64_t* args, uint32_t argc);
     std::unique_ptr<LoadedMsrt>    msrt_;
@@ -521,6 +532,7 @@ private:
     std::unique_ptr<JerComponents> comps_;
     std::vector<FunctionState>     states_;
     std::unique_ptr<UmpCache>      cache_;
+    std::map<uint32_t, uint32_t>   code_bytes_;   // func -> emitted bytes
     PlatformDesc                   platform_ = current_platform();
     // Runtime symbols a hook condition may test. The defaults describe the
     // host this process runs on; `set_env` overrides them (tests, CI).

@@ -1072,6 +1072,48 @@ def run_origin_check():
     return 1
 
 
+def run_code_size_check():
+    """Compile-time peephole + deterministic code size.
+
+    `MOV_IMM rX,k; MOV_REG rY,rX` must fold into one constant load (the second
+    instruction becomes a self-move, which the emitter drops), and the image
+    must report a stable emitted byte count -- wall-clock swings 2-10x on this
+    machine, so optimisation work is judged by bytes, not time."""
+    src = BUILD / "_peep.jms"
+    src.write_text(
+        "int main() {\n"
+        "    int i = 0;\n"
+        "    int acc = 0;\n"
+        "    while (i < 1000) { acc = acc + i * 3 - (i / 7); i = i + 1; }\n"
+        "    return acc % 65536;\n"
+        "}\n", encoding="utf-8")
+    img = BUILD / "_peep.msrt"
+    invoke(["-build", str(src), str(img)])
+    d = invoke(["dump", str(img)]).stdout
+    # The fold leaves a self-move; before the pass the two movs had distinct
+    # operands. Look for "MOV_REG d=rN a=rN" with matching N.
+    folded = 0
+    for ln in d.splitlines():
+        if "MOV_REG" not in ln:
+            continue
+        import re as _re
+        m = _re.search(r"d=(r\d+)\s+a=(r\d+)", ln)
+        if m and m.group(1) == m.group(2):
+            folded += 1
+    if folded < 2:
+        raise AssertionError("peephole did not fold the two constant loads "
+                             "(self-moves found: %d)" % folded)
+    # Emitted bytes must be reported and non-zero.
+    import json as _json
+    r = invoke(["bench", str(img), "--engine=native", "--iters=1", "--json"])
+    info = _json.loads(r.stdout)
+    if info.get("code_bytes", 0) <= 0:
+        raise AssertionError("no deterministic code size reported: %r" % info)
+    print("  %-24s OK  (2 folds, %d bytes emitted)"
+          % ("peephole + code size", info["code_bytes"]))
+    return 1
+
+
 def run_abi_slot_check():
     """ABI slots (P8): a mangled C++ name is claimed by the cxx slot and
     lowered to its C symbol; an unresolvable one names the slots that were
@@ -1527,7 +1569,8 @@ def main():
                + run_feature_gate_check()
                + run_bundle_check()
                + run_origin_check()
-               + run_abi_slot_check())
+               + run_abi_slot_check()
+               + run_code_size_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

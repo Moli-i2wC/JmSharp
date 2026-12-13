@@ -591,6 +591,10 @@ int cmd_bench(int argc, char** argv) {
                   << ",\"p95_us\":" << p95
                   << ",\"ns_per_step\":" << ns_per_step
                   << ",\"pool_growth\":" << (pool_after - pool_before)
+                  // Deterministic: emitted code size. Load-independent, so it
+                  // is the metric an optimisation is judged by; p50 is only a
+                  // sanity check on a quiet machine.
+                  << ",\"code_bytes\":" << jer.native_code_bytes()
                   << "}\n";
         return 0;
     }
