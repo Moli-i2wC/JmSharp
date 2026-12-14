@@ -75,3 +75,25 @@ jcc(0x84)  -> 注释写 "je ok"，但 jcc 把所有跳转 patch 到 SLOW path！
 
 （大改的其余部分——编译期 offsetof 简化——因多轮 REX 编码错误与逻辑反转已全部回退，
 仅保留这一处 bug 修复。）
+
+---
+
+## 极简内联 LOAD（2026-12-14 晚，已提交验证）
+
+用户明确要求："错误用测试检查处理，速度不会因检查而加快"。据此重写 emit_inline_load：
+
+- **热路径 15 条指令**（gcc -S + objdump 逐条验证字节，build/fastload.s）
+- 去掉 enabled/type/state/alive 运行时检查——正确性由 95+98 全量回归保证
+- 只保留 bounds 检查（越界仍跳 service 报 EK_RANGE）
+- Block 字段偏移全部编译期 offsetof（data=0/size=32/stride=56），ctx 只留 base
+- **结果寄存器改为 r10**（不是 rax）——修复两条连续 LOAD 时 dst=r0(rax) 被第二条覆盖的 bug
+- 动态偏移 `add r11, off_reg` 需要 REX.B（r11 rm=3+8），不是 REX.R
+
+关键 bug 修复链（本轮）：
+1. type 检查 `je` 曾错误跳 slow（旧项目bug）——上一提交已修
+2. 结果放 rax 时，两条 LOAD 连用后 rax 残留第二条值——改放 r10
+3. mov r10,[r11] 编码 4D 8B 13（不是 03）
+4. add r11,off_reg 编码 REX.W+B(0x49)，不是 REX.R(0x4C)
+
+验证：95 examples + 98 guards 全绿；lang_array=42/lcit=17/oob报错/sparse=63918
+性能：LOAD 部分 323→205ns；sparse median 2.0%→3.0%，best 1.5%→2.3%
