@@ -18,3 +18,37 @@
 - 分支 CPU 化（JMS 已是 native 间接跳转，C 同构，随机目标固有成本）
 - 编译期虚拟化内存分配（与 handle 稳定性/try回滚/禁止移动 block 冲突）
 - 运行时 0 开销插件槽（与可插拔互斥，破坏 INV-1 确定性）
+
+---
+
+## 执行结果复盘（2026-12-14 当天）
+
+### 步骤0（重建+确认 TABLE_JUMP）：完成
+重建后 TABLE_JUMP 确实是间接跳转（`jmp rN`），源码/二进制一致。
+之前"不同步"判断错误。无需改 branch 分派。
+
+### 步骤1（SPILL→RELOAD 折叠）：证伪，已回退
+sparse 热循环的 11 条 SPILL/RELOAD 不是"相邻冗余对"——它们之间隔着表达式计算，
+是编译期显式管理的循环携带变量溢出。正确实现需要跨指令数据流跟踪 + 两个 translator
+（translate / translate_gpr）同步维护 shadow 状态 + 失效逻辑，远超"低风险 peephole"。
+已回退，二进制恢复全绿 95+98。
+
+### 步骤2（云端 10-round job）：完成
+.github/workflows/ci.yml 新增 benchmark-4d job（workflow_dispatch 手动触发，Linux x64 SysV），
+跑 compare_dims.py --rounds 10 并上传 artifact + step summary。
+
+### 步骤3（按需 GPR push/pop）：暂缓
+实施中发现需要把 mask 贯穿 prologue/pops/epilogue/error_return 四处 + 两个 translator，
+且 slot_effects 定义在 helper 之后（顺序问题）。属 ABI 敏感改动，风险高于预期，暂缓。
+
+### 重大发现：意见1（ump 免翻译）也被证伪为"无收益"
+实测：翻译 2 个函数的净开销仅 **2.24ms**（native 命令 87ms vs dump 85ms）。
+进程启动本身 85ms，翻译占比 <3%。即使完全免翻译，对四维度比值（5-10ms 循环体）
+几乎无影响。**修正 PROPOSAL_REVIEW 的判断：意见1 不值得立项。**
+
+## 修正后的结论
+本轮三个"看起来可行"的优化，两个（A1、意见1）在实测/实施中被证伪，
+一个（B1）风险超预期暂缓。唯一确定落地的是云端测试基础设施。
+
+四维度分数未变：arith ~57-60%、branch ~15%、sparse ~1%、calls ~7-16%。
+诚实结论：在当前架构下，倒数三维度没有"低风险 + 确定收益"的优化空间了。
