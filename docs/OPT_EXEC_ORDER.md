@@ -52,3 +52,26 @@ sparse 热循环的 11 条 SPILL/RELOAD 不是"相邻冗余对"——它们之�
 
 四维度分数未变：arith ~57-60%、branch ~15%、sparse ~1%、calls ~7-16%。
 诚实结论：在当前架构下，倒数三维度没有"低风险 + 确定收益"的优化空间了。
+
+---
+
+## 追加发现：内联 LOAD 的类型检查逻辑反转（真正 bug，已修）
+
+在"大改"尝试中逐指令调试反汇编，发现旧版 `emit_inline_load` 的 type 检查是错的：
+```
+cmp r11, expect
+jcc(0x84)  -> 注释写 "je ok"，但 jcc 把所有跳转 patch 到 SLOW path！
+```
+即：**handle 类型匹配（合法）反而跳 service，不匹配才继续**——
+导致内联快路径从未真正执行，所有 LOAD 都走 service。这解释了之前
+"内联 LOAD 无收益（1.0-1.2x）"的反常现象。
+
+修复：`cmp r11,expect` 后 `je +10` 跳过下一条 HT_RAW 检查（合法→继续快路径），
+只有既不匹配 expect 也不匹配 HT_RAW 才 `jne slow`。
+
+- 全量回归 `95 examples + 98 guards` 全绿
+- lang_array=42、lang_cit=17、oob 越界报错、sparse=63918 全部正确
+- 此处是"大改"过程中定位到的真 bug，与前面证伪的 A1/意见1 无关
+
+（大改的其余部分——编译期 offsetof 简化——因多轮 REX 编码错误与逻辑反转已全部回退，
+仅保留这一处 bug 修复。）

@@ -1031,8 +1031,10 @@ static std::vector<size_t> emit_inline_load(Emitter& e, uint8_t handle_reg,
         e.seq({0x49, 0xC1, 0xEB, 0x30});                  // shr r11, 48
         e.seq({0x49, 0x81, 0xE3, 0xFF, 0x00, 0x00, 0x00});// and r11, 0xFF
         e.seq({0x49, 0x83, 0xFB}); e.b(expect);           // cmp r11, expect
-        jcc(0x84);                                        // je ok
-        e.seq({0x49, 0x83, 0xFB, 0xFF});                  // cmp r11, 255
+        // A MATCH must NOT jump to slow. je skips the next check entirely:
+        // rel32 = 10 = sizeof(cmp r11,255 [4]) + sizeof(jne rel32 [6]).
+        e.seq({0x0F, 0x84}); e.i32(10);                   // je type_ok
+        e.seq({0x49, 0x83, 0xFB, 0xFF});                  // cmp r11, 255 (HT_RAW)
         jcc(0x85);                                        // jne slow
     }
     // 4) r11 = idx = handle & 0x0000FFFFFFFFFFFF
