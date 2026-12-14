@@ -122,3 +122,42 @@ jobs:
         run: |
           env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy \
               ctest --test-dir build/ci -C Release --output-on-failure
+
+  # Manual-only: clean-machine 10-round normalized benchmark of the four
+  # dimensions. Not on push/PR -- it takes ~2 min and wall-clock benchmarks
+  # belong on a dedicated dispatch, not gating every commit.
+  benchmark-4d:
+    name: Linux x64 - 4-dimension benchmark (10 rounds)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libffi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev python3
+      - name: Build (native SysV backend)
+        run: |
+          mkdir -p build
+          CFLAGS=$(pkg-config --cflags libffi)
+          LIBS=$(pkg-config --libs libffi)
+          g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
+            jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
+            jer/runtime.cpp jer/ffi.cpp jer/native.cpp cli/main.cpp \
+            $LIBS -ldl -o build/jms
+      - name: Build calibration harness
+        run: gcc -O2 -o build/calib.exe tests/bench/calib.c -I tests/bench
+      - name: Run 10-round normalized benchmark
+        run: |
+          rm -rf build/ump && mkdir -p build/ump
+          python3 tests/bench/compare_dims.py --rounds 10 | tee bench.txt
+      - name: Publish summary
+        run: |
+          echo '## 4-dimension benchmark (Linux x64 / SysV)' >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          cat bench.txt >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-4d-result
+          path: bench.txt
