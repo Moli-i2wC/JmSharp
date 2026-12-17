@@ -28,7 +28,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-BIN = ROOT / "build" / "jms.exe"
+BIN = ROOT / "build" / "jms.exe" if (ROOT / "build" / "jms.exe").exists() else ROOT / "build" / "jms"
 CAL = ROOT / "build" / "calib.exe"
 SRC = ROOT / "tests" / "bench" / "cmp"
 BUILD = ROOT / "build" / "dim"
