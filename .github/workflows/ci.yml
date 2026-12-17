@@ -147,15 +147,18 @@ jobs:
             $LIBS -ldl -o build/jms
       - name: Build calibration harness
         run: gcc -O2 -o build/calib.exe tests/bench/calib.c -I tests/bench
-      - name: Run 10-round normalized benchmark
+      - name: Run 10-round normalized benchmark (clean cache per round)
         run: |
           rm -rf build/ump && mkdir -p build/ump
-          python3 tests/bench/compare_dims.py --rounds 10 | tee bench.txt
+          python3 tests/bench/compare_dims_clean.py --rounds 10 | tee bench.txt
+      - name: Compilation-time benchmark (JMS build vs gcc -O2)
+        run: python3 tests/bench/compile_time.py --rounds 10 | tee compile.txt
       - name: Publish summary
         run: |
           echo '## 4-dimension benchmark (Linux x64 / SysV)' >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           cat bench.txt >> $GITHUB_STEP_SUMMARY
+          cat compile.txt >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
