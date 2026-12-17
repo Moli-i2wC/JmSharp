@@ -1193,7 +1193,7 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
         // changing, so the translated pc still advances to the next IR inst.
         const bool force_service =
             in.opcode == IR_TEST ||
-            in.opcode == IR_SHL || in.opcode == IR_SHR ||
+            (in.opcode == IR_SHL || in.opcode == IR_SHR) && in.flags == 0 ||
             in.opcode == IR_SHORT_CIRCUIT_VAR;
         // Single-effect opcodes: their service handler reads/writes only the
         // slots the instruction names, so a narrow sync is enough.
@@ -1305,6 +1305,26 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 if (d != s) gpr_mov(e, d, s);
                 gpr_unary(e, in.opcode == IR_NEG ? 3 : 2, d);
                 gpr_store(e, p_, in.dst, d);
+                break;
+            }
+            case IR_SHL: case IR_SHR: {
+                if (in.flags == 0) { emit_svc(); break; }  // register form -> service
+                // Compile-time constant shift (flags bit0 set): the count is
+                // `imm`, so no CL/RCX needed -- inline `shl/shr rax,imm8`.
+                // The codegen now emits this form for the common `idx*8` in
+                // array subscripts (was a register shift -> forced service).
+                // imm is known at BUILD time, so shift<64 is guaranteed here.
+                // RAX may hold a live slot (the accumulator in sparse), so
+                // do the shift in R11 (a non-slot scratch) and move only the
+                // final result into dst -- never clobber RAX mid-sequence.
+                uint8_t src = gpr_operand(e, p_, in.src1, GPR_TMP2);
+                ld_mov64(e, 11, src);                // mov r11, src
+                e.b(0x49); e.b(0xC1);
+                // JMS SHR is ARITHMETIC (see runtime service_step): use sar
+                // (/7), not shr (/4). x86 shr is logical and breaks negatives.
+                e.b(static_cast<uint8_t>(in.opcode == IR_SHL ? 0xE3 : 0xFB)); // shl/sar r11,imm
+                e.b(static_cast<uint8_t>(in.imm & 0x3F));
+                gpr_store(e, p_, in.dst, 11);
                 break;
             }
             case IR_SPILL:

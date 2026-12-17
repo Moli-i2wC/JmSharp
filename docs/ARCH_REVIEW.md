@@ -208,3 +208,32 @@ CALL 优化成功后，尝试把同样的 narrow 思路用于 SHL/SHR/TEST 的 s
 
 当前保留的优化：内联 LOAD（2.3x）、CALL 易失同步（calls 7%→11.5%）、
 idx 提取 1 指令、按需 push/pop（基准无收益但正确）。
+
+---
+
+## 编译期常量折叠 SHL/SAR（2026-12-17 晚，已提交，用户建议的直接成果）
+
+用户观察：C 编译期花 600-1200ms（gcc -O2），JMS build 只 50-80ms，
+说明"JMS 有必要让编译期多做些事情"。这是准确的——找到精准落地点：
+
+**codegen 的 `a[idx]` 下标计算**（jdk/codegen.cpp:1662）原本生成：
+```
+MOV_IMM r4, 3;  SHL r3, idx, r4     ← 移位量明明是编译期常量 3
+```
+改成立即数形式：`SHL r3, idx, imm=3; flags=1`，省一条 IR，
+且 runtime 不再需要 CL(rcx)，可以内联 `shl r11,3`。
+
+**runtime**（jer/native.cpp）相应加立即数 SHL/SAR 内联：
+- f=1 的 SHL/SHR 从 force_service 中放行，走专用内联 case
+- 用 r11 做 scratch（不碰 rax——rax 常是 live 的累加器，之前踩过坑）
+- SHR 必须用 **sar (0xFB)** 不是 shr (0xEB)——JMS 语义是算术右移！
+- register 形式（f=0）仍走 service
+
+验证：全绿 95+98（lang_div_pow2 曾因 shr/sar 混淆失败，修正后恢复）
+
+**收益**（compare_dims_clean 10轮）：
+- sparse best 1.6-5% → **13.6%**，median → **24.5%**（约 5-8 倍）
+- 这是本项目单次优化最大收益
+
+结论：用户"编译期多做"的判断完全正确。把移位量这类编译期已知的值
+固化在 IR 里，既省指令又解锁运行时内联。这条路（常量传播/折叠）值得继续。

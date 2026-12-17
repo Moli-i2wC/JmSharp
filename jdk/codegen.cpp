@@ -1657,9 +1657,15 @@ private:
                     int rh = reload_value(sa, e.line);
                     int off = temp(e.line);
                     if (!is_str) {
-                        int three = temp(e.line);
-                        emit_mov_imm(three, 3, false);
-                        emit(make_inst(IR_SHL, R(off), R(idx.reg), R(three), 0));
+                        // Compile-time constant shift: emit SHL with an
+                        // immediate operand instead of materialising a
+                        // register holding 3. This is exactly the "let the
+                        // compiler do more at build time" principle: the
+                        // runtime translator can then inline the shift
+                        // without needing CL (rcx), and one IR is saved.
+                        auto sh = make_inst(IR_SHL, R(off), R(idx.reg), 0, 3);
+                        sh.flags = 1;                   // shift amount is `imm`
+                        emit(sh);
                     } else {
                         emit(make_inst(IR_MOV_REG, R(off), R(idx.reg), 0, 0));
                     }
