@@ -132,3 +132,18 @@ JER 转移**不是最优**，但瓶颈不在"翻译速度"，而在**发射质�
 `45 89 D3`(mov r11d,r10d) 一条指令替代 shl16+shr16 两条。gcc 验证字节，全量回归通过。
 
 性能测量受 loadavg 28/4核噪声主导，单指令收益无法在此环境验证；cloud benchmark-4d job 已就绪。
+
+---
+
+## 按需 GPR push/pop（2026-12-17 晚，已提交，基准无收益）
+
+实现了 compute_nv_mask：按函数实际 def 的 slot 决定保存哪些可选非易失 GPR
+（rbx/rsi/rdi/r14/r15；rbp/r12/r13 恒保存）。保守规则：任何 service opcode
+（除内联 CALL/JUMP/BRANCH/RET）→ 全 mask，因为 C++ stub 可能 clobber。
+
+- 正确性：95+98 全绿（core_logic 曾因 service clobber 崩溃，加保守规则后修复）
+- **基准收益为零**：calls 的 fib 递归用了全部 5 个可选寄存器 → mask=all → 仍 push 8 个
+- 价值：对小型纯算术函数（只改 1-2 slot）有收益，但基准里没有这种函数
+
+结论：这是正确的局部优化，但不改变四维度分数。真正的 calls 瓶颈是
+递归深度 × 每层 frame 切换，不是 push/pop 数量。

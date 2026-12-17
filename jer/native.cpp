@@ -318,9 +318,52 @@ void emit_gpr_sync_in_window(Emitter& e, const PlatformDesc& p) {
     for (uint8_t i = 0; i < PUBLIC_REG_BUDGET; ++i)
         if (p.phys_of_slot[i] != REG_SPILL) emit_load_slot(e, i, p.phys_of_slot[i]);
 }
-void emit_gpr_prologue(Emitter& e, const PlatformDesc& p, bool is_entry) {
-    // rbx, rbp, rsi, rdi, r12..r15 are non-volatile under Win64.
-    e.seq({0x53, 0x55, 0x56, 0x57, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57});
+// Non-volatile GPRs that MAY be omitted from save/restore when unused.
+// Always-saved: rbp (frame), r12 (frame base), r13 (context).
+// Optional: rbx/rsi/rdi/r14/r15 = physical regs of slots 3/4/5/8/9.
+// Bit i in the mask corresponds to kOptRegs[i] (in push order).
+static constexpr uint8_t kOptRegs[5] = {3, 6, 7, 14, 15};   // rbx,rsi,rdi,r14,r15
+static constexpr uint8_t kAllOptMask = 0x1F;
+
+// Single push encoding for a 64-bit GPR (0x50+reg, or 41 50+(reg-8)).
+static void ld_push(Emitter& e, uint8_t reg) {
+    if (reg < 8) e.b(static_cast<uint8_t>(0x50 | reg));
+    else e.seq({0x41, static_cast<uint8_t>(0x50 | (reg & 7))});
+}
+static void ld_pop(Emitter& e, uint8_t reg) {
+    if (reg < 8) e.b(static_cast<uint8_t>(0x58 | reg));
+    else e.seq({0x41, static_cast<uint8_t>(0x58 | (reg & 7))});
+}
+
+// Emit prologue saves in the canonical order: rbx,rbp,rsi,rdi,r12,r13,r14,r15,
+// skipping any optional register not in `mask`.
+static void ld_push_all(Emitter& e, uint8_t mask) {
+    // canonical order with always-saved regs interleaved
+    if (mask & 0x01) ld_push(e, 3);   // rbx
+    ld_push(e, 5);                    // rbp
+    if (mask & 0x02) ld_push(e, 6);   // rsi
+    if (mask & 0x04) ld_push(e, 7);   // rdi
+    ld_push(e, 12);                   // r12
+    ld_push(e, 13);                   // r13
+    if (mask & 0x08) ld_push(e, 14);  // r14
+    if (mask & 0x10) ld_push(e, 15);  // r15
+}
+static void ld_pop_all(Emitter& e, uint8_t mask) {
+    // exact reverse of ld_push_all
+    if (mask & 0x10) ld_pop(e, 15);
+    if (mask & 0x08) ld_pop(e, 14);
+    ld_pop(e, 13);
+    ld_pop(e, 12);
+    if (mask & 0x04) ld_pop(e, 7);
+    if (mask & 0x02) ld_pop(e, 6);
+    ld_pop(e, 5);
+    if (mask & 0x01) ld_pop(e, 3);
+}
+
+
+void emit_gpr_prologue(Emitter& e, const PlatformDesc& p, bool is_entry,
+                       uint8_t nv_mask = kAllOptMask) {
+    ld_push_all(e, nv_mask);
     if (!is_entry) {
         // NEW ABI: skip the full GPR sync-in. A non-entry function receives
         // its arguments in the physical registers the caller just loaded
@@ -341,11 +384,12 @@ void emit_gpr_prologue(Emitter& e, const PlatformDesc& p, bool is_entry) {
     }
     emit_gpr_sync_in(e, p);
 }
-void emit_gpr_pops(Emitter& e) {
-    e.seq({0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C,
-           0x5F, 0x5E, 0x5D, 0x5B, 0xC3});
+void emit_gpr_pops(Emitter& e, uint8_t nv_mask = kAllOptMask) {
+    ld_pop_all(e, nv_mask);
+    e.b(0xC3);   // ret
 }
-void emit_gpr_epilogue(Emitter& e, const PlatformDesc& p, bool is_entry = true) {
+void emit_gpr_epilogue(Emitter& e, const PlatformDesc& p, bool is_entry = true,
+                       uint8_t nv_mask = kAllOptMask) {
     // NEW ABI: a non-entry callee's GPRs are either non-volatile (preserved by
     // the prologue's push/pop) or overwritten in the CALL window, which the
     // caller re-materialises from its own frame. No ctx write-back needed.
@@ -356,12 +400,12 @@ void emit_gpr_epilogue(Emitter& e, const PlatformDesc& p, bool is_entry = true) 
         emit_gpr_sync_out(e, p);
     }
     e.seq({0x49, 0x89, 0x45, 0x08});    // mov [r13+8], rax (ctx->result)
-    emit_gpr_pops(e);
+    emit_gpr_pops(e, nv_mask);
 }
-void emit_gpr_error_return(Emitter& e, int32_t code) {
+void emit_gpr_error_return(Emitter& e, int32_t code, uint8_t nv_mask = kAllOptMask) {
     e.seq({0x41, 0xC7, 0x45, 0x10}); e.i32(code);
     e.seq({0xB8});                    e.i32(code);
-    emit_gpr_pops(e);
+    emit_gpr_pops(e, nv_mask);
 }
 
 // A JMS operand that maps inside C is already in its physical GPR; anything
@@ -500,6 +544,35 @@ SlotUse slot_effects(const IRInst& in) {
 }
 
 // live_out[pc] = slots that may be read after this instruction.
+// Which optional non-volatile regs does `fn` actually write?
+static uint8_t compute_nv_mask(const LoadedFunction& fn, const PlatformDesc& p) {
+    uint16_t defs = 0;
+    for (const auto& in : fn.insts) {
+        // Service calls (pool/ffi/logic/checked-div/LOAD-STORE) may clobber
+        // non-volatile regs inside the C++ stub, and slot_effects underreports
+        // those. Keep the full save set whenever any such opcode is present.
+        // IR_CALL is INLINE (new zero-sync ABI), not a service stub -- it does
+        // not clobber non-volatiles, so it must not force the full save set.
+        if ((Translator::needs_service(in.opcode) && in.opcode != IR_CALL &&
+             in.opcode != IR_RET && in.opcode != IR_RET_VOID &&
+             in.opcode != IR_JUMP && in.opcode != IR_BRANCH_TRUE &&
+             in.opcode != IR_BRANCH_FALSE) ||
+            in.opcode == IR_TEST || in.opcode == IR_SHL ||
+            in.opcode == IR_SHR || in.opcode == IR_SHORT_CIRCUIT_VAR)
+            return kAllOptMask;
+        SlotUse e = slot_effects(in);
+        if (e.def == kAllSlots) return kAllOptMask;   // conservative
+        defs |= e.def;
+    }
+    uint8_t mask = 0;
+    for (uint8_t i = 0; i < 5; ++i) {
+        uint8_t slot = (i==0)?3:(i==1)?4:(i==2)?5:(i==3)?8:9;
+        uint8_t phys = p.phys_of_slot[slot];
+        if (phys == kOptRegs[i] && (defs & (1u << slot))) mask |= (1u << i);
+    }
+    return mask;
+}
+
 std::vector<uint16_t> compute_live_out(const LoadedFunction& fn) {
     const size_t n = fn.insts.size();
     std::vector<uint16_t> live_in(n, kAllSlots), live_out(n, kAllSlots);
@@ -1070,7 +1143,8 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                                                          bool is_entry) const {
     const LoadedFunction& fn = m.functions[func_index];
     Emitter e;
-    emit_gpr_prologue(e, p_, is_entry);
+    const uint8_t nv_mask = compute_nv_mask(fn, p_);
+    emit_gpr_prologue(e, p_, is_entry, nv_mask);
     const std::vector<uint16_t> live_out = compute_live_out(fn);
     // Instructions a jump/branch can land on. A fused compare must not swallow
     // such an instruction: the landing site would execute past the branch.
@@ -1721,12 +1795,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
             case IR_RET: {
                 uint8_t s = gpr_operand(e, p_, in.src1, GPR_TMP1);
                 gpr_mov(e, 0, s);              // rax = result
-                emit_gpr_epilogue(e, p_, is_entry);
+                emit_gpr_epilogue(e, p_, is_entry, nv_mask);
                 break;
             }
             case IR_RET_VOID:
                 e.seq({0x48, 0x31, 0xC0});
-                emit_gpr_epilogue(e, p_, is_entry);
+                emit_gpr_epilogue(e, p_, is_entry, nv_mask);
                 break;
             case IR_NOP:
                 e.b(0x90);
@@ -1797,11 +1871,11 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
 
     const size_t fallthrough_off = e.here();
     e.seq({0x48, 0x31, 0xC0});
-    emit_gpr_epilogue(e, p_, is_entry);
+    emit_gpr_epilogue(e, p_, is_entry, nv_mask);
     const size_t limit_off = e.here();
-    emit_gpr_error_return(e, 1);
+    emit_gpr_error_return(e, 1, nv_mask);
     const size_t error_off = e.here();
-    emit_gpr_error_return(e, 2);
+    emit_gpr_error_return(e, 2, nv_mask);
 
     for (const auto& f : fixups) {
         if (f.target_ir > ir_offsets.size()) return nullptr;
