@@ -116,3 +116,19 @@ JER 转移**不是最优**，但瓶颈不在"翻译速度"，而在**发射质�
 这二次确认了 A1 的证伪：sparse 的 22 条 SPILL/RELOAD 是**跨块的循环携带
 变量溢出**，不是相邻冗余对。只有两级 IR（汇编级重分配）才能消除。
 已回退该尝试，保持全绿。
+
+---
+
+## 收益排序执行结果（2026-12-17）
+
+| 排序 | 项目 | 结果 |
+|---|---|---|
+| 1 | SPILL→RELOAD 相邻折叠 | 二次证伪，回退（跨块溢出，非相邻对） |
+| 2 | SHL/SHR 内联 | 不可行（x86 CL=rcx，rsp 被 repurposed 无法 push/pop），回退 |
+| 3 | SoA Block 拆分 | 评估后放弃：Block 56B 全在一条 cache line，拆分无收益 |
+| 4 | handle idx 提取 shl/shr16→mov r11d,r10d | **完成**：省 1 指令，全绿 95+98 |
+
+第 4 项依据：blocks_ 上限 kBlockReserve=65536 < 2^32，handle 低 32 位即 index，
+`45 89 D3`(mov r11d,r10d) 一条指令替代 shl16+shr16 两条。gcc 验证字节，全量回归通过。
+
+性能测量受 loadavg 28/4核噪声主导，单指令收益无法在此环境验证；cloud benchmark-4d job 已就绪。

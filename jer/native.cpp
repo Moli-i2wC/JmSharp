@@ -1029,10 +1029,10 @@ static std::vector<size_t> emit_inline_load(Emitter& e, uint8_t handle_reg,
     std::vector<size_t> fail;
     // mov r10, handle_reg  (gcc: 4d 89 fa for r15)
     ld_mov64(e, 10, handle_reg);
-    // mov r11, r10; shl r11,16; shr r11,16  -> idx (1-based)
-    ld_mov64(e, 11, 10);
-    e.seq({0x49, 0xC1, 0xE3, 0x10});              // shl r11,16
-    e.seq({0x49, 0xC1, 0xEB, 0x10});              // shr r11,16
+    // idx = low 48 bits of handle = the 1-based block index. Since blocks_
+    // is capped at kBlockReserve=65536 (<2^32), the low 32 bits suffice:
+    // `mov r11d, r10d` one instruction replaces shl/shr16 pair.
+    e.seq({0x45, 0x89, 0xD3});                     // mov r11d, r10d (zero-extends)
     // lea r11,[r11-1]; imul r11,r11,stride
     e.seq({0x4D, 0x8D, 0x5B, 0xFF});              // lea r11,[r11-1]
     e.seq({0x4D, 0x6B, 0xDB, kBStride8});         // imul r11,r11,56
