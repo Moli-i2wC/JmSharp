@@ -189,3 +189,22 @@ C 2.089ms | 无内联LOAD 96.456ms (2.2%) | 全优化 41.911ms (5.0%) | 提速 2
 
 方法论：使用 compare_dims_clean.py（每轮清 ump 缓存 + 校准归一化 + 10轮），
 取代之前不可信的单次测量。
+
+---
+
+## SHL/TEST narrow_sync 尝试（2026-12-17 末，证伪回退）
+
+CALL 优化成功后，尝试把同样的 narrow 思路用于 SHL/SHR/TEST 的 service 调用
+（它们语义上只 touch src1/src2/dst）。结果：
+- lcit 17→9、sparse "STORE on invalid pool handle"
+- 根因：虽然 service handler 只读 3 个 slot，但 C++ 调用会破坏 caller-saved
+  物理寄存器，narrow 只恢复 3 个 slot 不够——**service 调用的全量同步是必需的**
+- 已回退，全绿
+
+教训：narrow_sync 只对"不经过 C++ 调用"或"handler 严格不碰其他寄存器"的
+场景成立（DIV/MOD/ALEN 之前的验证有偶然性，需重新审视）。CALL 的优化之所以
+成立，是因为 callee 的 prologue 明确保存了非易失寄存器（ABI 契约），
+而 service stub 没有这个契约。
+
+当前保留的优化：内联 LOAD（2.3x）、CALL 易失同步（calls 7%→11.5%）、
+idx 提取 1 指令、按需 push/pop（基准无收益但正确）。
