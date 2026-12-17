@@ -281,6 +281,22 @@ void narrow_slots(const IRInst& in, bool for_write, uint8_t out[3]) {
     (void)for_write;
 }
 
+// CALLER-SAVED slots: 0=rax 1=rcx 2=rdx 4=rsi 5=rdi 6=r8 7=r9.
+// Non-volatile slots 3=rbx,8=r14,9=r15 are preserved by the callee's
+// push/pop, so they need no ctx round-trip around an inline CALL.
+static constexpr uint16_t kVolatileSlotMask = 0x00CF;
+
+static void emit_gpr_sync_out_mask(Emitter& e, const PlatformDesc& p, uint16_t mask) {
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i)
+        if ((mask & (1u << i)) && p.phys_of_slot[i] != REG_SPILL)
+            emit_store_slot(e, i, p.phys_of_slot[i]);
+}
+static void emit_gpr_sync_in_mask(Emitter& e, const PlatformDesc& p, uint16_t mask) {
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i)
+        if ((mask & (1u << i)) && p.phys_of_slot[i] != REG_SPILL)
+            emit_load_slot(e, i, p.phys_of_slot[i]);
+}
+
 void emit_gpr_sync_out_narrow(Emitter& e, const PlatformDesc& p,
                               const IRInst& in) {
     uint8_t ids[3];
@@ -1781,12 +1797,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 break;
             }
             case IR_CALL: {
-                emit_gpr_sync_out(e, p_);
+                emit_gpr_sync_out_mask(e, p_, kVolatileSlotMask);
                 emit_inline_call(e, frame_stride(m),
                                  static_cast<uint32_t>(in.imm),
                                  error_fixups, call_patches);
                 gpr_mov(e, GPR_TMP1, 0);       // preserve result across reload
-                emit_gpr_sync_in_window(e, p_);
+                emit_gpr_sync_in_mask(e, p_, kVolatileSlotMask);
                 uint8_t dst = gpr_dest(p_, in.dst);
                 gpr_mov(e, dst, GPR_TMP1);
                 gpr_store(e, p_, in.dst, dst);

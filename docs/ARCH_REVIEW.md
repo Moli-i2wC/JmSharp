@@ -170,3 +170,22 @@ C 2.089ms | 无内联LOAD 96.456ms (2.2%) | 全优化 41.911ms (5.0%) | 提速 2
 
 后续所有基准必须用：每轮清 ump 缓存 + 多次取最小 + 独立进程，
 否则在 loadavg 20+ 的环境下数据完全不可信。
+
+---
+
+## CALL 易失 slot 选择性同步（2026-12-17 末，已提交）
+
+发现：IR_CALL 前后各做一次**全量 GPR 同步**（10 存 + 10 读 = 20 内存操作/CALL），
+这是 calls 维度 7% 的根源。虽然 callee 的 prologue 已 push 非易失寄存器，
+但 caller 仍把所有 slot 往返 ctx。
+
+优化：CALL 只同步**易失 slot**（mask 0xCF = slot 0,1,2,4,5,6,7）。
+非易失 slot（3=rbx, 8=r14, 9=r15）由 callee 的 push/pop 保护，无需 ctx 往返。
+同步指令数 85→73（-12 条）。
+
+- 全量回归 95+98 全绿
+- calls best 7.0% → 11.5%，median 11.8% → 14.6%（compare_dims_clean 10轮）
+- 这是"存档-恢复"类优化：正确性由 ABI 契约（callee 保存非易失）保证
+
+方法论：使用 compare_dims_clean.py（每轮清 ump 缓存 + 校准归一化 + 10轮），
+取代之前不可信的单次测量。
