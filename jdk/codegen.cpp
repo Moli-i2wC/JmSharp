@@ -3004,10 +3004,11 @@ private:
                 err({e.line, e.col}, ec::kBuiltin, e.name + " expects an int element count");
             const uint32_t sn = spill_value(n.reg);
             const int rn = reload_value(sn, e.line);
-            const int three = temp(e.line);
-            emit_mov_imm(three, 3, false);          // elements -> bytes
+            // elements -> bytes: compile-time constant shift, no register needed
             const int bytes = temp(e.line);
-            emit(make_inst(IR_SHL, R(bytes), R(rn), R(three), 0));
+            auto bs = make_inst(IR_SHL, R(bytes), R(rn), 0, 3);
+            bs.flags = 1;
+            emit(bs);
             const int d = temp(e.line);
             emit(make_inst(IR_POOL_ALLOC, R(d), alloc_src1(4, HT_INT), R(bytes), -1));
             next_temp_ = d + 1;
@@ -3658,10 +3659,10 @@ private:
                             // The dynamic STORE takes a BYTE offset: element
                             // index must be shifted by 3 first (the local-variable
                             // path below does the same).
-                            const int three = temp(s.line);
-                            emit_mov_imm(three, 3, false);
                             const int off = temp(s.line);
-                            emit(make_inst(IR_SHL, R(off), R(ri), R(three), 0));
+                            auto sh = make_inst(IR_SHL, R(off), R(ri), 0, 3);
+                            sh.flags = 1;
+                            emit(sh);
                             emit(make_inst(IR_STORE, R(rv), R(rh), R(off), -1));
                         }
                         break;
@@ -3698,10 +3699,10 @@ private:
                     int rh = reload_value(sh, s.line);
                     int ri = reload_value(si, s.line);
                     int rv = reload_value(sv, s.line);
-                    int three = temp(s.line);
-                    emit_mov_imm(three, 3, false);
                     int off = temp(s.line);
-                    emit(make_inst(IR_SHL, R(off), R(ri), R(three), 0));
+                    auto sh = make_inst(IR_SHL, R(off), R(ri), 0, 3);
+                    sh.flags = 1;
+                    emit(sh);
                     // imm=-1: value in dst, byte offset in src2.
                     emit(make_inst(IR_STORE, R(rv), R(rh), R(off), -1));
                 }
