@@ -1654,6 +1654,38 @@ def run_inline_call_check():
     return 1
 
 
+def run_frame_depth_guard_check():
+    """3.3: the inline-CALL depth guard must still reject recursion past the
+    frame limit after switching from a memory counter to r12-frame comparison.
+
+    The emitter now compares r12 (frame layer base) with a precomputed limit
+    instead of inc/cmp/dec on ctx->frame_depth. Both engines must agree that
+    depth 63 succeeds and depth 64 reports an error, never a segfault.
+    """
+    src = BUILD / "_depth_guard.jms"
+    src.write_text(
+        "int down(int n){if(n<=0){return 0;}return 1+down(n-1);}\n"
+        "int main(){return down(%d);}\n", encoding="utf-8")
+    img = BUILD / "_depth_guard.msrt"
+    for depth, should_fail in ((63, False), (64, True)):
+        src.write_text(
+            "int down(int n){if(n<=0){return 0;}return 1+down(n-1);}\n"
+            "int main(){return down(%d);}\n" % depth, encoding="utf-8")
+        b = invoke(["-build", str(src), str(img)])
+        if b.returncode != 0:
+            raise AssertionError("depth guard build failed: " + b.stderr[:200])
+        r = invoke(["run", str(img), "--engine=native"], expect_ok=False)
+        text = r.stdout + r.stderr
+        failed = "error" in text.lower()
+        if failed != should_fail:
+            raise AssertionError("depth %d: expected %s, got %r" %
+                                 (depth, "error" if should_fail else "success", text[:200]))
+        if not should_fail and ("result = %d" % depth) not in text:
+            raise AssertionError("depth %d: wrong result %r" % (depth, text[:200]))
+    print("  %-24s OK  (63 ok, 64 rejected, no crash)" % "frame depth guard")
+    return 1
+
+
 def run_useffi_conformance_check():
     """Whitepaper 10.1 / 10.4: #useFFI source declarations must reach the
     .msrt tables, and a callback with a target must be materialised as a
@@ -1898,6 +1930,7 @@ def main():
                + run_platform_rejection_check()
                + run_useffi_conformance_check()
                + run_inline_call_check()
+               + run_frame_depth_guard_check()
                + run_feature_gate_check()
                + run_bundle_check()
                + run_origin_check()

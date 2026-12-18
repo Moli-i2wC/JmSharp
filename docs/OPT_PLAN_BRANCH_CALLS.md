@@ -197,3 +197,59 @@ min 1.573 / median 1.683 ms，**speedup best 1.13x / median 1.10x**，
   `ump_root()`，必须用 `JMS_UMP_DIR` 给每个镜像独立目录，否则 INV-1。
 
 
+
+---
+
+## 第二轮探索（2026-12-18 晚）：三个证伪 + 一个成功
+
+用户授权自主选型。先精确测量四维度，再逐项实验，全部用严格 A/B
+（同机交替、JMS_UMP_DIR 隔离、16 轮）。
+
+### 当前基线（严格测量）
+- sparse **34.7ms vs C 2.235ms ≈ 6.4%** —— 最差维度
+- calls 1.58ms（已含上一轮 1.1x）、branch 6ms、arith 波动大
+
+### 证伪 1：wide 寄存器窗口（JMS_WIDE_REGS）
+代码里已有实验机制（变量放 slot 5-9 常驻 GPR），但被 `stmt_has_call`
+的保守判断禁用。尝试放宽 IndexAssign/ExprStmt 的判断，**SPILL/RELOAD
+仍是 22 条**（alloc/free 是 ExprStmt 含 Call，仍禁用 wide）。继续放宽
+会撞上注释里记录的 conformance 失败（for 循环计数器与借出的窗口重叠）。
+已回退。根因：sparse 的 5 个局部变量超过 8 槽表达式窗口，结构性溢出。
+
+### 证伪 2：SPILL→RELOAD 相邻 peephole（translator 层，只删 RELOAD）
+sparse 的 0029 SPILL r0,slot3 / 0030 RELOAD r0,slot3 是同寄存器 no-op。
+实现"SPILL 后紧跟同 slot 同 reg 的 RELOAD 则跳过 RELOAD（保留 SPILL
+的循环写回）"，code_size 1764→1756（省 1 条）。严格 A/B：
+**sparse 0.99x best/median —— 无收益**（store-forwarding 让那条 RELOAD
+几乎免费）。已回退。踩坑：判断 GPR 时必须传完整 reg（含 class nibble），
+传 `reg_index(dst)` 会把 REG_ARITH(2) 误判成 REG_LOGIC 而永不触发。
+
+### 证伪 3：模块加载期算术无关优化
+组件剥离显示 sparse 热循环里 LCG+idx 只占 7ns，LOAD ~12 条，其余全是
+搬运；service 计数为 0（pc0/13/45 各一次，均在循环外）。即瓶颈是
+"22 条搬运 × 116ns"，是 IR 把寄存器分配固化的结构性问题，局部优化
+动不了。
+
+### 成功：内联 CALL 深度检查去内存计数器（1.11–1.12x，已提交）
+诊断实验：用 env 开关完全去掉深度检查，calls 1.12x —— 说明
+`inc [mem] + cmp [mem] + dec [mem]` 三次内存 RMW 的 store-forwarding
+链是真实成本（且有波动）。
+
+**方案**：r12 本来就是当前帧层基址（每 CALL +stride）。在 ctx 里预存
+`frame_limit = frame_base + 63*stride`，CALL 只做一次
+`cmp r12,[r13+limit]; jg error`，彻底去掉 inc/dec 和 frame_depth 字段
+的读写。错误路径经 ctx->error 抛异常终止，无需配对 dec。
+
+**踩坑（已修）**：第一版用 `lea r10,[r12+stride]` 做比较，r10 被
+CALL 前的参数编组用作 scratch，破坏 fib 参数 → SIGSEGV。最终改为
+直接 `cmp r12`（不碰任何 scratch GPR）。
+
+**验证**：
+- 严格 A/B 两轮：best 1.11/1.12x，median 1.27/1.14x
+- 深递归边界：63 层成功、64 层报错，与旧版逐点一致，无崩溃
+- 全量 **95 examples + 100 guards 全绿**（新增 frame depth guard）
+- TRANSLATOR_REV 23→24（发射流改变，避免 UMP 陈旧缓存 INV-1）
+
+**结论**：这一轮唯一的真实收益来自"消除内存 store-forwarding 依赖链"，
+与之前 arith 去 step guard 的教训同源。sparse 的结构性瓶颈（22 条搬运）
+在无两级 IR 的前提下无法解决，已如实记录，不再徒劳尝试。

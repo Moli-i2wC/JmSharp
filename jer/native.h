@@ -37,6 +37,9 @@ struct NativeServices {
     const char* (*last_error)(void* self) = nullptr;
 };
 
+// 3.3 inline CALL: maximum recursion depth (one frame layer per CALL).
+constexpr uint32_t MAX_FRAME_DEPTH = 64;
+
 // 3.5 JmsContext (whitepaper 3.5 / 10.3). Offsets are part of the emitted
 // machine-code contract:
 //   0 slots | 8 result | 16 error | 20 steps | 24 max_steps | 28 frame_depth
@@ -68,6 +71,10 @@ struct NativeContext {
         uint16_t       off_size = 0;           // offsetof(Block, size)
         uint8_t        enabled = 0;            // 1 = inline LOAD active
         uint64_t       dyn_offset = 0;         // scratch for dynamic-offset LOAD
+        // 3.3 inline CALL: highest legal r12 value (frame_base + 63*stride).
+        // The emitter compares r12 against this instead of keeping a depth
+        // counter in memory: one read per CALL, no RMW chain.
+        const uint8_t* frame_limit = nullptr;
     } load_desc;
 
     // The register file lives INLINE, after the fields above, so the emitter

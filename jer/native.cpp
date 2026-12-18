@@ -445,7 +445,6 @@ uint8_t gpr_dest(const PlatformDesc& p, uint8_t reg) {
 
 // 3.3 inline CALL: all frames live in one area and are addressed in layers
 // via r12, so recursion never overwrites a caller's explicit spill slots.
-constexpr uint32_t MAX_FRAME_DEPTH = 64;
 uint32_t frame_stride(const LoadedMsrt& m) {
     uint32_t mx = 8;
     for (const auto& f : m.functions)
@@ -457,10 +456,18 @@ uint32_t frame_stride(const LoadedMsrt& m) {
 void emit_inline_call(Emitter& e, uint32_t stride, uint32_t callee,
                       std::vector<size_t>& error_fixups,
                       std::vector<std::pair<size_t, uint32_t>>& call_patches) {
-    e.seq({0x41, 0xFF, 0x45, 0x1C});                  // inc dword [r13+28]
-    e.seq({0x41, 0x83, 0x7D, 0x1C,
-           static_cast<uint8_t>(MAX_FRAME_DEPTH)});   // cmp depth,64
-    e.seq({0x0F, 0x8F});                               // jg error
+    // 3.3 depth check WITHOUT a memory counter: r12 IS the current frame
+    // layer base, so comparing it against frame_limit (frame_base + 63*stride)
+    // detects entering layer 65. The old form cost 3 memory ops/CALL
+    // (inc RMW + cmp read + dec RMW) forming a store-forwarding dependency
+    // chain; this costs one read and no write, and touches no scratch GPR
+    // (so CALL arguments in r0.. are never clobbered). The error path throws
+    // via ctx->error, so no matching dec is needed.
+    static constexpr int32_t kFrameLimitOff =
+        static_cast<int32_t>(offsetof(NativeContext, load_desc.frame_limit));
+    e.seq({0x4D, 0x3B, 0xA5}); e.i32(kFrameLimitOff);
+                                                  // cmp r12,[r13+limit]
+    e.seq({0x0F, 0x8F});                          // jg error
     error_fixups.push_back(e.here()); e.i32(0);
     // The prologue pushed 6 registers (48 B), leaving rsp 8 mod 16. A call
     // site must be 16-aligned; service stubs reserve 40 B for the same reason.
@@ -471,7 +478,8 @@ void emit_inline_call(Emitter& e, uint32_t stride, uint32_t callee,
     e.i32(0);
     e.seq({0x49, 0x81, 0xEC}); e.i32(static_cast<int32_t>(stride));  // sub r12,stride
     e.seq({0x48, 0x83, 0xC4, 0x08});               // add rsp,8
-    e.seq({0x41, 0xFF, 0x4D, 0x1C});                  // dec dword [r13+28]
+    // No depth dec: r12 is restored above, so the next CALL derives depth
+    // from r12 again. The error path throws before any caller resumes.
 }
 
 } // namespace

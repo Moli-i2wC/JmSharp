@@ -3211,6 +3211,12 @@ RunResult JER::execute(RunOptions opt) {
             ctx.load_desc.off_size = static_cast<uint16_t>(bv.off_size);
             ctx.load_desc.enabled = 1;
         }
+        // 3.3: highest legal r12 for the inline-CALL depth check. r12 starts
+        // at frame_base and advances by `stride` per CALL; layer 63 is the
+        // last one that fits, so entering layer 64 is an error.
+        ctx.load_desc.frame_limit =
+            reinterpret_cast<const uint8_t*>(frame.get()) +
+            static_cast<size_t>(stride) * (MAX_FRAME_DEPTH - 1);
         r.value = Executor::execute_program(program, entry, &ctx,
                                             frame.get(), stride);
         r.steps = ctx.steps + service.steps_consumed();
