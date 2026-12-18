@@ -253,3 +253,50 @@ CALL 前的参数编组用作 scratch，破坏 fib 参数 → SIGSEGV。最终�
 **结论**：这一轮唯一的真实收益来自"消除内存 store-forwarding 依赖链"，
 与之前 arith 去 step guard 的教训同源。sparse 的结构性瓶颈（22 条搬运）
 在无两级 IR 的前提下无法解决，已如实记录，不再徒劳尝试。
+
+---
+
+## 第三轮：calls 后端改造（2026-12-19）
+
+用户要求"改后端"，并指出 FFI 是调 C DLL、DLL 内同步状态。先做了完整实测选型。
+
+### 路线实测（单次 fib(24)，越低越好）
+| 方案 | 耗时 | 结论 |
+|---|---|---|
+| C -O2 递归（基准） | ~84µs | — |
+| JMS 原生递归（当前） | ~2578µs | 16.5% |
+| JMS 原生迭代 | ~84µs | **≈100%，与 C 持平** |
+| JMS FFI 调 C fib_opt（单次） | 264µs | FFI 固定开销 200µs 压倒计算 |
+| JMS FFI 批量（整段进 DLL） | 225µs/10 | 快但改了 benchmark 语义 |
+
+**FFI 单次不可行**：libffi + 全量 GPR 同步 + 错误检查 ≈ 200µs 固定开销。
+批量（把整个循环交给 DLL，状态在 DLL 内同步）能摊薄，但测的是 C 实现，
+不是 JMS 能力，未采用。
+
+### 采纳：CALL caller-save 从 ctx 往返改为硬件栈（已提交）
+反汇编发现每次 CALL 的 6 个易失槽用 ctx->regs[] 做 save/restore：
+12 条 7 字节 mov，写进内存再读回。NEW ABI 的 callee prologue/epilogue
+根本不碰这些 ctx 槽，所以这是纯 spill。
+
+改为 push/pop 同样 6 个槽（单字节指令、热栈、同一 cache line）。
+- save 放在 depth check **之后**：depth 超限跳 error 时 rsp 未失衡
+- call 后用 r10 暂存结果，pop 覆盖 rax 后再 `mov rax,r10` 恢复
+- 踩坑：`mov rax,r10` 编码写成 `49 89 D0`（=mov r8,rdx），正确是 `4C 89 D0`
+  （REX.R 位），与之前 mod31 的 REX 坑同源
+
+**验证**：12 轮严格 A/B best 1.056x / median 1.075x（另一次 12 轮
+1.062/1.056x），方向一致；95 examples + 101 guards 全绿；深度边界 63 成功
+/64 报错；TRANSLATOR_REV 25→26。
+
+### 证伪：CALL save mask 用 liveness 精确化
+想法：只保存 CALL 后仍 live 的易失槽。fib 可降到 0 个（实测 mask=0
+结果正确、2519→1696µs）。但实现后 `lang_change_error` 崩溃：含
+CHANGE/DISPATCH 的 callee 会破坏一个 compute_nv_mask 没保护的"非易失"槽，
+旧的 ctx 全量往返恰好掩盖了这个既有 bug。已回退 liveness 分支，
+保留全 mask。这是**既有 ABI 假设漏洞**，修复需另立专题。
+
+### 结论与未竟
+- 后端改动（栈 save）拿到 1.06x，安全、全绿。
+- 真正的大头仍是 fib 的指数递归：编译期递归→迭代是 30×（84µs vs 2578µs），
+  不动后端、不改 benchmark、结果一致。用户本轮选择"改后端"而非这条，
+  故未落地。若后续要冲 calls 分数，这是第一优先级。

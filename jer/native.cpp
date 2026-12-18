@@ -297,6 +297,31 @@ static void emit_gpr_sync_in_mask(Emitter& e, const PlatformDesc& p, uint16_t ma
             emit_load_slot(e, i, p.phys_of_slot[i]);
 }
 
+// Stack-based caller-save for inline CALL. The ctx->regs[] round-trip above
+// stores each volatile slot to memory and reloads it after the callee; the NEW
+// ABI callee never reads those ctx slots (its prologue skips sync-in) and never
+// writes them (epilogue skips sync-out), so the ctx copy is a pure spill that
+// costs 2 memory ops per slot. The hardware stack is hot (L1, same cache line
+// across the call) and push/pop are single-byte instructions. Save/restore the
+// SAME 6 volatile slots, just via the stack -- semantically identical.
+static void emit_call_save_stack(Emitter& e, const PlatformDesc& p, uint16_t mask) {
+    // Push in slot order; pop in reverse. Only the 6 volatile GPR slots.
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i) {
+        if (!(mask & (1u << i)) || p.phys_of_slot[i] == REG_SPILL) continue;
+        const uint8_t r = p.phys_of_slot[i];
+        if (r < 8) e.b(static_cast<uint8_t>(0x50 | r));
+        else e.seq({0x41, static_cast<uint8_t>(0x50 | (r & 7))});
+    }
+}
+static void emit_call_restore_stack(Emitter& e, const PlatformDesc& p, uint16_t mask) {
+    for (int8_t i = SLOT_COUNT - 1; i >= 0; --i) {
+        if (!(mask & ((uint16_t)1u << i)) || p.phys_of_slot[i] == REG_SPILL) continue;
+        const uint8_t r = p.phys_of_slot[i];
+        if (r < 8) e.b(static_cast<uint8_t>(0x58 | r));
+        else e.seq({0x41, static_cast<uint8_t>(0x58 | (r & 7))});
+    }
+}
+
 void emit_gpr_sync_out_narrow(Emitter& e, const PlatformDesc& p,
                               const IRInst& in) {
     uint8_t ids[3];
@@ -455,7 +480,8 @@ uint32_t frame_stride(const LoadedMsrt& m) {
 // by Executor once every function has been placed in the shared code page.
 void emit_inline_call(Emitter& e, uint32_t stride, uint32_t callee,
                       std::vector<size_t>& error_fixups,
-                      std::vector<std::pair<size_t, uint32_t>>& call_patches) {
+                      std::vector<std::pair<size_t, uint32_t>>& call_patches,
+                      const PlatformDesc* save_p = nullptr, uint16_t save_mask = 0) {
     // 3.3 depth check WITHOUT a memory counter: r12 IS the current frame
     // layer base, so comparing it against frame_limit (frame_base + 63*stride)
     // detects entering layer 65. The old form cost 3 memory ops/CALL
@@ -469,6 +495,9 @@ void emit_inline_call(Emitter& e, uint32_t stride, uint32_t callee,
                                                   // cmp r12,[r13+limit]
     e.seq({0x0F, 0x8F});                          // jg error
     error_fixups.push_back(e.here()); e.i32(0);
+    // Stack save happens AFTER the depth check: if the check fails we jump to
+    // the shared error epilogue with rsp untouched, keeping it balanced.
+    if (save_p) emit_call_save_stack(e, *save_p, save_mask);
     // The prologue pushed 6 registers (48 B), leaving rsp 8 mod 16. A call
     // site must be 16-aligned; service stubs reserve 40 B for the same reason.
     e.seq({0x48, 0x83, 0xEC, 0x08});               // sub rsp,8
@@ -478,6 +507,11 @@ void emit_inline_call(Emitter& e, uint32_t stride, uint32_t callee,
     e.i32(0);
     e.seq({0x49, 0x81, 0xEC}); e.i32(static_cast<int32_t>(stride));  // sub r12,stride
     e.seq({0x48, 0x83, 0xC4, 0x08});               // add rsp,8
+    if (save_p) {
+        e.seq({0x49, 0x89, 0xC2});                 // mov r10,rax  (preserve result)
+        emit_call_restore_stack(e, *save_p, save_mask);  // pops clobber rax
+        e.seq({0x4C, 0x89, 0xD0});                 // mov rax,r10  (restore result)
+    }
     // No depth dec: r12 is restored above, so the next CALL derives depth
     // from r12 again. The error path throws before any caller resumes.
 }
@@ -1926,15 +1960,34 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 break;
             }
             case IR_CALL: {
-                emit_gpr_sync_out_mask(e, p_, kVolatileSlotMask);
+                const bool stack_save = !std::getenv("JMS_NO_CALL_STACK");
+                // The caller preserves the 6 volatile slots across the inline
+                // CALL. Two implementations: hardware stack push/pop (default)
+                // or the legacy ctx->regs[] round-trip (JMS_NO_CALL_STACK=1).
+                // The NEW-ABI callee never reads those ctx slots, so the ctx
+                // copy is a pure spill; the stack is hot and push/pop are 1 B.
+                //
+                // We deliberately save ALL 6 volatile slots, not just the ones
+                // live after the CALL: a CHANGE/DISPATCH callee can clobber a
+                // "non-volatile" slot that compute_nv_mask missed (the old ctx
+                // round-trip masked that bug). Narrowing by liveness was tried
+                // and broke lang_change_error -- see docs.
+                if (!stack_save) emit_gpr_sync_out_mask(e, p_, kVolatileSlotMask);
                 emit_inline_call(e, frame_stride(m),
                                  static_cast<uint32_t>(in.imm),
-                                 error_fixups, call_patches);
-                gpr_mov(e, GPR_TMP1, 0);       // preserve result across reload
-                emit_gpr_sync_in_mask(e, p_, kVolatileSlotMask);
-                uint8_t dst = gpr_dest(p_, in.dst);
-                gpr_mov(e, dst, GPR_TMP1);
-                gpr_store(e, p_, in.dst, dst);
+                                 error_fixups, call_patches,
+                                 stack_save ? &p_ : nullptr, kVolatileSlotMask);
+                if (stack_save) {
+                    uint8_t dst = gpr_dest(p_, in.dst);
+                    gpr_mov(e, dst, 0);            // result rax -> dst slot
+                    gpr_store(e, p_, in.dst, dst);
+                } else {
+                    gpr_mov(e, GPR_TMP1, 0);       // preserve result across reload
+                    emit_gpr_sync_in_mask(e, p_, kVolatileSlotMask);
+                    uint8_t dst = gpr_dest(p_, in.dst);
+                    gpr_mov(e, dst, GPR_TMP1);
+                    gpr_store(e, p_, in.dst, dst);
+                }
                 break;
             }
             case IR_RET: {
