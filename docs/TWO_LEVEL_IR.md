@@ -126,3 +126,50 @@ LOAD 都要额外 save+restore 该 slot（2 条/次），抵消并超过了省�
 文档作为结论与后续入口）。sparse 的结构性瓶颈（45% 搬运）在有解之前，
 不会因"看起来更合理的 IR 结构"而改善。这再次印证：本项目的瓶颈不在
 IR 层次，而在 service 边界的同步模型。
+
+---
+
+## 后续突破：真正的 sparse 瓶颈是 STORE service（2026-12-19）
+
+上面的两级 IR 结论（frame→GPR 提升无收益）指向了一个新问题：既然搬运不是
+瓶颈，那 96ns/iter 花在哪？组件剥离给出了决定性答案：
+
+| 组件 | ns/iter |
+|---|---|
+| 空循环 | 1.5 |
+| LCG | 7.1 |
+| LCG+idx | 9.1 |
+| +顺序 LOAD | 105.9 |
+| +随机 LOAD | 113.0 |
+
+顺序与随机只差 7ns → **不是缓存缺失**。进一步剥离发现：一个只有 4096 次
+`a[i]=i*7` 初始化循环、没有热循环的程序就要 34.6ms，与完整 sparse（36ms）
+几乎相同。即 **sparse 的全部时间花在 4096 次 STORE 的 service 调用上**
+（JMS_SVC_STATS 确认 pc13=4096）。LOAD 早已内联，STORE 却没有。
+
+### 内联 STORE（已实现并验证，10.9x）
+`jer/native.cpp` 新增 `emit_inline_store`，与内联 LOAD 对称：
+- handle → Block 定位 → bounds check → `mov [data+off], val` 全内联
+- 值直接从物理寄存器写入（不经过 rax），失败跳 service 报错
+- 含 wundo try 的函数禁用内联（service 负责写撤销日志）
+- handle/value/offset 若落在 frame slot（scratch r10/r11）则回退 service
+
+**踩坑（4 轮调试）**：
+1. value 用 slot 号当物理号（r9→写成了 r9 而非 r15）→ 用 map_register 归一化
+2. value 先 latch 到 rax 覆盖了 slot 0 的 handle（lang_iter_generic）
+3. 连续 STORE 时 rax 里的 handle 被前一条的 value 污染（lang_lambda_share）
+4. ctx 暂存方案引入额外内存访问且仍有问题 → **最终方案：value 直接从物理
+   寄存器 `mov [mem],r64` 写入，完全不碰 rax**，一切回归消失
+
+**验证**：
+- 严格 A/B 16 轮：sparse best **10.92x** / median **11.67x**
+  （base 36-85ms → opt 3.3-7.5ms），每轮稳定
+- service 计数：pc13=4096 → 0
+- 全量 **95 examples + 101 guards 全绿**（新增 inline STORE guard：
+  static/dynamic/bounds/wundo）
+- TRANSLATOR_REV 24→25
+
+### 反思
+两级 IR 的尝试虽无直接收益，但它建立的"组件剥离→定位 service 边界"的
+方法论直接找到了真正的瓶颈。这再次印证：本项目的瓶颈不在 IR 层次，而在
+service 边界——之前是 LOAD，这次是 STORE。

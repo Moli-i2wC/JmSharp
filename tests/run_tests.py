@@ -1197,6 +1197,47 @@ def run_inline_load_check():
     return 1
 
 
+def run_inline_store_check():
+    """Native STORE writes inline (no per-store service call), but must keep
+    engine agreement, handle-in-r0 across consecutive stores, and bounds errors.
+
+    Regressions locked here: value was latched into rax (slot 0) and clobbered
+    a handle held in r0 across two STOREs (lang_lambda_share); and the value
+    register was passed as a JMS slot instead of a physical register.
+    """
+    src = BUILD / "_inline_store.jms"
+    src.write_text(
+        "int main(){\n"
+        "  valt a=alloc(4);\n"
+        "  int i=0; while(i<4){ a[i]=i*10; i=i+1; }\n"
+        "  int acc=a[0]+a[1]+a[2]+a[3];\n"        # static + dynamic stores
+        "  int k=2; a[k]=99; acc=acc+a[2];\n"     # dynamic offset store
+        "  return acc;\n"
+        "}\n", encoding="utf-8")
+    img = BUILD / "_inline_store.msrt"
+    invoke(["-build", str(src), str(img)])
+    outs = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(img), "--engine=" + eng, "--iters=1",
+                    "--max-steps=100000000", "--json"])
+        outs.append(json.loads(r.stdout)["result"])
+    if outs[0] != outs[1] or outs[0] != 159:
+        raise AssertionError("inline STORE engines disagree or wrong: %r" % outs)
+    # Out-of-bounds store must still be reported (service slow path).
+    src2 = BUILD / "_inline_store_oob.jms"
+    src2.write_text("int main(){valt a=alloc(1);a[100]=7;return 0;}\n",
+                    encoding="utf-8")
+    img2 = BUILD / "_inline_store_oob.msrt"
+    invoke(["-build", str(src2), str(img2)])
+    r = invoke(["run", str(img2), "--engine=native"], expect_ok=False)
+    text = r.stdout + r.stderr
+    if "STORE out of bounds" not in text:
+        raise AssertionError("inline STORE lost bounds error: %s" % text[:200])
+    print("  %-24s OK  (static+dynamic=159, bounds error preserved)"
+          % "inline STORE")
+    return 1
+
+
 def run_div32_check():
     """Small constant divisors use the 32-bit signed magic sequence.
 
@@ -1944,7 +1985,8 @@ def main():
                + run_mod_magic_check()
                + run_call_spill_fold_check()
                + run_div32_check()
-               + run_inline_load_check())
+               + run_inline_load_check()
+               + run_inline_store_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

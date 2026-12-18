@@ -1156,6 +1156,58 @@ static std::vector<size_t> emit_inline_load(Emitter& e, uint8_t handle_reg,
     }
     return fail;
 }
+
+// Inline STORE: mirror of emit_inline_load with the value write in place of
+// the read. Static offset -> value src2, byte off = imm; dynamic offset -> value
+// dst, byte off in src2. The value is written straight from its physical
+// register (`mov [mem],r64`), so rax/slot 0 is never touched and consecutive
+// STOREs can keep a handle in r0. A failed check jumps to the service path
+// which reports the exact error (and performs write-undo when active).
+static std::vector<size_t> emit_inline_store(Emitter& e, uint8_t handle_reg,
+                                             int64_t off, uint8_t off_reg,
+                                             uint8_t val_reg) {
+    // handle_reg / off_reg / val_reg are PHYSICAL register numbers (0..15),
+    // already normalised by gpr_operand in the caller. val_reg is NEVER rax
+    // scratch: mov [mem],r64 writes the value straight from its physical
+    // register, so slot 0 (rax) is never touched -- consecutive STOREs can
+    // keep their handle in r0.
+    const bool dyn = (off_reg != 0xFF);
+    std::vector<size_t> fail;
+    // Emit `mov [r11 + disp], val_reg`. REX.W(0x48) + REX.R if val>=8 +
+    // REX.B(0x01) for the r11 base; modrm 0x03 (disp0) / 0x43 (disp8).
+    auto store_val = [&](int64_t disp) {
+        e.b(static_cast<uint8_t>(0x49 | ((val_reg & 8) ? 0x04 : 0)));
+        if (disp == 0) {
+            e.seq({0x89, static_cast<uint8_t>(0x03 | ((val_reg & 7) << 3))});
+        } else {
+            e.seq({0x89, static_cast<uint8_t>(0x43 | ((val_reg & 7) << 3))});
+            e.b(static_cast<uint8_t>(disp));
+        }
+    };
+    ld_mov64(e, 10, handle_reg);              // r10 = handle
+    // idx -> r11 (low 32 bits = 1-based block index)
+    e.seq({0x45, 0x89, 0xD3});                     // mov r11d, r10d
+    e.seq({0x4D, 0x8D, 0x5B, 0xFF});              // lea r11,[r11-1]
+    e.seq({0x4D, 0x6B, 0xDB, kBStride8});         // imul r11,r11,56
+    e.seq({0x4D, 0x8B, 0x95}); e.i32(kLD_BaseOff); // mov r10,[r13+base]
+    e.seq({0x4D, 0x01, 0xDA});                     // add r10,r11 -> Block*
+    if (dyn) {
+        ld_mov64(e, 11, off_reg);                  // r11 = offset
+        e.seq({0x49, 0x83, 0xC3, 0x08});           // add r11,8
+        e.seq({0x45, 0x3B, 0x5A, kBSizeOff});      // cmp r11d,[r10+size]
+        e.seq({0x0F, 0x87}); size_t at=e.here(); e.i32(0); fail.push_back(at);
+        e.seq({0x4D, 0x8B, 0x5A, kBDataOff});      // mov r11,[r10+data]
+        e.b(static_cast<uint8_t>(0x49 | ((off_reg & 8) ? 0x04 : 0)));
+        e.seq({0x01, static_cast<uint8_t>(0xC3 | ((off_reg & 7) << 3))}); // add r11,off_reg
+        store_val(0);
+    } else {
+        e.seq({0x41, 0x81, 0x7A, kBSizeOff}); e.i32(static_cast<int32_t>(off+8));
+        e.seq({0x0F, 0x82}); size_t at=e.here(); e.i32(0); fail.push_back(at);
+        e.seq({0x4D, 0x8B, 0x5A, kBDataOff});      // mov r11,[r10+data]
+        store_val(off);
+    }
+    return fail;
+}
 // ---------------------------------------------------------------------------
 // 3.4 GPR-resident emission: the C public slots live in phys_of_slot[] for the
 // whole function. Every emitted instruction uses REX.R / REX.B derived from
@@ -1167,6 +1219,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                                                          bool is_entry) const {
     const LoadedFunction& fn = m.functions[func_index];
     Emitter e;
+    // Inline STORE skips the service handler's write-undo logging. If this
+    // function has a write-logging try, all STOREs must take the service path.
+    bool has_wundo = false;
+    for (const auto& x : fn.insts)
+        if (x.opcode == IR_TRY_BEGIN && (x.flags & 1)) { has_wundo = true; break; }
+    const bool inline_store = !has_wundo && !std::getenv("JMS_NO_INLINE_STORE");
     const uint8_t nv_mask = compute_nv_mask(fn, p_);
     emit_gpr_prologue(e, p_, is_entry, nv_mask);
     const std::vector<uint16_t> live_out = compute_live_out(fn);
@@ -1374,6 +1432,41 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 }
                 if (!needs_service(in.opcode)) return nullptr;
                 emit_svc();
+                break;
+            }
+            case IR_STORE: {
+                // Address math needs r10/r11. If handle/value/offset is a
+                // frame slot bounced through those scratch regs, fall back to
+                // the service path. Codegen normally reloads them into real
+                // slots, so the fast path is the common case.
+                bool can_inline = inline_store;
+                const auto hm = map_register(in.src1, p_);
+                const auto vm = map_register(in.imm < 0 ? in.dst : in.src2, p_);
+                if (hm.kind != MapKind::GPR || hm.phys >= 10 ||
+                    vm.kind != MapKind::GPR || vm.phys >= 10)
+                    can_inline = false;
+                uint8_t off_reg = 0xFF;
+                if (can_inline && in.imm < 0) {
+                    const auto om = map_register(in.src2, p_);
+                    if (om.kind != MapKind::GPR || om.phys >= 10)
+                        can_inline = false;
+                    else
+                        off_reg = om.phys;
+                }
+                if (can_inline) {
+                    auto fails = emit_inline_store(e, hm.phys, in.imm, off_reg, vm.phys);
+                    const size_t j_done = e.here();
+                    e.b(0xE9); const size_t j_done_rel = e.here(); e.i32(0);
+                    const size_t slow = e.here();
+                    for (size_t at : fails)
+                        e.patch_rel32(at, static_cast<int32_t>(slow - (at + 4)));
+                    emit_svc();
+                    const size_t done = e.here();
+                    e.patch_rel32(j_done_rel, static_cast<int32_t>(done - (j_done_rel + 4)));
+                } else {
+                    if (!needs_service(in.opcode)) return nullptr;
+                    emit_svc();
+                }
                 break;
             }
             case IR_JUMP:

@@ -30,7 +30,7 @@ enum CallingConvention : uint8_t { CC_SYSV = 0, CC_WIN64 = 1 };
 // platform fingerprint, which keys the 3.6 .ump cache: without a bump a stale
 // cache entry is compared against the new deterministic translation and trips
 // the INV-1 check (that is the check doing its job, not a false positive).
-constexpr uint8_t TRANSLATOR_REV = 24;
+constexpr uint8_t TRANSLATOR_REV = 25;
 
 struct PlatformDesc {
     uint8_t slot_budget = 8;                 // C, whitepaper 2.7
