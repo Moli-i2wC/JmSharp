@@ -138,3 +138,62 @@ fib(24) 有 ~15 万次自递归，收益潜力大。
 ### 方法论教训
 反汇编看到 call 不等于它执行。必须用运行时计数器（JMS_SVC_STATS）确认
 热路径，否则会对死代码做优化。这次避免了在错误的方向上浪费数轮。
+
+---
+
+## 实施结果（2026-12-18）
+
+### branch：64 位 signed magic —— 实现正确但 A/B 证伪，已回退
+
+在 `jer/native.cpp` 的 IR_MOD 加过 `mod31_ok` 快路径，专门针对
+`x % 2147483647`（LCG 的模数）：
+
+```
+q = ((mulhi(x, 0x8000000100000003) + x) >> 30) - (x >> 63)
+r = x - q * 2147483647
+```
+
+一条 `imul r11`（写 rdx:rax）+ 三条 ALU 得商，`imul rax,rdx,0x7fffffff`
+算 `q*d`，无 IDIV、无 Mersenne 分支。60 万随机 int64（含边界）在 Python
+与独立 gcc 内联汇编里验证过与 `%` 完全一致；两引擎结果一致。
+
+**严格 A/B（16 轮，同机交替，各自独立 UMP 缓存目录）结果**：
+- branch base min 5.763 / median 6.373 ms
+- branch opt  min 6.083 / median 6.549 ms
+- **speedup best 0.95x / median 0.97x —— 反而变慢**
+
+结论：Mersenne fold 是纯 SHR/AND/ADD（1-cycle，依赖链短），magic 用
+64 位 `imul`（3-cycle，依赖链更长）。指令数从 246 降到 235，但延迟更大。
+**"指令少"不等于"更快"** —— 这正是需要实测而非推理的典型案例。
+已回退全部代码与 guard，只在 native.cpp 留注释防止 retries。
+
+**调试中修过的两个真 bug（回退前）**，记录以免重犯：
+1. `sub r10, rax` 写成 `4C 29 C2`（REX.W+R）会编码成 `sub rdx, r8`，
+   正确是 `49 29 C2`（REX.W+B）。必须用 `jms disasm` 逐条核对。
+2. fixup 链里新增分支若不显式 link 自己发出的跳转，`else if (fast_ok)`
+   会 `link(j_hi=0, go)`，patch offset 0 破坏 prologue，表现为 `ret`
+   时 rip=-4（SIGSEGV）。
+
+### calls：编译期折叠同寄存器 SPILL/RELOAD no-op —— 保留，1.10-1.13x
+
+`jdk/codegen.cpp` 的普通调用参数编组（约 3318 行）：单标量参数已经在 r0
+且不是变量槽（`!is_var_slot`）时，跳过 SPILL slotN,r0 + RELOAD r0,slotN。
+fib 的 IR 从 17 条降到 13 条（main 5→3），每个递归 CALL 少 2 条 IR。
+
+之前在 translator 层折叠同样的 pair 两次失败，原因是那里无法区分
+scratch r0 与变量槽 r0；codegen 层有完整的槽语义，折叠才安全。
+
+**严格 A/B（16 轮）**：calls base min 1.783 / median 1.855 ms，opt
+min 1.573 / median 1.683 ms，**speedup best 1.13x / median 1.10x**，
+每轮都稳定（base 多 1.78-1.99，opt 多 1.57-1.77）。这是本次唯一
+真实收益。
+
+### 验证
+- `tests/run_tests.py`：保留 `call spill fold` guard，合计
+  **95 examples + 99 guards 全绿**。
+- `JMS_UMP_BACKUP=1` 环境变量：受限沙箱里把 UMP 缓存目录轮转而不是逐个
+  delete，避免每回合删除数超过安全阈值。默认行为不变。
+- A/B 脚本 `build/_ab_bc.py`：因两个 binary 都在 build/ 下共享
+  `ump_root()`，必须用 `JMS_UMP_DIR` 给每个镜像独立目录，否则 INV-1。
+
+

@@ -1627,6 +1627,14 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     if ((static_cast<uint64_t>(1) << k) == v && k >= 2 && k <= 31)
                         mersenne_k = k;
                 }
+                // NOTE (2026-12-18, A/B reverted): a dedicated signed-magic
+                // path for `x % 2147483647` was tried here (14 ALU instr,
+                // no branch, verified over 600k int64 values). Strict 16-round
+                // A/B on the SAME machine measured it 0.95x best / 0.97x
+                // median -- SLOWER than the Mersenne fold below. Reason: the
+                // fold is pure SHR/AND/ADD (1-cycle, short dependency chain),
+                // while imul r64 is 3-cycle with a longer chain. Fewer
+                // instructions != faster. Kept here so nobody retries it.
                 const bool mersenne_ok = in.opcode == IR_MOD && mersenne_k > 0;
                 // 32-bit signed magic is the fastest path for small constants;
                 // it supersedes both the 64-bit magic and Mersenne paths.

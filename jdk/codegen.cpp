@@ -3317,6 +3317,15 @@ private:
                         std::to_string(REG_BUDGET));
         uint32_t parked = slots(arg_regs);
         uint32_t off = 0;
+        // Compile-time peephole: a single scalar argument that already lives
+        // in r0 makes its park/reload pair a pure no-op. Emitting it costs two
+        // IR instructions at EVERY call site (two per fib recursion). Earlier
+        // attempts to fold this in the translator failed because they could
+        // not distinguish a real scratch register from a variable slot; the
+        // compiler knows the difference (`is_var_slot`) and can drop the pair
+        // at the source. The frame slot stays allocated, so any debug/live
+        // consumer of spill_count keeps a consistent image.
+        bool park_skipped = false;
         for (size_t k = 0; k < argv.size(); ++k) {
             const size_t i = argv[k];
             Val v = eval(*e.args[i], base);
@@ -3328,6 +3337,11 @@ private:
                            "argument " + std::to_string(k + 1) + " of '" + e.name + "'");
             else
                 v.type = JType::Int;
+            if (argv.size() == 1 && sig.params[k] != JType::Full &&
+                v.reg == 0 && !is_var_slot(v.reg)) {
+                park_skipped = true;
+                continue;
+            }
             emit(make_inst(IR_SPILL, 0, R(v.reg), 0,
                            static_cast<int64_t>(parked + off)));
             if (sig.params[k] == JType::Full)
@@ -3337,6 +3351,7 @@ private:
         }
         off = 0;
         for (size_t k = 0; k < argv.size(); ++k) {
+            if (park_skipped && k == 0) { off = 1; continue; }
             emit(make_inst(IR_RELOAD, R(static_cast<int>(off)), 0, 0,
                            static_cast<int64_t>(parked + off)));
             if (sig.params[k] == JType::Full)
