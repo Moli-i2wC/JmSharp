@@ -2694,6 +2694,21 @@ Interpreter::StepOutcome Interpreter::step_once() {
 int32_t Interpreter::service_step(uint32_t func_index, uint32_t pc,
                                   int64_t* slots, int64_t* frame,
                                   uint32_t frame_count) {
+    // DIAGNOSTIC: count service calls by pc (JMS_SVC_STATS=1).
+    if (std::getenv("JMS_SVC_STATS")) {
+        static std::vector<uint64_t> pc_counts(4096, 0);
+        if (pc < pc_counts.size()) pc_counts[pc]++;
+        struct DumpAtExit {
+            ~DumpAtExit() {
+                std::fprintf(stderr, "[SVC_STATS]");
+                for (size_t i = 0; i < pc_counts.size(); ++i)
+                    if (pc_counts[i]) std::fprintf(stderr, " pc%zu=%llu", i,
+                        (unsigned long long)pc_counts[i]);
+                std::fprintf(stderr, "\n");
+            }
+        };
+        static DumpAtExit dumper;
+    }
     last_error_.clear();
     result_.steps = 0;              // per-service-call budget, not cumulative
     try {

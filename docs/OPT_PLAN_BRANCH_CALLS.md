@@ -1,0 +1,140 @@
+# branch / calls 优化方案
+
+日期 2026-12-17。基于反汇编证据（非猜测），给出两个维度的可执行方案。
+当前基线（compare_dims_clean 10轮）：branch best 13.0% / calls best 10.3%。
+
+---
+
+## 实验验证（2026-12-18）：A1/A2 假设证伪
+
+我在 service_step 加了按 pc 计数的诊断（JMS_SVC_STATS=1），实测：
+- branch（30万迭代）：**service 调用 0 次**
+- calls fib(24)：**service 调用 0 次**
+- sparse：pc0=1, pc13=4096, pc14=4096, pc46=1（仅初始化循环）
+
+**结论**：反汇编里看到的 `call [r13+0x28]` 是**死代码**（错误/slow path），
+正常执行根本不走。所以：
+- A1（消除 pc=7 service call）—— 前提错误，该 call 不执行
+- A2（service 同步改 live-aware）—— 无对象可优化
+- 方案图中"每迭代 1 次 service call + 全量同步"的判断是错的
+
+**真正的瓶颈**：纯 ALU 序列长度。C 编译器对 `% 2147483647` 用
+`movabs r11,0x8000000100000003; imul r11; 几条 ALU` 一次乘法搞定；
+JMS 用两次 Mersenne fold（每次 shr+and+add ≈ 3 指令）。
+C 对 LCG 的乘法也用 64 位，所以差异不在位宽，而在**取模算法与指令选择**。
+
+修正后的方向见文末"实验后修正"。
+
+---
+
+## branch：每迭代 1 次 service call + 全量同步
+
+### 证据（build/_b2.msrt 反汇编）
+- 循环体 30 条 IR，绝大部分已内联：LCG(MUL/ADD/2×MOD) 内联、8路 TABLE_JUMP
+  已是 `jmp [r11+r10*8]` 跳转表、分支体 ADD/SUB imm 内联、ICMP 已与 BRANCH 融合。
+- **唯一 service call**：000158 `call [r13+0x28]`，参数 r8d=7 = pc 7（`MOD r9,2147483647`）。
+- 该 call 前后各一次全量同步：10×`mov [r13+off],reg` + 10×`mov reg,[r13+off]`。
+- C 版本此处 0 次调用、0 次同步。
+
+### 方案（按收益/风险排序）
+
+**A1（首选，低风险）：定位并消除 pc=7 的 slow path**
+Mersenne 内联（native.cpp:1700）假设 `|x| < 2^62`，超过就跳 IDIV slow path→service。
+LCG 的 `seed*1103515245` 在 seed 接近 2^31 时约 2^61，处于临界。
+先用计数器确认 service 调用频次，再决定是否扩展 Mersenne 折叠到更大范围
+（三次 fold 覆盖到 2^93）或放宽 fast path 边界。
+验证：service call 数 1→0。
+
+**A2（中风险，收益确定）：service 同步改 live-aware**
+`emit_svc` 对非 narrow opcode 走全量同步。改为只同步 `live_out[pc]` 中的 slot。
+已验证陷阱：不能简单缩到 3 个 slot（SHL narrow 尝试曾因 C++ stub
+clobber caller-saved 寄存器而失败）。必须用 live_out 的完整集合，
+不可用"指令名义 touch 集合"。
+预期：20 条同步指令 → 2-3 条。
+
+**A3（低收益）：8 路分派已是跳转表，无需再动。**
+
+---
+
+## calls：每次递归 CALL 的固定开销
+
+### 证据（build/dim/calls.msrt 反汇编）
+每次 CALL 的固定序列：
+1. `inc/cmp/jg [r13+28]` + `dec [r13+28]` —— 栈深度检查（MAX_FRAME_DEPTH=64），
+   语义必需，不能删。
+2. `sub rsp,8; add r12,0x40; call; sub r12,0x40; add rsp,8` —— frame 切换。
+3. CALL 后 7 条 `mov reg,[r13+off]`（易失 slot，已优化过）。
+4. CALL 前 6 条 `mov [r13+off],reg` 全量写回。
+5. IR 层 5 条 SPILL/RELOAD（0006/0007/0009/0011/0012）。
+C 编译器用 32 位 int + 部分展开消除了大量 CALL，且无 step/深度检查。
+
+### 方案（按收益/风险排序）
+
+**B1（低风险，先做）：frame stride 按实际使用量**
+`frame_stride()` 当前返回固定 0x40（64 字节 = 8 槽 ×8）。fib 只用 3 个 spill 槽。
+按函数的 max spill imm 计算 stride，frame 切换仍是 2 条指令，但减少 cache 污染
+和 TOCTOU 风险。收益小，作为热身。
+
+**B2（中风险，收益中）：CALL 同步改 live-aware**
+与 A2 同理，但 CALL 的 slot_effects 返回 kAllSlots 导致 live_out[pc]=all。
+需要先精确化 CALL 的 liveness（参数 slot + 后续 live 的 slot），
+再用 emit_gpr_sync_out_mask/in_mask。已实现的 kVolatileSlotMask(0xCF)
+是第一步，进一步缩到 live 集合。
+陷阱：必须保留 C++ callee 会 clobber 的所有 caller-saved slot。
+
+**B3（中风险，收益中）：SPILL/RELOAD 跨 CALL 转发**
+IR 0006 SPILL slot0 ← r0 后紧跟 0007 RELOAD r0 ← slot0（同寄存器 no-op，
+此前证伪过相邻折叠——但那是 slot3 同寄存器情形）。
+fib 的 0009 SPILL slot1 与 0014 RELOAD slot1 跨 CALL，值在 frame 里是必需的
+（CALL 会破坏 r0）。真正的收益在 0006/0007 这类同寄存器 no-op 对：
+codegen 生成它们是因为 spill_value/reload_value 无条件配对。
+在 codegen 层消除（不是 translator 层）——这又是"编译期多做"的思路。
+
+**B4（高风险，收益大）：自递归特化**
+检测到 CALL 目标是当前函数时，用专用的轻量调用序列：
+参数通过物理寄存器直传（跳过 ctx 往返），深度检查保留。
+fib(24) 有 ~15 万次自递归，收益潜力大。
+风险：破坏 INV-1 的确定性规则、ABI 假设、参数个数变化。
+
+**B5（大工程）：编译期部分展开 / 尾调用**
+借鉴 gcc 对 fib 的处理：32 位整数运算 + 小范围展开。
+需要 codegen 介入，且改变 int 语义（JMS int 是 64 位）。不推荐现在做。
+
+---
+
+## 建议执行顺序
+
+1. **A1**（branch）：先计数器确认 pc=7 service 频次 → 修 Mersenne 边界。可能一次解决 branch。
+2. **A2**（branch）：service 同步改 live_out，需严格用完整 live 集合。
+3. **B3**（calls）：codegen 消除同寄存器 SPILL/RELOAD no-op 对。
+4. **B2**（calls）：CALL 同步 live-aware。
+5. **B1**（calls）：frame stride 按需。
+6. **B4**（calls）：最后考虑，需评估 INV-1 影响。
+
+每一步都必须：单测全绿 95+98 + compare_dims_clean ≥8 轮 + 反汇编确认指令数下降。
+
+---
+
+## 实验后修正的方案（2026-12-18）
+
+### branch：优化 `% 2147483647` 的取模序列
+1. **用 64 位 magic 替代 Mersenne fold**：C 编译器证明 `2^31-1` 有高效 magic
+   （0x8000000100000003）。JMS 已有 32 位 magic 基础设施（div32_magic），
+   但只对 IR_DIV 启用、且只覆盖小常数。扩展到 IR_MOD + 大常数：
+   `q = mulhi(x,M); q = (q + ((x-q)>>1)) ...` 之类的 2^31-1 专用恒等式。
+   预期：25 条 → ~8 条/迭代。
+2. **验证方法**：反汇编数 0xa2-0xef 段指令数，benchmark 用 compare_dims_clean。
+
+### calls：优化 fib 的递归开销（service=0，纯 frame 成本）
+1. **B3 codegen 同寄存器 SPILL/RELOAD 折叠**（编译期多做，已验证方向有效）：
+   codegen 的 spill_value/reload_value 无条件配对，产生同 slot 同寄存器的
+   no-op 对。在 codegen 层识别并省略——这次在**编译期**做，不在 translator 层
+   （translator 层已证伪两次）。
+2. **B1 frame stride 按需**：0x40 → 实际 spill_count（fib 只用 3 槽）。
+3. **B2 深度检查 dec 移入 callee epilogue**：每个 caller 的 dec 改为
+   callee 统一 dec，省 1 条/CALL（需保证所有返回路径都 dec）。
+4. **不做**：A1/A2（已证伪）、B4 自递归特化（INV-1 风险）、B5（大工程）。
+
+### 方法论教训
+反汇编看到 call 不等于它执行。必须用运行时计数器（JMS_SVC_STATS）确认
+热路径，否则会对死代码做优化。这次避免了在错误的方向上浪费数轮。
