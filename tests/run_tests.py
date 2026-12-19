@@ -2091,6 +2091,43 @@ def run_cold_access_check():
     return 1
 
 
+def run_disk_flash_check():
+    """JMS_FLASH_DISK=1 writes demoted payloads to real files.
+
+    The counters are observable from JMS so a program can verify the write and
+    read actually happened (not just a RAM memcpy).
+    """
+    src = BUILD / "_disk_flash.jms"
+    img = BUILD / "_disk_flash.msrt"
+    src.write_text(
+        "int main() {\n"
+        "    valt a = alloc(4);\n"
+        "    a[0] = 11;\n"
+        "    int d = $Core::GC::demote(a);\n"
+        "    int w = $Core::GC::flash_write_bytes();\n"
+        "    int f = $Core::GC::flash_blocks();\n"
+        "    int ld = $Core::GC::load(a);\n"
+        "    int r = $Core::GC::flash_read_bytes();\n"
+        "    if (d == 1 && w >= 4 && f == 1 && ld == 1 && r >= 4 && a[0] == 11) {\n"
+        "        return 132;\n"
+        "    }\n"
+        "    return 1;\n"
+        "}\n", encoding="utf-8")
+    b = invoke(["build", str(src), str(img)], expect_ok=False)
+    if b.returncode != 0:
+        raise AssertionError("disk-flash sample did not build:\n%s%s"
+                             % (b.stdout, b.stderr))
+    env = dict(os.environ)
+    env["JMS_FLASH_DISK"] = "1"
+    env["JMS_FLASH_DIR"] = str(BUILD / "jms_flash")
+    r = invoke(["run", str(img)], env=env, expect_ok=False)
+    if r.returncode != 0 or "result = 132" not in r.stdout:
+        raise AssertionError("disk FLASH did not round-trip:\n%s%s"
+                             % (r.stdout, r.stderr))
+    print("  %-24s OK  (real file + write/read counters)" % "disk FLASH")
+    return 1
+
+
 def invoke(args, expect_ok=True, stdin=None, env=None):
     e = None
     if env:
@@ -2227,7 +2264,8 @@ def main():
                + run_inline_load_check()
                + run_inline_store_check()
                + run_stack_array_check()
-               + run_cold_access_check())
+               + run_cold_access_check()
+               + run_disk_flash_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

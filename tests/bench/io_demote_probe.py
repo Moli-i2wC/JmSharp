@@ -8,6 +8,7 @@ and asserts nullptr-after-demote, handle stability, idempotency and pin
 protection directly against MemoryPool -- no runtime default path is changed.
 """
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -57,4 +58,20 @@ r = subprocess.run([str(probe), str(rounds)], capture_output=True, text=True)
 if r.returncode != 0:
     print(json.dumps({"suite": "io-demote", "error": r.stderr[-300:]}))
     sys.exit(1)
-print(r.stdout.strip())
+data = json.loads(r.stdout)
+
+# Disk mode has two extra failure contracts: a failed write must leave the
+# block in RAM, and a failed read must report an error while keeping the same
+# handle. Run each in its own process so no environment mutation is needed.
+if data.get("disk_flash"):
+    for mode, flag in (("fail-write", "JMS_FLASH_FAIL_WRITE"),
+                       ("fail-read", "JMS_FLASH_FAIL_READ")):
+        env = dict(os.environ)
+        env[flag] = "1"
+        fr = subprocess.run([str(probe), "1", mode], capture_output=True,
+                            text=True, env=env)
+        if fr.returncode == 0:
+            data.update(json.loads(fr.stdout))
+        else:
+            data[mode + "_error"] = fr.stderr[-200:]
+print(json.dumps(data))

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 #include <cmath>
 #include <cstring>
@@ -1106,6 +1107,24 @@ MemoryPool::MemoryPool() {
     // silent FLASH->RAM reload. Opt in with JMS_COLD_STRICT=1 so the default
     // hot path keeps its transparent-load semantics.
     if (std::getenv("JMS_COLD_STRICT")) cold_access_ = ColdAccess::kStrict;
+    // Optional disk-backed FLASH. Default stays RAM-only so existing programs
+    // keep their latency; opt in with JMS_FLASH_DISK=1 and optionally redirect
+    // the directory with JMS_FLASH_DIR.
+    if (std::getenv("JMS_FLASH_DISK")) {
+        disk_flash_ = true;
+        const char* dir = std::getenv("JMS_FLASH_DIR");
+        flash_dir_ = (dir && *dir) ? dir : (os_exe_dir() + "/jms_flash");
+        std::error_code ec;
+        std::filesystem::create_directories(flash_dir_, ec);
+        if (ec) disk_flash_ = false;   // fall back to RAM if no directory
+    }
+}
+
+std::string MemoryPool::flash_path(int64_t index) const {
+    char name[40];
+    std::snprintf(name, sizeof(name), "flash_%016llx.bin",
+                  static_cast<unsigned long long>(index));
+    return (std::filesystem::path(flash_dir_) / name).string();
 }
 
 uint64_t MemoryPool::now_ms() {
@@ -1235,8 +1254,24 @@ MemoryPool::Block* MemoryPool::get_by_index(uint64_t idx, bool allow_load) {
         if (it == flash_.end())
             fk(EK_HANDLE, "FLASH block has no backing bytes (corrupt handle)");
         b->data = arena_take(b->size);
-        std::memcpy(b->data, it->second.data(), b->size);
-        it->second = {};
+        if (disk_flash_) {
+            auto fit = flash_files_.find(static_cast<int64_t>(idx));
+            if (fit == flash_files_.end())
+                fk(EK_IO, "FLASH block has no backing file (corrupt handle)");
+            if (std::getenv("JMS_FLASH_FAIL_READ"))
+                fk(EK_IO, "FLASH read failed (JMS_FLASH_FAIL_READ)");
+            std::ifstream in(fit->second, std::ios::binary);
+            if (!in) fk(EK_IO, "cannot open FLASH file: " + fit->second);
+            in.read(reinterpret_cast<char*>(b->data), b->size);
+            if (!in)
+                fk(EK_IO, "short FLASH read: " + fit->second);
+            ++flash_read_ops_;
+            flash_read_bytes_ += b->size;
+            flash_files_.erase(fit);
+        } else {
+            std::memcpy(b->data, it->second.data(), b->size);
+            it->second = {};
+        }
         flash_.erase(it);
         flash_used_ -= b->size;
         ram_used_   += b->size;
@@ -1289,6 +1324,14 @@ void MemoryPool::free(int64_t handle) {
         ram_used_ = (ram_used_ >= b.size) ? ram_used_ - b.size : 0;
     } else {
         flash_used_ = (flash_used_ >= b.size) ? flash_used_ - b.size : 0;
+        if (disk_flash_) {
+            auto fit = flash_files_.find(static_cast<int64_t>(idx));
+            if (fit != flash_files_.end()) {
+                std::error_code ec;
+                std::filesystem::remove(fit->second, ec);   // best effort: handle is dead
+                flash_files_.erase(fit);
+            }
+        }
         flash_.erase(static_cast<int64_t>(idx));
     }
     b.data  = nullptr;
@@ -1373,14 +1416,35 @@ bool MemoryPool::demote(int64_t handle) {
     if (!b || b->state != RAM) return false;
     if (b->pinned || !b->frag) return false;        // continuous/foreign-visible
     if (flash_used_ + b->size > flash_cap_) return false;
-    std::vector<uint8_t> payload(b->data, b->data + b->size);  // bytes -> storage
+    const int64_t idx = static_cast<int64_t>(handle_index(
+        static_cast<uint64_t>(handle)));
+    std::vector<uint8_t> payload;                  // RAM mode only
+    if (disk_flash_) {
+        // Write BEFORE releasing RAM: a full/read-only disk must leave the
+        // block intact rather than turning it into a lost handle.
+        if (std::getenv("JMS_FLASH_FAIL_WRITE")) return false;
+        const std::string path = flash_path(idx);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(b->data), b->size);
+        out.close();
+        if (!out) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            return false;
+        }
+        flash_files_[idx] = path;
+        ++flash_write_ops_;
+        flash_write_bytes_ += b->size;
+    } else {
+        payload.assign(b->data, b->data + b->size);
+    }
     arena_give(b->data, b->size);
     b->data = nullptr;
     b->state = FLASH;
     ram_used_   = (ram_used_ >= b->size) ? ram_used_ - b->size : 0;
     flash_used_ += b->size;
-    flash_[static_cast<int64_t>(handle_index(static_cast<uint64_t>(handle)))] =
-        std::move(payload);
+    flash_[idx] = std::move(payload);              // residency marker in disk mode
     ++demotions_;
     return true;
 }
@@ -2101,6 +2165,10 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     case 8: r = static_cast<int64_t>(pool_.demotions()); break;
                     case 9: r = static_cast<int64_t>(pool_.loads()); break;
                     case 10: r = pool_.load(h) ? 1 : 0; break;  // explicit warm-up
+                    case 11: r = static_cast<int64_t>(pool_.flash_write_ops()); break;
+                    case 12: r = static_cast<int64_t>(pool_.flash_read_ops()); break;
+                    case 13: r = static_cast<int64_t>(pool_.flash_write_bytes()); break;
+                    case 14: r = static_cast<int64_t>(pool_.flash_read_bytes()); break;
                     default: fk(EK_INTERNAL, "unknown GC operation");
                 }
                 slot_ref(f, in.dst) = r;

@@ -242,6 +242,13 @@ public:
     size_t   flash_blocks() const;
     uint64_t demotions() const { return demotions_; }
     uint64_t loads() const { return loads_; }
+    // Disk-backed FLASH (JMS_FLASH_DISK=1). The counters measure the real
+    // write/read amplification of demotion, not a RAM memcpy.
+    bool     disk_flash() const { return disk_flash_; }
+    uint64_t flash_write_bytes() const { return flash_write_bytes_; }
+    uint64_t flash_read_bytes() const { return flash_read_bytes_; }
+    uint64_t flash_write_ops() const { return flash_write_ops_; }
+    uint64_t flash_read_ops() const { return flash_read_ops_; }
 
     void set_hint(const Hint& h) { hint_ = h; }
     const Hint& hint() const { return hint_; }
@@ -275,6 +282,13 @@ private:
     struct Span { uint32_t off = 0, len = 0; };
     std::vector<Span>                                  spans_;
     std::unordered_map<int64_t, std::vector<uint8_t>>  flash_;
+    // Disk mode: flash_ is only a residency marker; bytes live in these files.
+    bool        disk_flash_ = false;
+    std::string flash_dir_;
+    std::unordered_map<int64_t, std::string> flash_files_;
+    uint64_t    flash_write_bytes_ = 0, flash_read_bytes_ = 0;
+    uint64_t    flash_write_ops_ = 0, flash_read_ops_ = 0;
+    std::string flash_path(int64_t index) const;
     // data-section offset -> cached literal handle (lives for the whole run)
     std::unordered_map<uint32_t, int64_t> str_literals_;
     Hint     hint_;

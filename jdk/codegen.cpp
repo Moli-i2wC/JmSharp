@@ -3018,7 +3018,9 @@ private:
                 {"track", 0},      {"untrack", 1},  {"pin", 2},   {"unpin", 3},
                 {"demote", 4},     {"collect", 5},  {"ram_blocks", 6},
                 {"flash_blocks", 7}, {"demotions", 8}, {"loads", 9},
-                {"load", 10}};
+                {"load", 10},
+                {"flash_writes", 11}, {"flash_reads", 12},
+                {"flash_write_bytes", 13}, {"flash_read_bytes", 14}};
             const std::string op = e.name.substr(11);
             auto it = ops.find(op);
             if (it == ops.end())

@@ -24,8 +24,41 @@ static double pct(const std::vector<double>& v, double q) {
 
 int main(int argc, char** argv) {
     const int rounds = argc > 1 ? std::atoi(argv[1]) : 20;
+    const std::string mode = argc > 2 ? argv[2] : "normal";
     MemoryPool pool;
     const int64_t h = pool.alloc_typed(HT_RAW, 0, 4096, true);
+
+    // Failure-injection modes are driven by the Python harness so this
+    // process never has to mutate its own environment.
+    if (mode == "fail-write") {
+        pool.track(h);
+        // The harness sets JMS_FLASH_FAIL_WRITE=1: demote must fail and the
+        // block must remain a valid RAM block (no lost handle).
+        const bool kept = !pool.demote(h) &&
+                          pool.get_const(h)->state == MemoryPool::RAM &&
+                          pool.get_const(h)->data != nullptr;
+        std::printf("{\"suite\":\"io-demote\",\"mode\":\"fail-write\","
+                    "\"write_failure_keeps_ram\":%s}\n", kept ? "true" : "false");
+        return 0;
+    }
+    if (mode == "fail-read") {
+        pool.track(h);
+        if (!pool.demote(h)) {
+            std::printf("{\"suite\":\"io-demote\",\"mode\":\"fail-read\","
+                        "\"read_failure_reports\":false,"
+                        "\"error\":\"demote failed\"}\n");
+            return 0;
+        }
+        bool threw = false;
+        try { (void)pool.get(h); } catch (...) { threw = true; }
+        const bool still_flash = pool.get_const(h)->state == MemoryPool::FLASH;
+        std::printf("{\"suite\":\"io-demote\",\"mode\":\"fail-read\","
+                    "\"read_failure_reports\":%s,"
+                    "\"handle_stays_flash\":%s}\n",
+                    threw ? "true" : "false",
+                    still_flash ? "true" : "false");
+        return 0;
+    }
 
     // Baseline: a tracked RAM block.
     pool.track(h);
@@ -98,7 +131,11 @@ int main(int argc, char** argv) {
                 "\"pin_blocks_demote\":%s,"
                 "\"strict_cold_access_reports_error\":%s,"
                 "\"strict_load_recovers\":%s,"
-                "\"note\":\"RAM-only MemoryPool; no disk I/O path implemented yet\"}\n",
+                "\"disk_flash\":%s,"
+                "\"flash_write_ops\":%llu,\"flash_read_ops\":%llu,"
+                "\"flash_write_bytes\":%llu,\"flash_read_bytes\":%llu,"
+                "\"note\":\"JMS_FLASH_DISK=1 enables real files; "
+                "default keeps the RAM-only FLASH container\"}\n",
                 rounds, p50(demote_us), p99(demote_us),
                 p50(load_us), p99(load_us),
                 ok_null_after_demote ? "true" : "false",
@@ -106,6 +143,11 @@ int main(int argc, char** argv) {
                 ok_idempotent ? "true" : "false",
                 ok_pin ? "true" : "false",
                 ok_strict_error ? "true" : "false",
-                ok_strict_load ? "true" : "false");
+                ok_strict_load ? "true" : "false",
+                pool.disk_flash() ? "true" : "false",
+                (unsigned long long)pool.flash_write_ops(),
+                (unsigned long long)pool.flash_read_ops(),
+                (unsigned long long)pool.flash_write_bytes(),
+                (unsigned long long)pool.flash_read_bytes());
     return 0;
 }
