@@ -1,0 +1,31 @@
+round 1:  calib 2.211 ms   arith C 1.571 JMS 2.776   branch C 0.612 JMS 0.725   sparse C 1.266 JMS 1.221   calls C 0.069 JMS 0.016
+round 2:  calib 2.195 ms   arith C 1.566 JMS 2.761   branch C 0.609 JMS 0.716   sparse C 1.265 JMS 1.653   calls C 0.069 JMS 0.016
+round 3:  calib 2.195 ms   arith C 1.569 JMS 2.769   branch C 0.609 JMS 0.722   sparse C 1.270 JMS 1.220   calls C 0.071 JMS 0.016
+round 4:  calib 2.194 ms   arith C 1.566 JMS 2.757   branch C 0.610 JMS 0.720   sparse C 1.267 JMS 1.217   calls C 0.069 JMS 0.016
+round 5:  calib 2.194 ms   arith C 1.571 JMS 2.758   branch C 0.608 JMS 0.720   sparse C 1.261 JMS 1.221   calls C 0.071 JMS 0.016
+round 6:  calib 2.186 ms   arith C 1.563 JMS 2.767   branch C 0.608 JMS 0.724   sparse C 1.262 JMS 1.221   calls C 0.071 JMS 0.016
+round 7:  calib 2.196 ms   arith C 1.564 JMS 2.773   branch C 0.609 JMS 0.723   sparse C 1.267 JMS 1.223   calls C 0.069 JMS 0.016
+round 8:  calib 2.196 ms   arith C 1.572 JMS 2.750   branch C 0.607 JMS 0.715   sparse C 1.269 JMS 1.221   calls C 0.071 JMS 0.016
+round 9:  calib 2.193 ms   arith C 1.567 JMS 2.766   branch C 0.610 JMS 0.725   sparse C 1.262 JMS 1.229   calls C 0.069 JMS 0.016
+round 10:  calib 2.197 ms   arith C 1.575 JMS 2.767   branch C 0.610 JMS 0.719   sparse C 1.266 JMS 1.221   calls C 0.073 JMS 0.016
+
+per-round ratio (C and JMS measured in the SAME round):
+  round 1:  load 1.01x    arith  56.6%   branch  84.4%   sparse 103.6%   calls 439.7%
+  round 2:  load 1.00x    arith  56.7%   branch  85.1%   sparse  76.5%   calls 436.3%
+  round 3:  load 1.00x    arith  56.7%   branch  84.4%   sparse 104.1%   calls 444.2%
+  round 4:  load 1.00x    arith  56.8%   branch  84.7%   sparse 104.1%   calls 440.0%
+  round 5:  load 1.00x    arith  57.0%   branch  84.5%   sparse 103.3%   calls 445.3%
+  round 6:  load 1.00x    arith  56.5%   branch  84.0%   sparse 103.4%   calls 444.5%
+  round 7:  load 1.00x    arith  56.4%   branch  84.2%   sparse 103.6%   calls 443.1%
+  round 8:  load 1.00x    arith  57.2%   branch  84.9%   sparse 103.9%   calls 445.9%
+  round 9:  load 1.00x    arith  56.6%   branch  84.2%   sparse 102.7%   calls 440.2%
+  round 10:  load 1.00x    arith  56.9%   branch  84.8%   sparse 103.7%   calls 460.8%
+
+best (min per-round ratio):
+  case           C ms     JMS ms    JMS/C   median
+  arith         1.564      2.773    56.4%    56.7%  (native)
+  branch        0.608      0.724    84.0%    84.5%  (native)
+  sparse        1.265      1.653    76.5%   103.6%  (native)
+  calls         0.069      0.016   436.3%   444.2%  (native)
+
+note: '!' marks a round pulled by background load; n/a = outside the native subset. `median` shows the spread: a wide gap between it and the best means the case is load-sensitive (arith, which carries a 20-40 cycle IDIV, is the usual one).
