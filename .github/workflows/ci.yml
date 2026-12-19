@@ -32,7 +32,11 @@ jobs:
           LIBS=$(pkg-config --libs libffi)
           g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
             jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
-            jer/runtime.cpp jer/ffi.cpp jer/native.cpp cli/main.cpp \
+            jdk/bundle.cpp jdk/superalloc.cpp jdk/recur_opt.cpp \
+            jdk/stack_array.cpp jdk/range_opt.cpp \
+            common/classfile.cpp \
+            jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
+            jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms
       - name: Full regression (default platform = SysV on Linux)
         run: python3 tests/run_tests.py --bin build/jms
@@ -67,7 +71,11 @@ jobs:
           LIBS=$(pkg-config --libs libffi)
           g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
             jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
-            jer/runtime.cpp jer/ffi.cpp jer/native.cpp cli/main.cpp \
+            jdk/bundle.cpp jdk/superalloc.cpp jdk/recur_opt.cpp \
+            jdk/stack_array.cpp jdk/range_opt.cpp \
+            common/classfile.cpp \
+            jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
+            jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms
       - name: Verify the ARM64 descriptor refuses native translation
         run: |
@@ -105,7 +113,11 @@ jobs:
           LIBS=$(pkg-config --libs libffi)
           clang++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
             jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
-            jer/runtime.cpp jer/ffi.cpp jer/native.cpp cli/main.cpp \
+            jdk/bundle.cpp jdk/superalloc.cpp jdk/recur_opt.cpp \
+            jdk/stack_array.cpp jdk/range_opt.cpp \
+            common/classfile.cpp \
+            jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
+            jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -o build/jms
       - name: Full regression on the AArch64 default
         run: python3 tests/run_tests.py --bin build/jms
@@ -162,7 +174,11 @@ jobs:
           LIBS=$(pkg-config --libs libffi)
           g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
             jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
-            jer/runtime.cpp jer/ffi.cpp jer/native.cpp cli/main.cpp \
+            jdk/bundle.cpp jdk/superalloc.cpp jdk/recur_opt.cpp \
+            jdk/stack_array.cpp jdk/range_opt.cpp \
+            common/classfile.cpp \
+            jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
+            jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms
       - name: Build calibration harness
         run: gcc -O2 -o build/calib.exe tests/bench/calib.c -I tests/bench
