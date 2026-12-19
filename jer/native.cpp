@@ -1929,21 +1929,15 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     if ((static_cast<uint64_t>(1) << k) == v && k >= 2 && k <= 31)
                         mersenne_k = k;
                 }
-                // NOTE (2026-12-18, A/B reverted): a dedicated signed-magic
-                // path for `x % 2147483647` was tried here (14 ALU instr,
-                // no branch, verified over 600k int64 values). Strict 16-round
-                // A/B on the SAME machine measured it 0.95x best / 0.97x
-                // median -- SLOWER than the Mersenne fold below. Reason: the
-                // fold is pure SHR/AND/ADD (1-cycle, short dependency chain),
-                // while imul r64 is 3-cycle with a longer chain. Fewer
-                // instructions != faster. Kept here so nobody retries it.
+                // NOTE (A/B reverted THREE times: 2026-12-18 + 2026-12-19):
+                // a dedicated signed/unsigned magic path for `x % 2147483647`
+                // was tried (13-14 ALU, no branch, verified over 600k int64
+                // values; also with range proof and after the liveness fix).
+                // Strict 12-16-round A/B measured 0.91-0.98x -- SLOWER than
+                // the Mersenne fold below. The fold is SHR/AND/ADD (1-cycle,
+                // short dependency chain); imul r64 is 3-cycle with a longer
+                // chain. Fewer instructions != faster. Do NOT retry.
                 const bool mersenne_ok = in.opcode == IR_MOD && mersenne_k > 0;
-                // NOTE (2026-12-19, twice re-verified): the 13-instruction
-                // signed-magic sequence for `% 2147483647` was re-tested AFTER
-                // the liveness fix removed its push/pop overhead. Strict
-                // 12-round A/B: 0.98x median -- still SLOWER than the Mersenne
-                // fold. The fold is SHR/AND/ADD (1-cycle, short dependency
-                // chain); imul r64 is 3-cycle with a longer chain. Do NOT retry.
                 // 32-bit signed magic is the fastest path for small constants;
                 // it supersedes both the 64-bit magic and Mersenne paths.
                 // div32 computes ONLY the quotient, so it is valid for IR_DIV;
@@ -2199,9 +2193,6 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                            (static_cast<uint32_t>(d[o + 3]) << 24);
                 };
                 const uint32_t count = rd32(off);
-                if (std::getenv("JMS_TBL_DBG"))
-                    std::fprintf(stderr, "[tbladd-native] off=%zu count=%u data=%zu\n",
-                                 off, count, m.data.size());
                 if (count == 0 || count > 127 || off + 8 + (count + 1) * 8 > m.data.size()) {
                     if (!needs_service(in.opcode)) break;
                     emit_service_call(e, func_index, pc, error_fixups, p_); break;
