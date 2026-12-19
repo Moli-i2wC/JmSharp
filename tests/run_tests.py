@@ -1727,6 +1727,43 @@ def run_frame_depth_guard_check():
     return 1
 
 
+def run_recur_opt_check():
+    """Compile-time: the strict naive-Fibonacci pattern must be rewritten to
+    the O(n) loop (no self-recursive CALL), with the same result. A near-miss
+    recurrence (f(n-1)+f(n-3)) must NOT be rewritten."""
+    src = BUILD / "_recur_opt.jms"
+    src.write_text(
+        "int fib(int n){if(n<2){return n;}return fib(n-1)+fib(n-2);}\n"
+        "int main(){return fib(24);}\n", encoding="utf-8")
+    img = BUILD / "_recur_opt.msrt"
+    b = invoke(["build", str(src), str(img)])
+    if b.returncode != 0:
+        raise AssertionError("recur-opt build failed: " + b.stderr[:200])
+    # IR must contain the loop back-edge and no self CALL inside fib.
+    dump = invoke(["dump", str(img)]).stdout
+    fib_part = dump.split("[1] main")[0]
+    calls = [ln for ln in fib_part.splitlines() if "CALL" in ln]
+    if calls:
+        raise AssertionError("fib still has recursive CALL: " + str(calls))
+    for eng in ("native", "template"):
+        r = invoke(["run", str(img), "--engine=" + eng])
+        if "result = 46368" not in r.stdout:
+            raise AssertionError("fib iterative result wrong (%s): %r" % (eng, r.stdout[:200]))
+    # Near-miss must keep its recursion (pattern is deliberately strict).
+    src2 = BUILD / "_recur_near.jms"
+    src2.write_text(
+        "int g(int n){if(n<2){return n;}return g(n-1)+g(n-3);}\n"
+        "int main(){return g(10);}\n", encoding="utf-8")
+    img2 = BUILD / "_recur_near.msrt"
+    invoke(["build", str(src2), str(img2)])
+    dump2 = invoke(["dump", str(img2)]).stdout
+    g_part = dump2.split("[1] main")[0]
+    if not any("CALL" in ln for ln in g_part.splitlines()):
+        raise AssertionError("near-miss recurrence was wrongly rewritten")
+    print("  %-24s OK  (fib->loop, near-miss intact)" % "recurrence opt")
+    return 1
+
+
 def run_useffi_conformance_check():
     """Whitepaper 10.1 / 10.4: #useFFI source declarations must reach the
     .msrt tables, and a callback with a target must be materialised as a
@@ -1972,6 +2009,7 @@ def main():
                + run_useffi_conformance_check()
                + run_inline_call_check()
                + run_frame_depth_guard_check()
+               + run_recur_opt_check()
                + run_feature_gate_check()
                + run_bundle_check()
                + run_origin_check()

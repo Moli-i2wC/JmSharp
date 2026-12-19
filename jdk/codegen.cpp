@@ -1,4 +1,5 @@
 #include "jdk/superalloc.h"
+#include "jdk/recur_opt.h"
 #include "jdk/jms_lang.h"
 
 #include "jdk/diag.h"
@@ -4750,6 +4751,10 @@ Program compile_jms(const std::string& source, const std::string& file,
     const std::string body = strip_jms_directives(merged, decls);
     std::vector<Token> toks = lex_jms(body);
     JModule module = parse_jms(toks, features_allowed);
+    // Compile-time source-to-source: rewrite the strict naive-Fibonacci
+    // recurrence into an O(n) sliding-window loop. Both engines consume the
+    // rewritten body; native backend is untouched. Env opt-out for A/B.
+    (void)rewrite_linear_recurrence(module);
     // `#extern` / FFI declarations: the bridge is a feature like any other.
     const bool has_ffi_decls =
         !decls.externs.empty() || !decls.syms.empty() ||

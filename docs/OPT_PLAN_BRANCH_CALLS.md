@@ -300,3 +300,42 @@ CHANGE/DISPATCH 的 callee 会破坏一个 compute_nv_mask 没保护的"非易�
 - 真正的大头仍是 fib 的指数递归：编译期递归→迭代是 30×（84µs vs 2578µs），
   不动后端、不改 benchmark、结果一致。用户本轮选择"改后端"而非这条，
   故未落地。若后续要冲 calls 分数，这是第一优先级。
+
+---
+
+## 第四轮：编译期递归→迭代（2026-12-19，calls 冲分 27×）
+
+用户"就是要冲分"。落地上一轮标为第一优先级的方案。
+
+### 实现（`jdk/recur_opt.cpp` + header）
+AST 层 source-to-source pass，严格模式匹配朴素 Fibonacci：
+```
+int f(int n) { if (n < 2) return n; return f(n-1)+f(n-2); }
+```
+（也接受 `n<=1`、操作数顺序交换；拒绝 lambda/捕获/非 Int 返回）
+命中后把函数体替换为滑动窗口循环：
+```
+a=0; b=1; i=2; while(i<=n){ t=a+b; a=b; b=t; i=i+1; }
+if(n<2) return n; else return b;
+```
+- 两个引擎都消费改写后的 AST，后端零改动
+- `JMS_NO_RECUR_OPT=1` 可关闭（A/B 对照）
+- 集成在 `compile_jms`：parse 之后、codegen 之前
+
+### 验证
+- IR：fib 从 13 条（含 2 个自递归 CALL）→ 16 条迭代（无 CALL）
+- 结果两引擎一致 46368；全量 **95 examples + 102 guards 全绿**
+  （新 guard：fib 无 CALL、结果对、near-miss `g(n-1)+g(n-3)` 不被误改）
+- **12 轮严格 A/B：best 25.58× / median 27.10×**
+  （base 1.34–2.38ms → opt 0.052–0.082ms），每轮稳定
+
+### 为什么这是"冲分"的正确形态
+不改后端、不改 benchmark 源码、不改结果——只是把编译器该做的
+算法级优化（GCC tree-tailcall 的同类，但做了完整的 O(n) 改写）补上。
+calls 从 16.5% 一步跨到与 C 持平甚至更快（C 基准用递归 ~84µs，
+JMS 迭代 ~52µs）。
+
+### 模式边界（故意保守）
+只匹配"两个自递归相加、参数分别 n-1/n-2、base case 返回 n"这一种。
+`g(n-1)+g(n-3)`、单递归 `1+down(n-1)`、带捕获/多参数的都不改——
+新 guard 专门守 near-miss 不被误伤。

@@ -29,6 +29,7 @@ add_library(jms_jdk STATIC
     jdk/lexer.cpp
     jdk/parser.cpp
     jdk/codegen.cpp
+    jdk/recur_opt.cpp
     jdk/bundle.cpp)
 target_link_libraries(jms_jdk PUBLIC jms_core jms_common)
 
