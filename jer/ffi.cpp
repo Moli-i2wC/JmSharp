@@ -14,6 +14,9 @@
 #else
 #include <dlfcn.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 // libffi is included LAST: its MSVC compatibility header defines
@@ -278,12 +281,37 @@ std::string os_exe_dir() {
     DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return "";
     return std::filesystem::path(buf).parent_path().string();
+#elif defined(__APPLE__)
+    // macOS has no /proc/self/exe. _NSGetExecutablePath is the portable
+    // Mach-O way; a too-small buffer is retried with the reported size.
+    char buf[4096];
+    uint32_t n = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &n) != 0) {
+        if (n == 0 || n > 65536) return "";
+        std::vector<char> big(n);
+        if (_NSGetExecutablePath(big.data(), &n) != 0) return "";
+        return std::filesystem::path(big.data()).parent_path().string();
+    }
+    return std::filesystem::path(buf).parent_path().string();
 #else
+    // Linux and other /proc hosts. Some minimal/older containers do not mount
+    // /proc at all; fall back to the loader's own path via dladdr, then to the
+    // current directory so a co-located ABI library can still be found.
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n <= 0) return "";
-    buf[n] = '\0';
-    return std::filesystem::path(buf).parent_path().string();
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::filesystem::path(buf).parent_path().string();
+    }
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(&os_exe_dir), &info) && info.dli_fname) {
+        std::error_code ec;
+        auto p = std::filesystem::path(info.dli_fname).parent_path();
+        if (!p.empty() && std::filesystem::is_directory(p, ec)) return p.string();
+    }
+    std::error_code ec;
+    auto cwd = std::filesystem::current_path(ec);
+    return ec ? std::string() : cwd.string();
 #endif
 }
 

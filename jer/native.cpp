@@ -2,7 +2,6 @@
 #include "jer/runtime.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2411,9 +2410,6 @@ int64_t Executor::execute(const NativeFunction& fn, JmsContext* ctx,
 
 // Shared error translation for the single-function and program executors.
 static int64_t runtime_result(JmsContext* ctx) {
-    if (std::getenv("JMS_RESULT_DBG"))
-        std::fprintf(stderr, "[result] ctx=%p error=%d\n",
-                     (void*)ctx, ctx ? ctx->error : -1);
     if (ctx->error != 0) {
         std::string msg;
         if (ctx->error == 1) msg = "step limit exceeded (possible infinite loop)";
@@ -2479,13 +2475,7 @@ int64_t Executor::execute_program(const std::vector<const NativeFunction*>& func
     using EntryFn = int64_t (*)(JmsContext*, void*);
     EntryFn entry = reinterpret_cast<EntryFn>(
         static_cast<uint8_t*>(mem) + offsets[entry_index]);
-    void* ctx_before = (void*)ctx;
-    if (std::getenv("JMS_RESULT_DBG"))
-        std::fprintf(stderr, "[exec] ctx=%p entry=%p funcs=%zu entry_idx=%u\n",
-                     ctx_before, (void*)entry, funcs.size(), entry_index);
     (void)entry(ctx, frame_base);
-    if (std::getenv("JMS_RESULT_DBG"))
-        std::fprintf(stderr, "[exec] after entry ctx=%p (before=%p)\n", (void*)ctx, ctx_before);
 #ifdef _WIN32
     VirtualFree(mem, 0, MEM_RELEASE);
 #else

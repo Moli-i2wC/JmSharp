@@ -207,7 +207,25 @@ public:
         const long ps = ::sysconf(_SC_PAGESIZE);
         img->mapped_ = ((img->size_ + ps - 1) / ps) * ps;
         void* p = ::mmap(nullptr, img->mapped_, PROT_READ, MAP_PRIVATE, img->fd_, 0);
-        if (p == MAP_FAILED) fk(EK_IO, "cannot map read-only view: " + path);
+        if (p == MAP_FAILED) {
+            // Fallback for hosts without usable mmap (minimal kernels, some
+            // sandboxes, unusual filesystems): read the file into RAM with
+            // plain read(2). The image is immutable either way; losing the
+            // zero-copy mapping costs memory, never correctness.
+            std::vector<uint8_t> bytes(img->size_);
+            if (::lseek(img->fd_, 0, SEEK_SET) < 0)
+                fk(EK_IO, "cannot rewind: " + path);
+            size_t got = 0;
+            while (got < bytes.size()) {
+                ssize_t r = ::read(img->fd_, bytes.data() + got, bytes.size() - got);
+                if (r < 0) { if (errno == EINTR) continue;
+                             fk(EK_IO, "cannot read: " + path); }
+                if (r == 0) break;
+                got += static_cast<size_t>(r);
+            }
+            bytes.resize(got);
+            return from_bytes(std::move(bytes));
+        }
         img->view_ = p;
 #endif
         return img;

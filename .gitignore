@@ -5,6 +5,8 @@ build/
 *.exe
 *.dll
 *.lib
+# MSVC import library for the vendored libffi (needed by CI MSVC builds).
+!third_party/mingw64/lib/libffi_msvc.lib
 *.msrt
 *.pdb
 *.ilk

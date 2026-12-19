@@ -610,8 +610,12 @@ def run_libformat_check():
     (d / "usehk.jms").write_text(
         "$import <hk.mdll>\n"
         "@entry class H { @main int main() { return 5; } }\n", encoding="utf-8")
+    # The hook's #ifdef(___windows___) guard is a RUNTIME host decision: on
+    # non-Windows hosts there is no implicit define, so pass it explicitly to
+    # `run` (the same way run_hook_check does). build has no --define flag.
     invoke(["build", str(d / "usehk.jms"), str(d / "usehk.msrt")])
-    out = invoke(["run", str(d / "usehk.msrt"), "--hooks"]).stdout
+    out = invoke(["run", str(d / "usehk.msrt"), "--hooks",
+                  "--define=___windows___=6"]).stdout
     if "init_program: applied" not in out:
         raise AssertionError("a library hook did not apply: %s" % out)
     print("  library format rules     OK  (no entry, version gate, hook applies)")

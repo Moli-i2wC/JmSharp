@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <thread>
 #include <vector>
 #include <deque>
@@ -47,9 +48,24 @@ namespace {
 
 std::string read_text(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw JmsError("cannot open: " + path);
-    return std::string((std::istreambuf_iterator<char>(in)),
-                       std::istreambuf_iterator<char>());
+    if (in) {
+        return std::string((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    }
+    // Fallback for hosts where iostreams cannot reach a file (virtual disks,
+    // minimal C++ runtimes with a broken locale/iostream layer): plain C
+    // stdio is the most portable reader available.
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        std::string out;
+        char buf[8192];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+            out.append(buf, n);
+        bool bad = std::ferror(f) != 0;
+        std::fclose(f);
+        if (!bad) return out;
+    }
+    throw JmsError("cannot open: " + path);
 }
 
 int usage(bool ok) {
