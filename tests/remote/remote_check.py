@@ -27,11 +27,18 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
 SOURCES = [
-    "common/jms_core.h",
+    "common/jms_core.h", "common/classfile.h", "common/classfile.cpp",
     "jdk/assembler.h", "jdk/assembler.cpp",
     "jdk/jms_lang.h", "jdk/diag.h",
     "jdk/lexer.cpp", "jdk/parser.cpp", "jdk/codegen.cpp",
+    # v0.6.0 compile-time passes (stack array / range proof / recursion).
+    "jdk/superalloc.h", "jdk/superalloc.cpp",
+    "jdk/recur_opt.h", "jdk/recur_opt.cpp",
+    "jdk/stack_array.h", "jdk/stack_array.cpp",
+    "jdk/range_opt.h", "jdk/range_opt.cpp",
+    "jdk/bundle.h", "jdk/bundle.cpp",
     "jer/ffi.h", "jer/runtime.h", "jer/runtime.cpp",
+    "jer/filesys.h", "jer/filesys.cpp",
     "jer/platform.h", "jer/native.h", "jer/native.cpp",
     "tests/remote/ffi_stub.cpp",
     "lib/mstring.msh",           # uploaded flat: $include finds it in "."
@@ -40,10 +47,15 @@ SOURCES = [
 # libffi, no execution -- so the payload is ~45% smaller and the compile is a
 # fraction of the cost. That keeps the common case off the gateway's timeout.
 FAST_SOURCES = [
-    "common/jms_core.h",
+    "common/jms_core.h", "common/classfile.h",
     "jdk/assembler.h", "jdk/assembler.cpp",
     "jdk/jms_lang.h", "jdk/diag.h",
     "jdk/lexer.cpp", "jdk/parser.cpp", "jdk/codegen.cpp",
+    # v0.6.0 compile-time passes codegen.cpp links against.
+    "jdk/superalloc.h", "jdk/superalloc.cpp",
+    "jdk/recur_opt.h", "jdk/recur_opt.cpp",
+    "jdk/stack_array.h", "jdk/stack_array.cpp",
+    "jdk/range_opt.h", "jdk/range_opt.cpp",
 ]
 
 FAST_EXAMPLES = [
