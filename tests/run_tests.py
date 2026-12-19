@@ -1325,7 +1325,30 @@ def run_div32_check():
     if "imul rax, rax," not in d and "imul rax, rdx" not in d:
         raise AssertionError("magic multiply missing from native listing")
     print("  %-24s OK  (result %d, magic multiply present)" % ("div32", outs[0]))
-    return 1
+
+    # Guard: range analysis must not mark a dividend non-negative when it can
+    # be negative. The unsigned div32 path (flags 0x40) would then be wrong.
+    # A loop starting from a negative seed keeps the DIV on the signed path.
+    neg = BUILD / "_div32_neg.jms"
+    neg.write_text(
+        "int main(){int i=-1000000;int a=0;while(i<1000000){"
+        "a=a+(i/7)+(i/3);i=i+1;}return a%65536;}\n", encoding="utf-8")
+    negimg = BUILD / "_div32_neg.msrt"
+    invoke(["-build", str(neg), str(negimg)])
+    nd = invoke(["dump", str(negimg)]).stdout
+    # Both DIVs must stay signed (f=1, no 0x40 bit): the range proof cannot
+    # establish non-negativity across the negative start.
+    if any((int(m) & 0x40) for m in re.findall(r"DIV[^\n]*f=(\d+)", nd)):
+        raise AssertionError("range analysis wrongly marked a signed DIV non-negative")
+    negouts = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(negimg), "--engine=" + eng, "--iters=1",
+                    "--max-steps=100000000", "--json"])
+        negouts.append(json.loads(r.stdout)["result"])
+    if negouts[0] != negouts[1]:
+        raise AssertionError("signed div32 engines disagree: %r" % negouts)
+    print("  %-24s OK  (negative dividend stays signed, engines agree)" % "div32 range guard")
+    return 2
 
 
 def run_mod_magic_check():

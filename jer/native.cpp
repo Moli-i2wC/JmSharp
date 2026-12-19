@@ -1989,21 +1989,32 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 // dividend; a magic multiply replaces a ~40-cycle IDIV.
                 size_t j_hi = 0, j_lo = 0, j_fast = 0;
                 if (div32) {
-                    // 32-bit signed magic: q = ((mulhi(x,M)+x)>>s) - sign.
-                    // rax = dividend (int32 value in a 64-bit register).
-                    // r10 = x32, r11 = sign, rdx = M (scratch; save2 covers it).
-                    e.seq({0x48, 0x63, 0xC0});              // movsxd rax, eax
-                    e.seq({0x49, 0x89, 0xC2});              // mov r10, rax   (x)
-                    e.seq({0x49, 0x89, 0xC3});              // mov r11, rax
-                    e.seq({0x49, 0xC1, 0xFB, 0x3F});        // sar r11, 63     (sign)
-                    // imul rax, rax, imm32 (imm32 is the signed magic; the
-                    // CPU sign-extends it to 64 bits) -- saves the movabs.
-                    e.seq({0x48, 0x69, 0xC0}); e.i32(static_cast<int32_t>(div32->M));
-                    e.seq({0x48, 0xC1, 0xE8, 0x20});        // shr rax, 32     (mulhi)
-                    e.seq({0x44, 0x01, 0xD0});              // add rax, r10    (mulhi + x)
-                    e.seq({0xC1, 0xF8, div32->s});          // sar eax, s
-                    e.seq({0x44, 0x29, 0xD8});              // sub eax, r11d
-                    e.seq({0x48, 0x63, 0xC0});              // movsxd rax, eax
+                    // 32-bit magic: q = ((mulhi(x,M)+x)>>s) - sign.
+                    // When range analysis proved x>=0 (flag 0x40), sign==0,
+                    // so skip the sign handling and the int32 sign-extension
+                    // churn: 11 instructions -> 6, no sar/sub.
+                    const bool nn_in = (in.flags & 0x40) != 0;
+                    if (nn_in) {
+                        // rax = x (int64, value in [0,2^31)). r10d = x32.
+                        e.seq({0x41, 0x89, 0xC2});          // mov r10d, eax
+                        e.seq({0x48, 0x69, 0xC0}); e.i32(static_cast<int32_t>(div32->M)); // imul rax,rax,imm32
+                        e.seq({0x48, 0xC1, 0xE8, 0x20});    // shr rax, 32
+                        e.seq({0x44, 0x01, 0xD0});          // add eax, r10d
+                        e.seq({0xC1, 0xF8, div32->s});      // sar eax, s
+                        e.seq({0x48, 0x63, 0xC0});          // movsxd rax, eax
+                    } else {
+                        // 32-bit signed magic: q = ((mulhi(x,M)+x)>>s) - sign.
+                        e.seq({0x48, 0x63, 0xC0});          // movsxd rax, eax
+                        e.seq({0x49, 0x89, 0xC2});          // mov r10, rax   (x)
+                        e.seq({0x49, 0x89, 0xC3});          // mov r11, rax
+                        e.seq({0x49, 0xC1, 0xFB, 0x3F});    // sar r11, 63    (sign)
+                        e.seq({0x48, 0x69, 0xC0}); e.i32(static_cast<int32_t>(div32->M));
+                        e.seq({0x48, 0xC1, 0xE8, 0x20});    // shr rax, 32
+                        e.seq({0x44, 0x01, 0xD0});          // add eax, r10d
+                        e.seq({0xC1, 0xF8, div32->s});      // sar eax, s
+                        e.seq({0x44, 0x29, 0xD8});          // sub eax, r11d
+                        e.seq({0x48, 0x63, 0xC0});          // movsxd rax, eax
+                    }
                     e.b(0xE9); j_fast = e.here(); e.i32(0);
                 } else if (mersenne_ok) {
                     // x mod (2^k-1), x signed. rax = dividend.

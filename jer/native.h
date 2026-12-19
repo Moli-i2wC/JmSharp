@@ -129,7 +129,9 @@ public:
     // (table entries are base-relative offsets, so no runtime address needed).
     // r26: TABLE_ADD skips index clamp when AST proves the key is `% N`;
     // non-negative MOD dividends use the unsigned Mersenne/pow2 paths.
-    static const char* revision() { return "r26"; }
+    // r28: div32 magic uses a proven-non-negative dividend fast path (6 vs 11
+    // instructions: no sign handling / int32 sign-extension churn).
+    static const char* revision() { return "r28"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never

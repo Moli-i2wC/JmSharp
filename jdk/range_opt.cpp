@@ -48,6 +48,10 @@ Bits transfer(const IRInst& in, Bits nn) {
             // x % M with M>0 and x>=0 -> result in [0,M), non-negative.
             if (rhs_imm(in) && in.imm > 0 && known(in.src1)) setdef(in.dst);
             break;
+        case IR_DIV:
+            // x / M with M>0 and x>=0 -> quotient non-negative.
+            if (rhs_imm(in) && in.imm > 0 && known(in.src1)) setdef(in.dst);
+            break;
         default:
             break; // any other def is unknown -> the slot's fact is killed
     }
@@ -85,16 +89,25 @@ uint32_t mark_nonnegative_mod(std::vector<IRInst>& code) {
     uint32_t marked = 0;
     for (size_t i = 0; i < n; ++i) {
         const IRInst& in = code[i];
-        if (in.opcode != IR_MOD || !(in.flags & 1) || in.imm <= 0) continue;
-        // Both backend fast paths benefit from a proven non-negative dividend:
-        //   - Mersenne (2^k-1): skip signed input handling in the fold.
-        //   - power of two (2^k): skip the negative-x bias correction.
+        if (!(in.flags & 1) || in.imm <= 0) continue;
         const uint64_t M = static_cast<uint64_t>(in.imm);
-        const bool mersenne = (M & (M + 1)) == 0 && M > 1;
-        const bool pow2 = (M & (M - 1)) == 0 && M > 1;
-        if (!mersenne && !pow2) continue;
         uint8_t s = reg_index(in.src1);
-        if (s < kSlots && (nn[i] & (Bits(1) << s))) {
+        if (s >= kSlots || !(nn[i] & (Bits(1) << s))) continue;
+
+        bool mark = false;
+        if (in.opcode == IR_MOD) {
+            // Both backend fast paths benefit from a proven non-negative
+            // dividend: Mersenne (2^k-1) skips signed handling in the fold,
+            // power of two (2^k) skips the negative-x bias correction.
+            const bool mersenne = (M & (M + 1)) == 0 && M > 1;
+            const bool pow2 = (M & (M - 1)) == 0 && M > 1;
+            mark = mersenne || pow2;
+        } else if (in.opcode == IR_DIV) {
+            // div32 magic: a proven non-negative dividend skips the sign
+            // handling (sar/xor/sub) and int32<->int64 sign-extension churn.
+            mark = true;
+        }
+        if (mark) {
             code[i].flags = static_cast<uint8_t>(code[i].flags | kNonNegFlag);
             ++marked;
         }
