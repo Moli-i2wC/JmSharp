@@ -1049,7 +1049,16 @@ void FfiRuntime::free_closure(uint64_t trampoline) {
     im.closures.erase(it);
 }
 
-std::string FfiRuntime::libffi_version() { return ffi_get_version(); }
+std::string FfiRuntime::libffi_version() {
+    // ffi_get_version() is a MinGW/Windows libffi extension; the system
+    // libffi on Linux/macOS does not export it. FFI_VERSION_STRING is the
+    // portable macro provided by both.
+#ifdef FFI_VERSION_STRING
+    return FFI_VERSION_STRING;
+#else
+    return "unknown";
+#endif
+}
 
 bool FfiRuntime::libffi_selftest() {
     struct Local {
