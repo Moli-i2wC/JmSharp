@@ -2492,7 +2492,13 @@ int64_t Executor::execute_program(const std::vector<const NativeFunction*>& func
     using EntryFn = int64_t (*)(JmsContext*, void*);
     EntryFn entry = reinterpret_cast<EntryFn>(
         static_cast<uint8_t*>(mem) + offsets[entry_index]);
+    void* ctx_before = (void*)ctx;
+    if (std::getenv("JMS_RESULT_DBG"))
+        std::fprintf(stderr, "[exec] ctx=%p entry=%p funcs=%zu entry_idx=%u\n",
+                     ctx_before, (void*)entry, funcs.size(), entry_index);
     (void)entry(ctx, frame_base);
+    if (std::getenv("JMS_RESULT_DBG"))
+        std::fprintf(stderr, "[exec] after entry ctx=%p (before=%p)\n", (void*)ctx, ctx_before);
 #ifdef _WIN32
     VirtualFree(mem, 0, MEM_RELEASE);
 #else
