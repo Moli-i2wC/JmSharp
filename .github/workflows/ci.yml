@@ -11,6 +11,12 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      benchmark_ref:
+        description: 'Branch to benchmark (defaults to master); lets us A/B a commit on the same runner class'
+        required: false
+        default: master
+        type: string
 
 jobs:
   linux-x64-sysv:
@@ -180,8 +186,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master   # SHA-256 repo: checkout by branch name, not commit SHA
-                        # (GitHub upload-pack rejects 64-hex commit refs here)
+          # SHA-256 repo: checkout by BRANCH NAME, never a 64-hex commit SHA.
+          # A/B runs pass a branch so the same runner class measures both.
+          ref: ${{ inputs.benchmark_ref || github.ref_name }}
       - name: Install libffi
         run: |
           sudo apt-get update
