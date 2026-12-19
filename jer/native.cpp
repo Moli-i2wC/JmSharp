@@ -632,31 +632,18 @@ SlotUse slot_effects(const IRInst& in) {
 // live_out[pc] = slots that may be read after this instruction.
 // Which optional non-volatile regs does `fn` actually write?
 static uint8_t compute_nv_mask(const LoadedFunction& fn, const PlatformDesc& p) {
-    uint16_t defs = 0;
-    for (const auto& in : fn.insts) {
-        // Service calls (pool/ffi/logic/checked-div/LOAD-STORE) may clobber
-        // non-volatile regs inside the C++ stub, and slot_effects underreports
-        // those. Keep the full save set whenever any such opcode is present.
-        // IR_CALL is INLINE (new zero-sync ABI), not a service stub -- it does
-        // not clobber non-volatiles, so it must not force the full save set.
-        if ((Translator::needs_service(in.opcode) && in.opcode != IR_CALL &&
-             in.opcode != IR_RET && in.opcode != IR_RET_VOID &&
-             in.opcode != IR_JUMP && in.opcode != IR_BRANCH_TRUE &&
-             in.opcode != IR_BRANCH_FALSE) ||
-            in.opcode == IR_TEST || in.opcode == IR_SHL ||
-            in.opcode == IR_SHR || in.opcode == IR_SHORT_CIRCUIT_VAR)
-            return kAllOptMask;
-        SlotUse e = slot_effects(in);
-        if (e.def == kAllSlots) return kAllOptMask;   // conservative
-        defs |= e.def;
-    }
-    uint8_t mask = 0;
-    for (uint8_t i = 0; i < 5; ++i) {
-        uint8_t slot = (i==0)?3:(i==1)?4:(i==2)?5:(i==3)?8:9;
-        uint8_t phys = p.phys_of_slot[slot];
-        if (phys == kOptRegs[i] && (defs & (1u << slot))) mask |= (1u << i);
-    }
-    return mask;
+    // CROSS-PLATFORM ABI SAFETY: emit_gpr_sync_in() unconditionally reloads
+    // every GPR-resident slot (including rbx/rsi/rdi/r14/r15) from ctx->regs
+    // in the prologue. Those registers are callee-saved on SysV (rbx, rsi,
+    // rdi, r14, r15) and Win64 (rbx, r14, r15). If we skip pushing one because
+    // the program never *defines* its slot, the sync-in still overwrites the
+    // host C++ caller's value -- e.g. a std::vector's data pointer kept in
+    // rbx -- and the caller corrupts memory on return (observed as a segfault
+    // in execute_program's `code` vector destructor on Linux). The few extra
+    // push/pops happen once per function entry, not in the hot loop, so keep
+    // the FULL save set unconditionally.
+    (void)fn; (void)p;
+    return kAllOptMask;
 }
 
 std::vector<uint16_t> compute_live_out(const LoadedFunction& fn) {
