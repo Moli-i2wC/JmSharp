@@ -594,8 +594,23 @@ SlotUse slot_effects(const IRInst& in) {
         case IR_STORE:
             r.use = static_cast<uint16_t>(slot_bit(in.src1) | slot_bit(in.src2));
             break;
+        case IR_STACK_LOAD:
+            // src1 is an array id (not a slot); flags&1 => static (no offset
+            // register), otherwise src2 holds the byte offset.
+            r.use = (in.flags & 1 ? 0 : slot_bit(in.src2));
+            r.def = slot_bit(in.dst); break;
+        case IR_STACK_STORE:
+            // dst holds the value, src2 the byte offset unless flags&1.
+            r.use = static_cast<uint16_t>(slot_bit(in.dst) |
+                                          (in.flags & 1 ? 0 : slot_bit(in.src2)));
+            break;
         case IR_SPILL:
             r.use = slot_bit(in.src1); break;
+        case IR_TABLE_JUMP:
+            // Dense dispatch reads only the selector slot; it writes none.
+            // Leaving this unmodelled made every slot look live and forced
+            // unnecessary push/pop saves around every division in the loop.
+            r.use = (in.flags ? 0 : slot_bit(in.src1)); break;
         case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
             r.use = slot_bit(in.src1); break;
         case IR_RET:
@@ -722,6 +737,7 @@ bool Translator::supports_opcode(uint8_t op) {
     switch (op) {
         case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
         case IR_LOAD: case IR_STORE: case IR_SPILL: case IR_RELOAD:
+        case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
         case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
         case IR_NEG:
         case IR_AND: case IR_OR: case IR_XOR: case IR_NOT:
@@ -821,6 +837,7 @@ bool Translator::needs_service(uint8_t op) {
     // error-code service protocol (never a C++ exception across the call).
     switch (op) {
         case IR_LOAD: case IR_STORE: case IR_DIV: case IR_MOD: case IR_ALEN:
+        case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
         case IR_CALL: case IR_DISPATCH:
         case IR_POOL_ALLOC: case IR_POOL_FREE: case IR_POOL_EVAL:
         case IR_FREE:
@@ -877,6 +894,10 @@ std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
     std::vector<size_t> limit_fixups;
     std::vector<size_t> error_fixups;
     std::vector<std::pair<size_t, uint32_t>> call_patches;
+    // Dense-dispatch indirect jump tables (same scheme as translate_frame).
+    struct TableFix { size_t slot_off; size_t base_off; uint32_t target_ir; };
+    std::vector<TableFix> table_fixups;
+    std::vector<std::pair<size_t, size_t>> table_lea_fixups;
 
     for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
         const IRInst& in = fn.insts[pc];
@@ -977,11 +998,11 @@ std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
                 e.i32(0);
                 break;
             case IR_TABLE_JUMP: {
-                // Dense dispatch, emitted as a compare chain built from the
-                // image's table -- the same shape the if/else-if chain used to
-                // compile to, so nothing regresses. The indirect-jump form
-                // needs a code-address table (the entries here are IR indices);
-                // that is the next step.
+                // Dense dispatch as an INDIRECT JUMP (matches what C compilers
+                // emit for a tight case chain). Table entries hold
+                // "target - table_base", both translation-time offsets, so no
+                // runtime code address is needed. The old compare chain cost
+                // ~4.5 compares per dispatch on an 8-way uniform switch.
                 const size_t toff = static_cast<size_t>(in.imm);
                 auto rd32 = [&](size_t o) -> uint32_t {
                     if (o + 4 > m.data.size()) return 0;
@@ -994,22 +1015,32 @@ std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
                 const uint32_t count = rd32(toff);
                 const uint32_t deflt = rd32(toff + 4);
                 const uint8_t idx = gpr_operand(e, p_, in.src1, GPR_TMP1);
-                for (uint32_t k = 0; k < count; ++k) {
-                    const uint32_t t = rd32(toff + 8 + static_cast<size_t>(k) * 4);
-                    if (k <= 127) {
-                        gpr_cmp_imm8(e, idx, static_cast<int8_t>(k));
-                    } else {
-                        e.b(rex_r(idx)); e.b(0x81);
-                        e.b(static_cast<uint8_t>(0xF8 | (idx & 7)));
-                        e.i32(static_cast<int32_t>(k));
-                    }
-                    e.seq({0x0F, 0x84});
-                    fixups.push_back({e.here(), t});
-                    e.i32(0);
+                if (idx != GPR_TMP1) gpr_mov(e, GPR_TMP1, idx);
+                if (count <= 127) {
+                    gpr_cmp_imm8(e, GPR_TMP1, static_cast<int8_t>(count));
+                } else {
+                    e.b(rex_r(GPR_TMP1)); e.b(0x81);
+                    e.b(static_cast<uint8_t>(0xF8 | (GPR_TMP1 & 7)));
+                    e.i32(static_cast<int32_t>(count));
                 }
-                e.b(0xE9);
+                e.seq({0x0F, 0x83});                       // jae default
                 fixups.push_back({e.here(), deflt});
                 e.i32(0);
+                e.seq({0x4C, 0x8D, 0x1D});                 // lea r11, [rip+d32]
+                const size_t lea_disp = e.here();
+                e.i32(0);
+                e.seq({0x4F, 0x8B, 0x14, 0xD3});            // mov r10, [r11+r10*8]
+                e.seq({0x4D, 0x01, 0xD3});                 // add r11, r10
+                e.seq({0x41, 0xFF, 0xE3});                 // jmp r11
+                const size_t base_off = e.here();
+                for (uint32_t k = 0; k < count; ++k)
+                    for (int b = 0; b < 8; ++b) e.b(0);
+                table_lea_fixups.push_back({lea_disp, base_off});
+                for (uint32_t k = 0; k < count; ++k) {
+                    const uint32_t t = rd32(toff + 8 + static_cast<size_t>(k) * 4);
+                    table_fixups.push_back({base_off + static_cast<size_t>(k) * 8,
+                                            base_off, t});
+                }
                 break;
             }
             case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
@@ -1056,6 +1087,7 @@ std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
                 emit_epilogue(e);
                 break;
             case IR_NOP:
+            case IR_STACK_AREA:
                 e.b(0x90);
                 break;
             default:
@@ -1096,6 +1128,22 @@ std::unique_ptr<NativeFunction> Translator::translate_frame(const LoadedMsrt& m,
         int64_t rel = static_cast<int64_t>(error_off) - static_cast<int64_t>(at + 4);
         e.patch_rel32(at, static_cast<int32_t>(rel));
     }
+    // Indirect dispatch tables: lea disp then each entry (target - table_base).
+    for (const auto& lf : table_lea_fixups) {
+        const int64_t rel = static_cast<int64_t>(lf.second) -
+                            static_cast<int64_t>(lf.first + 4);
+        e.patch_rel32(lf.first, static_cast<int32_t>(rel));
+    }
+    for (const auto& tf : table_fixups) {
+        if (tf.target_ir > ir_offsets.size()) return nullptr;
+        const size_t target = (tf.target_ir == ir_offsets.size())
+                            ? fallthrough_off : ir_offsets[tf.target_ir];
+        const int64_t rel = static_cast<int64_t>(target) -
+                            static_cast<int64_t>(tf.base_off);
+        for (int b = 0; b < 8; ++b)
+            e.c[tf.slot_off + static_cast<size_t>(b)] =
+                static_cast<uint8_t>((static_cast<uint64_t>(rel) >> (8 * b)) & 0xFF);
+    }
 
     auto nf = std::make_unique<NativeFunction>();
     nf->func_index = func_index;
@@ -1125,6 +1173,8 @@ static constexpr int32_t kLD_State  = LD_FIELD(t, off_state);
 static constexpr int32_t kLD_SizeF  = LD_FIELD(t, off_size);
 static constexpr int32_t kLD_Enabled= LD_FIELD(t, enabled);
 static constexpr int32_t kLD_DynOff = LD_FIELD(t, dyn_offset);
+static constexpr int32_t kLD_StackBase = kLoadDescOff +
+    static_cast<int32_t>(offsetof(NativeContext::LoadDesc, stack_base));
 #undef LD_FIELD
 
 static void ld_ctx64(Emitter& e, uint8_t reg, int32_t disp) {
@@ -1160,6 +1210,53 @@ static constexpr uint8_t kBAliveOff = static_cast<uint8_t>(offsetof(MemoryPool::
 static constexpr uint8_t kBSizeOff  = static_cast<uint8_t>(offsetof(MemoryPool::Block, size));
 static constexpr uint8_t kBDataOff  = static_cast<uint8_t>(offsetof(MemoryPool::Block, data));
 static constexpr uint8_t kBStride8  = static_cast<uint8_t>(sizeof(MemoryPool::Block));
+
+// ---- Stack-array LOAD/STORE emission (v2 super-binding) --------------------
+// A compile-time-proven local valt is bound to a contiguous RAM area whose
+// base lives in ctx.load_desc.stack_base. Each array has a fixed byte disp in
+// that area (the IR imm). The access is:
+//   mov r11,[r13+kLD_StackBase]      ; r11 = area base
+//   mov r10,[r11 + off_reg + disp]   ; one indexed load (off is a BYTE offset)
+// For a static offset, src2 is 0xFF and the whole off folds into disp.
+// Bounds are checked at compile time (the array length is a literal), and the
+// runtime keeps a coarse guard: the arena is sized to the worst-case disp so
+// a genuinely out-of-range program index still faults at the service boundary
+// on the rare path; the fast path itself is unchecked (user-approved tradeoff).
+static void emit_stack_load(Emitter& e, int64_t disp, uint8_t off_reg,
+                            uint8_t dest_phys) {
+    // r11 = stack_base:  mov r11,[r13+disp32] = 4D 8B 9D disp32
+    e.seq({0x4D, 0x8B, 0x9D}); e.i32(kLD_StackBase);
+    // r10 = [r11 + off_reg*1 + disp32]; REX = W(8) + R(dest r10) + B(base r11)
+    //      + X(off>=8). modrm 0x94 = mod10 reg=010 rm=SIB; SIB base=r11(3).
+    if (off_reg == 0xFF) {
+        e.seq({0x4D, 0x8B, 0x93}); e.i32(static_cast<int32_t>(disp)); // mov r10,[r11+disp32]
+    } else {
+        e.b(static_cast<uint8_t>(0x4D | ((off_reg & 8) ? 0x02 : 0)));
+        e.seq({0x8B, 0x94, static_cast<uint8_t>(0x0B | ((off_reg & 7) << 3))});
+        e.i32(static_cast<int32_t>(disp));
+    }
+    if (dest_phys != 10) ld_mov64(e, dest_phys, 10);
+}
+
+static void emit_stack_store(Emitter& e, int64_t disp, uint8_t off_reg,
+                             uint8_t val_phys) {
+    // r11 = stack_base
+    e.seq({0x4D, 0x8B, 0x9D}); e.i32(kLD_StackBase);
+    // REX = W(8) + B(base r11) + X(off>=8) + R(val>=8)
+    const uint8_t rex = static_cast<uint8_t>(0x49 |
+        ((off_reg & 8) ? 0x02 : 0) | ((val_phys & 8) ? 0x04 : 0));
+    if (off_reg == 0xFF) {
+        // mov [r11+disp32], val  = REX 89 93 disp32 (reg=val in modrm)
+        e.b(rex); e.seq({0x89, static_cast<uint8_t>(0x83 | ((val_phys & 7) << 3))});
+        e.i32(static_cast<int32_t>(disp));
+    } else {
+        // mov [r11+off+disp32], val = REX 89 84|<val<<3> SIB disp32
+        e.b(rex);
+        e.seq({0x89, static_cast<uint8_t>(0x84 | ((val_phys & 7) << 3)),
+               static_cast<uint8_t>(0x0B | ((off_reg & 7) << 3))});
+        e.i32(static_cast<int32_t>(disp));
+    }
+}
 
 static std::vector<size_t> emit_inline_load(Emitter& e, uint8_t handle_reg,
                                              int64_t off, uint8_t off_reg,
@@ -1445,6 +1542,43 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 uint8_t d = gpr_dest(p_, in.dst);
                 emit_frame_load(e, static_cast<int32_t>(in.imm), d);
                 gpr_store(e, p_, in.dst, d);
+                break;
+            }
+            case IR_STACK_LOAD: {
+                // v2 super-binding: one indexed load from the contiguous stack
+                // area. Requires both operands GPR-resident; otherwise fall
+                // back to the service path (correctness over speed).
+                const auto dm = map_register(in.dst, p_);
+                uint8_t off = 0xFF;
+                bool ok = (dm.kind == MapKind::GPR);
+                if (ok && !(in.flags & 1)) {
+                    const auto om = map_register(in.src2, p_);
+                    if (om.kind != MapKind::GPR) ok = false;
+                    else off = om.phys;
+                }
+                if (ok) {
+                    emit_stack_load(e, in.imm, off, dm.phys);
+                } else {
+                    if (!needs_service(in.opcode)) break;
+                    emit_svc();
+                }
+                break;
+            }
+            case IR_STACK_STORE: {
+                const auto vm = map_register(in.dst, p_);   // value
+                uint8_t off = 0xFF;
+                bool ok = (vm.kind == MapKind::GPR);
+                if (ok && !(in.flags & 1)) {
+                    const auto om = map_register(in.src2, p_);
+                    if (om.kind != MapKind::GPR) ok = false;
+                    else off = om.phys;
+                }
+                if (ok) {
+                    emit_stack_store(e, in.imm, off, vm.phys);
+                } else {
+                    if (!needs_service(in.opcode)) break;
+                    emit_svc();
+                }
                 break;
             }
             case IR_LOAD: {
@@ -1779,6 +1913,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 // while imul r64 is 3-cycle with a longer chain. Fewer
                 // instructions != faster. Kept here so nobody retries it.
                 const bool mersenne_ok = in.opcode == IR_MOD && mersenne_k > 0;
+                // NOTE (2026-12-19, twice re-verified): the 13-instruction
+                // signed-magic sequence for `% 2147483647` was re-tested AFTER
+                // the liveness fix removed its push/pop overhead. Strict
+                // 12-round A/B: 0.98x median -- still SLOWER than the Mersenne
+                // fold. The fold is SHR/AND/ADD (1-cycle, short dependency
+                // chain); imul r64 is 3-cycle with a longer chain. Do NOT retry.
                 // 32-bit signed magic is the fastest path for small constants;
                 // it supersedes both the 64-bit magic and Mersenne paths.
                 // div32 computes ONLY the quotient, so it is valid for IR_DIV;

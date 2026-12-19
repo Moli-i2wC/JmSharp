@@ -126,6 +126,18 @@ constexpr uint32_t FFI_MAX_STRUCT_SIZE = 256;
 enum IROpcode : uint8_t {
     IR_MOV_IMM   = 0x00, IR_MOV_IMM64 = 0x01, IR_MOV_REG = 0x02,
     IR_LOAD      = 0x03, IR_STORE = 0x04, IR_SPILL = 0x05, IR_RELOAD = 0x06,
+    // Stack-array lowering (v2 "super-binding"): a local valt whose entire
+    // lifetime is proven in-frame at compile time is bound to a contiguous
+    // RAM area addressed by a compile-time displacement. These reach the data
+    // in ONE indexed load (base register + byte offset) instead of the
+    // handle->Block->data chain. src1 = array index id, src2 = byte offset reg
+    // (imm<0) or imm = static byte offset, dst = value (LOAD) / value (STORE).
+    IR_STACK_LOAD = 0xB7, IR_STACK_STORE = 0xB8,
+    // Function-level metadata emitted as the first instruction of a function
+    // that uses stack arrays; imm = total bytes of stack area this function
+    // needs. Both engines treat it as a no-op; the runtime scans it to size
+    // the shared stack area before translation.
+    IR_STACK_AREA = 0xB9,
 
     IR_ADD = 0x10, IR_SUB = 0x11, IR_MUL = 0x12,
     IR_DIV = 0x13, IR_MOD = 0x14, IR_NEG = 0x15,
@@ -940,6 +952,9 @@ inline const char* opcode_name(uint8_t op) {
         case IR_MOV_IMM64: return "MOV_IMM64";
         case IR_MOV_REG: return "MOV_REG";
         case IR_LOAD: return "LOAD";
+        case IR_STACK_LOAD: return "STACK_LOAD";
+        case IR_STACK_STORE: return "STACK_STORE";
+        case IR_STACK_AREA: return "STACK_AREA";
         case IR_LOAD_BYTE: return "LOAD_BYTE";
         case IR_FREE: return "FREE";
         case IR_TABLE_JUMP: return "TABLE_JUMP";

@@ -1238,6 +1238,69 @@ def run_inline_store_check():
     return 1
 
 
+def run_stack_array_check():
+    """Compile-time stack-array lowering (v2 super-binding): only a local valt
+    whose every subscript is provably in range and which never escapes may be
+    lowered to IR_STACK_LOAD/STORE. Guards lock the safety boundary:
+      - bounded induction/mod subscripts -> lowered, both engines agree
+      - handle passed to another call (GC track) -> NOT lowered
+      - unbounded subscript -> NOT lowered, bounds error preserved
+    """
+    # 1. Bounded: induction variable i in [0,N) and idx = seed % N.
+    src = BUILD / "_stack_array.jms"
+    src.write_text(
+        "int main(){\n"
+        "  valt a=alloc(8);\n"
+        "  int i=0; while(i<8){ a[i]=i*3; i=i+1; }\n"
+        "  int acc=0; int j=0; while(j<16){ int k=j%8; acc=acc+a[k]; j=j+1; }\n"
+        "  return acc;\n"
+        "}\n", encoding="utf-8")
+    img = BUILD / "_stack_array.msrt"
+    b = invoke(["build", str(src), str(img)])
+    if b.returncode != 0:
+        raise AssertionError("stack-array build failed: " + b.stderr[:200])
+    dump = invoke(["dump", str(img)]).stdout
+    if "STACK_LOAD" not in dump or "STACK_STORE" not in dump:
+        raise AssertionError("bounded local array was NOT lowered to stack access")
+    outs = []
+    for eng in ("template", "native"):
+        r = invoke(["run", str(img), "--engine=" + eng])
+        m = re.search(r"result = (-?\d+)", r.stdout)
+        if not m:
+            raise AssertionError("stack-array run failed (%s): %r" % (eng, r.stdout[:200]))
+        outs.append(int(m.group(1)))
+    if outs[0] != outs[1] or outs[0] != 168:
+        raise AssertionError("stack-array engines disagree/wrong: %r" % outs)
+
+    # 2. Escape: a passed to a non-free call must NOT be lowered.
+    src2 = BUILD / "_stack_escape.jms"
+    src2.write_text(
+        "int use(valt p){ return p[0]; }\n"
+        "int main(){ valt a=alloc(4); a[0]=7; return use(a); }\n",
+        encoding="utf-8")
+    img2 = BUILD / "_stack_escape.msrt"
+    invoke(["build", str(src2), str(img2)])
+    dump2 = invoke(["dump", str(img2)]).stdout
+    main_part = dump2.split("[1]")[0]
+    if "STACK_AREA" in main_part:
+        raise AssertionError("escaping array handle was wrongly lowered to stack")
+
+    # 3. Unbounded subscript must NOT be lowered; bounds error preserved.
+    src3 = BUILD / "_stack_oob.jms"
+    src3.write_text("int main(){ valt a=alloc(1); int i=5; return a[i]; }\n",
+                    encoding="utf-8")
+    img3 = BUILD / "_stack_oob.msrt"
+    invoke(["build", str(src3), str(img3)])
+    dump3 = invoke(["dump", str(img3)]).stdout
+    if "STACK_AREA" in dump3:
+        raise AssertionError("unbounded subscript array was wrongly lowered")
+    r = invoke(["run", str(img3), "--engine=template"], expect_ok=False)
+    if "out of bounds" not in (r.stdout + r.stderr):
+        raise AssertionError("unbounded access lost its bounds error")
+    print("  %-24s OK  (bounded lowered, escape/oob preserved)" % "stack array")
+    return 1
+
+
 def run_div32_check():
     """Small constant divisors use the 32-bit signed magic sequence.
 
@@ -2046,7 +2109,8 @@ def main():
                + run_call_spill_fold_check()
                + run_div32_check()
                + run_inline_load_check()
-               + run_inline_store_check())
+               + run_inline_store_check()
+               + run_stack_array_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

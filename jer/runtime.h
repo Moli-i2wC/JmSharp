@@ -326,6 +326,11 @@ struct JerComponents {
     std::unique_ptr<MemoryPool>  pools;
     std::unique_ptr<ChangeTable> change;
     FfiRuntime*                  abi_registry = nullptr;
+    // v2 super-binding: contiguous RAM backing all compile-time-proven local
+    // valt arrays. Sized at setup from the IR_STACK_AREA hints. Both engines
+    // index it by (base disp + byte offset); native reads its address via
+    // ctx.load_desc.stack_base.
+    std::vector<int64_t>         stack_area;
 };
 
 // Whitepaper 3.7: AUTO lets the loader translate when it can and otherwise
@@ -467,6 +472,7 @@ private:
     std::deque<Frame> frames_;      // deque keeps references stable across push
     LogicStack        logic_;       // thread-local / per-invocation (6.1)
     MemoryPool&       pool_;        // JER-owned component (3.1)
+    std::vector<int64_t>& stack_area_; // v2 stack arrays (shared with native)
     FileSystem        fs_;          // REAL or VIRTUAL, probed once
     ChangeTable&      change_;      // JER-owned component (3.1 / 4.6)
     RunResult         result_;

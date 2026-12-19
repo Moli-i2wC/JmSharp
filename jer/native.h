@@ -75,6 +75,11 @@ struct NativeContext {
         // The emitter compares r12 against this instead of keeping a depth
         // counter in memory: one read per CALL, no RMW chain.
         const uint8_t* frame_limit = nullptr;
+        // Stack-array area (v2 super-binding): one contiguous RAM block holding
+        // all compile-time-proven local valt arrays. Native STACK_LOAD/STORE
+        // read this base once and index by the byte offset. Set up by the
+        // runtime before execute; nullptr disables the fast path.
+        int64_t* stack_base = nullptr;
     } load_desc;
 
     // The register file lives INLINE, after the fields above, so the emitter
@@ -122,7 +127,9 @@ public:
     // IDIV; IR_TABLE_JUMP already lowers to an indirect jump.
     // old:
     // (table entries are base-relative offsets, so no runtime address needed).
-    static const char* revision() { return "r16"; }
+    // r19: IR_TABLE_JUMP liveness modelled (no longer forces all-slot saves);
+    // GPR path emits indirect jump tables; STACK_* emit one indexed access.
+    static const char* revision() { return "r19"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never

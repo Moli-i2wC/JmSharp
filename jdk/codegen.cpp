@@ -1,5 +1,6 @@
 #include "jdk/superalloc.h"
 #include "jdk/recur_opt.h"
+#include "jdk/stack_array.h"
 #include "jdk/jms_lang.h"
 
 #include "jdk/diag.h"
@@ -168,6 +169,13 @@ private:
     // the temporary window, which the body is free to overwrite.
     VarInfo       this_vi_;
     bool          has_this_ = false;
+
+    // Compile-time stack arrays (v2 super-binding). name -> {array_id, disp}.
+    std::map<std::string, std::pair<int, int64_t>> stack_vars_;
+    int64_t       stack_total_ = 0;
+    bool is_stack_var(const std::string& n) const { return stack_vars_.count(n) != 0; }
+    int stack_id(const std::string& n) const { return stack_vars_.at(n).first; }
+    int64_t stack_disp(const std::string& n) const { return stack_vars_.at(n).second; }
 
     // A string constant from a compile-time std::string (data section).
     Val emit_str(const std::string& s, size_t line) {
@@ -1627,6 +1635,11 @@ private:
                         return t;
                     }
                 }
+                // v2 stack array: a proven frame-local valt subscript read
+                // binds to the contiguous stack area (one indexed load) instead
+                // of the handle->Block->data chain.
+                const bool stack_read =
+                    e.a && e.a->kind == ExprKind::Var && is_stack_var(e.a->name);
                 Val a = eval(*e.a, base);
                 // `valt p[i]` indexes an 8-byte slot; `str s[i]` indexes a
                 // BYTE (returns the unsigned char, 0..255). The handle type is
@@ -1639,7 +1652,15 @@ private:
                             jtype_name(a.type));
                 int d = temp(e.line);
                 if (e.b->kind == ExprKind::IntLit && e.b->ival >= 0) {
-                    if (is_str) {
+                    if (stack_read && !is_str) {
+                        // Static subscript folds into the base disp; flags&1
+                        // signals "no index register" to the emitter.
+                        auto ld = make_inst(IR_STACK_LOAD, R(d),
+                                            static_cast<uint8_t>(stack_id(e.a->name)),
+                                            0, stack_disp(e.a->name) + e.b->ival * 8);
+                        ld.flags = 1;
+                        emit(ld);
+                    } else if (is_str) {
                         auto lb = make_inst(IR_LOAD_BYTE, R(d), R(a.reg), 0,
                                             e.b->ival);
                         lb.flags = HT_STR;
@@ -1670,7 +1691,14 @@ private:
                     } else {
                         emit(make_inst(IR_MOV_REG, R(off), R(idx.reg), 0, 0));
                     }
-                    if (is_str) {
+                    if (stack_read && !is_str) {
+                        // Stack array: src1 = array id, src2 = byte-offset reg,
+                        // imm = base disp. One indexed load from the RAM area.
+                        auto ld = make_inst(IR_STACK_LOAD, R(d),
+                                            static_cast<uint8_t>(stack_id(e.a->name)),
+                                            R(off), stack_disp(e.a->name));
+                        emit(ld);
+                    } else if (is_str) {
                         auto lb = make_inst(IR_LOAD_BYTE, R(d), R(rh), R(off), -1);
                         lb.flags = HT_STR;
                         emit(lb);
@@ -3690,6 +3718,36 @@ private:
                     err({s.line, s.col}, ec::kType,
                         "indexed assignment needs an valt base; '" + s.name +
                         "' is " + jtype_name(it->second.type));
+                const bool stack_wr = is_stack_var(s.name);
+                if (stack_wr) {
+                    // v2 stack array write: one indexed store into the RAM area.
+                    if (s.index->kind == ExprKind::IntLit && s.index->ival >= 0) {
+                        Val v = eval(*s.expr, temp_base_);
+                        require_type(v.type, JType::Int, {s.line, s.col}, "indexed assignment");
+                        auto st = make_inst(IR_STACK_STORE, R(v.reg),
+                                            static_cast<uint8_t>(stack_id(s.name)),
+                                            0, stack_disp(s.name) + s.index->ival * 8);
+                        st.flags = 1;
+                        emit(st);
+                    } else {
+                        Val idx = eval(*s.index, temp_base_);
+                        require_type(idx.type, JType::Int, {s.line, s.col}, "subscript");
+                        uint32_t si = spill_value(idx.reg);
+                        Val v = eval(*s.expr, temp_base_);
+                        require_type(v.type, JType::Int, {s.line, s.col}, "indexed assignment");
+                        uint32_t sv = spill_value(v.reg);
+                        int ri = reload_value(si, s.line);
+                        int rv = reload_value(sv, s.line);
+                        int off = temp(s.line);
+                        auto sh = make_inst(IR_SHL, R(off), R(ri), 0, 3);
+                        sh.flags = 1;
+                        emit(sh);
+                        emit(make_inst(IR_STACK_STORE, R(rv),
+                                       static_cast<uint8_t>(stack_id(s.name)),
+                                       R(off), stack_disp(s.name)));
+                    }
+                    break;
+                }
                 int handle;
                 if (it->second.frame) {
                     handle = temp(s.line);
@@ -4450,6 +4508,20 @@ private:
         next_temp_ = TEMP_BASE;
         labels_.clear();
         fixups_.clear();
+        // v2 super-binding: prove local valt arrays are frame-local, assign
+        // each a byte displacement in a shared contiguous RAM area.
+        stack_vars_.clear();
+        stack_total_ = 0;
+        {
+            std::map<std::string, int64_t> sa;
+            find_stack_arrays(f, sa);
+            int sid = 0;
+            for (const auto& kv : sa) {
+                const int64_t d = stack_total_;
+                stack_vars_[kv.first] = {sid++, d};
+                stack_total_ += ((kv.second + 7) & ~7LL);
+            }
+        }
         ret_type_ = resolve_param(f.ret, f.ret_name, fn_name_, f.line);
 
         // The calling convention already put the arguments in r0..r(n-1) (a
@@ -4542,6 +4614,11 @@ private:
                 next_temp_ = temp_base_;
             }
         }
+        // Emit the stack-area hint BEFORE the body so label/inst indices are
+        // stable; it is a no-op to both engines but tells the runtime how much
+        // contiguous RAM this function's lowered arrays need.
+        if (stack_total_ > 0)
+            emit(make_inst(IR_STACK_AREA, 0, 0, 0, stack_total_));
         if (f.body_ref) gen_stmts(*f.body_ref);
         else            gen_stmts(f.body);
 

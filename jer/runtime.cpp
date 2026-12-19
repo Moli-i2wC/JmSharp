@@ -1509,7 +1509,7 @@ size_t ChangeTable::ext_count(uint32_t owner) const {
 Interpreter::Interpreter(const LoadedMsrt& m, FfiRuntime& ffi,
                          JerComponents& comps, RunOptions opt)
     : m_(m), ffi_(ffi), opt_(opt),
-      pool_(*comps.pools), change_(*comps.change) {
+      pool_(*comps.pools), stack_area_(comps.stack_area), change_(*comps.change) {
     // Preallocate the frame pool so no Frame is constructed on the call path.
     // 512 is the JER's documented call-depth limit (push_frame enforced it),
     // so the pool can never need to grow during execution.
@@ -1678,6 +1678,35 @@ Interpreter::StepOutcome Interpreter::step_once() {
             case IR_MOV_IMM:
             case IR_MOV_IMM64: slot_ref(f, in.dst) = in.imm; break;
             case IR_MOV_REG:   slot_ref(f, in.dst) = slot_val(f, in.src1); break;
+            case IR_STACK_AREA:
+                break; // compile-time hint; used at setup, no-op at runtime
+            case IR_STACK_LOAD: {
+                // v2 super-binding: one indexed read from the contiguous area.
+                // flags&1 => static: imm already holds disp+off (byte).
+                // otherwise: imm = array base disp, src2 = byte offset reg.
+                uint64_t addr = static_cast<uint64_t>(in.imm);
+                if (!(in.flags & 1))
+                    addr += static_cast<uint64_t>(slot_val(f, in.src2));
+                const uint64_t bytes = stack_area_.size() * sizeof(int64_t);
+                if (addr + 8 > bytes)
+                    fk(EK_RANGE, "STACK_LOAD out of bounds");
+                int64_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const char*>(stack_area_.data()) + addr, 8);
+                slot_ref(f, in.dst) = v;
+                break;
+            }
+            case IR_STACK_STORE: {
+                uint64_t addr = static_cast<uint64_t>(in.imm);
+                if (!(in.flags & 1))
+                    addr += static_cast<uint64_t>(slot_val(f, in.src2));
+                const uint64_t bytes = stack_area_.size() * sizeof(int64_t);
+                if (addr + 8 > bytes)
+                    fk(EK_RANGE, "STACK_STORE out of bounds");
+                const int64_t sv = slot_val(f, in.dst);
+                std::memcpy(reinterpret_cast<char*>(stack_area_.data()) + addr,
+                            &sv, 8);
+                break;
+            }
             case IR_LOAD: {
                 // flags & 0x0F, when non-zero, is the HandleType this load
                 // EXPECTS: a mistyped handle is a runtime fault (EK_TYPE), not
@@ -2829,6 +2858,19 @@ bool JER::setup() {
     }
     comps_->abi_registry = ffi_.get();
 
+    // v2 super-binding: size the shared stack area from the largest
+    // IR_STACK_AREA hint emitted by the compiler. Extra slack absorbs a coarse
+    // out-of-range index without touching a neighbouring page.
+    {
+        uint64_t need = 0;
+        for (const auto& f : msrt_->functions)
+            for (const auto& in : f.insts)
+                if (in.opcode == IR_STACK_AREA && in.imm > 0)
+                    need = std::max<uint64_t>(need, static_cast<uint64_t>(in.imm));
+        const size_t slots = static_cast<size_t>(need / sizeof(int64_t)) + 64;
+        comps_->stack_area.assign(slots, 0);
+    }
+
     // 3.7: every function starts UNRESOLVED; translate() upgrades it.
     states_.clear();
     for (size_t i = 0; i < msrt_->functions.size(); ++i) states_.emplace_back();
@@ -3217,6 +3259,8 @@ RunResult JER::execute(RunOptions opt) {
         ctx.load_desc.frame_limit =
             reinterpret_cast<const uint8_t*>(frame.get()) +
             static_cast<size_t>(stride) * (MAX_FRAME_DEPTH - 1);
+        ctx.load_desc.stack_base = comps_->stack_area.empty()
+            ? nullptr : comps_->stack_area.data();
         r.value = Executor::execute_program(program, entry, &ctx,
                                             frame.get(), stride);
         r.steps = ctx.steps + service.steps_consumed();
