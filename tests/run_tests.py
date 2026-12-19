@@ -1481,8 +1481,8 @@ def run_disasm_check():
     import re as _re
     if not _re.search(r"mov r14, \[r13\+0x[0-9a-f]+\]", out):
         raise AssertionError("prologue load not decoded://n%s" % out[:800])
-    # `mov r13, rcx` / `mov r12, rdx` are the entry-context setup.
-    if "mov r13, rcx" not in out:
+    # Entry-context setup: Win64 passes (ctx,frame) in rcx/rdx, SysV in rdi/rsi.
+    if ("mov r13, rcx" not in out and "mov r13, rdi" not in out):
         raise AssertionError("context setup not decoded://n%s" % out[:800])
     # A SIB-form store to the frame base must name r12, not a garbage base.
     if "[r9+rax]" in out:
