@@ -1814,8 +1814,11 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 if (in.flags && in.imm > 1 &&
                     (in.imm & (in.imm - 1)) == 0 &&
                     (in.imm >> 40) == 0) {                    // 2^k, k <= 40
-                    const uint32_t k = static_cast<uint32_t>(
-                        __builtin_ctzll(static_cast<uint64_t>(in.imm)));
+                    // Portable ctz (MSVC has no __builtin_ctzll); runs once at
+                    // translation time, not in the emitted hot path.
+                    uint64_t bit = static_cast<uint64_t>(in.imm);
+                    uint32_t k = 0;
+                    while ((bit & 1u) == 0) { ++k; bit >>= 1; }
                     const uint8_t s1 =
                         gpr_operand(e, p_, in.src1, GPR_TMP1);
                     const uint8_t d = gpr_dest(p_, in.dst);

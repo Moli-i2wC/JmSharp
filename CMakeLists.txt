@@ -95,6 +95,9 @@ endif()
 add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp
     jer/archive.cpp jer/disasm.cpp)
 add_library(jms_superalloc STATIC jdk/superalloc.cpp)
+# superalloc.cpp includes "jdk/superalloc.h" (project-root-relative), so it
+# needs the same include path as the other targets via jms_core.
+target_link_libraries(jms_superalloc PUBLIC jms_core)
 target_link_libraries(jms_jer PUBLIC jms_superalloc)
 # i2wC is the vendored compressor behind `.irp` archives; only archive.cpp
 # includes it, so the include path stays PRIVATE.

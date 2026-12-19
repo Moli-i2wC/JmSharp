@@ -1096,8 +1096,8 @@ private:
         // Overflow: the last executed increment is i+step at most, so requiring
         // limit + step + 1 <= INT64_MAX keeps the counter monotonically
         // increasing and the comparison honest.
-        __int128 max_i = (__int128)cond.b->ival + (__int128)sc.step + 1;
-        if (max_i > (__int128)INT64_MAX) return false;
+        // Portable overflow check for limit + step + 1 (both operands > 0).
+        if (cond.b->ival > INT64_MAX - sc.step - 1) return false;
         if (ci->second > cond.b->ival) return true;    // never enters: also bounded
         return true;
     }
