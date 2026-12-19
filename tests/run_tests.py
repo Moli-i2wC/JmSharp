@@ -1760,7 +1760,29 @@ def run_recur_opt_check():
     g_part = dump2.split("[1] main")[0]
     if not any("CALL" in ln for ln in g_part.splitlines()):
         raise AssertionError("near-miss recurrence was wrongly rewritten")
-    print("  %-24s OK  (fib->loop, near-miss intact)" % "recurrence opt")
+    # Safety: an `else` branch must NEVER be silently dropped. This was a real
+    # bug: `if(n<2)return n; else return 999;` used to become fib() and return 55.
+    src3 = BUILD / "_recur_else.jms"
+    src3.write_text(
+        "int f(int n){if(n<2){return n;}else{return 999;}return f(n-1)+f(n-2);}\n"
+        "int main(){return f(10);}\n", encoding="utf-8")
+    img3 = BUILD / "_recur_else.msrt"
+    invoke(["build", str(src3), str(img3)])
+    r3 = invoke(["run", str(img3), "--engine=native"])
+    if "result = 999" not in r3.stdout:
+        raise AssertionError("else branch was dropped by recur-opt: %r" % r3.stdout[:200])
+    # Safety: a parameter colliding with an internal temp must not be rewritten.
+    src4 = BUILD / "_recur_collide.jms"
+    src4.write_text(
+        "int f(int __jms_a){if(__jms_a<2){return __jms_a;}"
+        "return f(__jms_a-1)+f(__jms_a-2);}\n"
+        "int main(){return f(10);}\n", encoding="utf-8")
+    img4 = BUILD / "_recur_collide.msrt"
+    invoke(["build", str(src4), str(img4)])
+    r4 = invoke(["run", str(img4), "--engine=native"])
+    if "result = 55" not in r4.stdout:
+        raise AssertionError("temp-name collision broke result: %r" % r4.stdout[:200])
+    print("  %-24s OK  (fib->loop, near-miss/else/collision intact)" % "recurrence opt")
     return 1
 
 

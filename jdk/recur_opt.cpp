@@ -84,9 +84,15 @@ bool is_n_minus(const Expr* e, const std::string& n, int64_t* k) {
     return true;
 }
 
+// Internal temporaries introduced by rewrite(). The pattern check rejects a
+// parameter whose name collides with any of these, so the sliding-window
+// locals can never shadow the argument.
+static const char* kTemps[] = {"__jms_a", "__jms_b", "__jms_i", "__jms_t"};
+
 bool is_self_call(const Expr* e, const std::string& fn,
                   const std::string& n, int64_t want_k) {
     if (!e || e->kind != ExprKind::Call || e->name != fn) return false;
+    if (e->dispatch_seq >= 0) return false;     // f[tag](...) is a dispatch, not self-call
     if (e->args.size() != 1) return false;
     int64_t k = 0;
     return is_n_minus(e->args[0].get(), n, &k) && k == want_k;
@@ -98,16 +104,28 @@ bool is_self_call(const Expr* e, const std::string& fn,
 //     return f(n-1) + f(n-2);
 //   }
 bool is_fib_like(const JFunc& f) {
+    // Only a plain, ordinary function is eligible. Every JFunc that participates
+    // in a special mechanism is excluded: a rewrite would change dispatch,
+    // hook, or contract-visible behaviour that is not in the AST body.
     if (f.ret != JType::Int) return false;
+    if (f.change != JChangeKind::None) return false;
+    if (f.contract.seq >= 0 || !f.contract.v2_root.empty() ||
+        !f.contract.ret_type.empty()) return false;
+    if (f.is_entry || f.is_logic || f.has_hook) return false;
+    if (!f.owner.empty() || !f.ret_name.empty()) return false;  // template member
     if (f.params.size() != 1 || f.params[0].type != JType::Int) return false;
     if (f.body_ref) return false;              // never rewrite a shared lambda body
+    if (!f.caps_from_env.empty()) return false;
     const auto& body = f.body;
     if (body.size() != 2) return false;
     const std::string& n = f.params[0].name;
+    // The generated locals must not shadow the parameter.
+    for (const char* t : kTemps) if (n == t) return false;
 
-    // body[0]: if (n < 2 or n <= 1) return n;
+    // body[0]: if (n < 2 or n <= 1) return n;  with NO else branch.
     const Stmt& s0 = *body[0];
     if (s0.kind != StmtKind::If || s0.body.size() != 1) return false;
+    if (!s0.else_body.empty()) return false;   // else would be silently dropped
     if (!s0.expr || s0.expr->kind != ExprKind::Binary) return false;
     const std::string& cop = s0.expr->op;
     if (cop != "<" && cop != "<=") return false;
@@ -163,8 +181,11 @@ void rewrite(JFunc& f, size_t line) {
     body.push_back(mkif(std::move(base_cond), std::move(then_b),
                         std::move(else_b), line));
 
-    f.body.clear();
-    f.body_ref = std::make_shared<std::vector<StmtPtr>>(std::move(body));
+    // Replace `body` in place. Do NOT use body_ref: that field is reserved for
+    // lambda bodies shared across source positions, and other passes may treat
+    // body_ref != nullptr as "this is a lifted lambda". Keeping body_ref null
+    // keeps the rewritten function an ordinary function for every consumer.
+    f.body = std::move(body);
 }
 
 } // namespace
