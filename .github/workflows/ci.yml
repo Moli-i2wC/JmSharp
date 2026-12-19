@@ -39,7 +39,10 @@ jobs:
             jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms
       - name: selftest diagnostics (always show output)
-        run: ./build/jms selftest || true
+        run: |
+          gdb -q -batch -ex run -ex bt --args ./build/jms selftest 2>&1 || true
+          echo "--- plain ---"
+          ./build/jms selftest || true
       - name: Full regression (default platform = SysV on Linux)
         run: python3 tests/run_tests.py --bin build/jms
       - name: "In-process benchmark (soft: wall clock varies on shared runners)"
