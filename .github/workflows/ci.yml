@@ -28,7 +28,7 @@ jobs:
       - name: Build with g++
         run: |
           mkdir -p build
-          CFLAGS=$(pkg-config --cflags libffi)
+          CFLAGS="$(pkg-config --cflags libffi) -I third_party/i2wC"
           LIBS=$(pkg-config --libs libffi)
           g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
             jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
@@ -67,7 +67,7 @@ jobs:
       - name: Build with g++
         run: |
           mkdir -p build
-          CFLAGS=$(pkg-config --cflags libffi)
+          CFLAGS="$(pkg-config --cflags libffi) -I third_party/i2wC"
           LIBS=$(pkg-config --libs libffi)
           g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
             jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
@@ -109,7 +109,7 @@ jobs:
       - name: Build with clang++
         run: |
           mkdir -p build
-          CFLAGS=$(pkg-config --cflags libffi)
+          CFLAGS="$(pkg-config --cflags libffi) -I third_party/i2wC"
           LIBS=$(pkg-config --libs libffi)
           clang++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
             jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
@@ -170,7 +170,7 @@ jobs:
       - name: Build (native SysV backend)
         run: |
           mkdir -p build
-          CFLAGS=$(pkg-config --cflags libffi)
+          CFLAGS="$(pkg-config --cflags libffi) -I third_party/i2wC"
           LIBS=$(pkg-config --libs libffi)
           g++ -std=c++17 -O2 -Wall -Wextra -I. $CFLAGS \
             jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
