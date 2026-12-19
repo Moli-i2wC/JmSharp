@@ -304,14 +304,19 @@ static void emit_gpr_sync_in_mask(Emitter& e, const PlatformDesc& p, uint16_t ma
 // costs 2 memory ops per slot. The hardware stack is hot (L1, same cache line
 // across the call) and push/pop are single-byte instructions. Save/restore the
 // SAME 6 volatile slots, just via the stack -- semantically identical.
-static void emit_call_save_stack(Emitter& e, const PlatformDesc& p, uint16_t mask) {
+// Returns the number of pushes emitted, so the caller can keep rsp 16-aligned
+// at the call site regardless of how many slots this platform keeps in GPRs.
+static int emit_call_save_stack(Emitter& e, const PlatformDesc& p, uint16_t mask) {
     // Push in slot order; pop in reverse. Only the 6 volatile GPR slots.
+    int n = 0;
     for (uint8_t i = 0; i < SLOT_COUNT; ++i) {
         if (!(mask & (1u << i)) || p.phys_of_slot[i] == REG_SPILL) continue;
         const uint8_t r = p.phys_of_slot[i];
         if (r < 8) e.b(static_cast<uint8_t>(0x50 | r));
         else e.seq({0x41, static_cast<uint8_t>(0x50 | (r & 7))});
+        ++n;
     }
+    return n;
 }
 static void emit_call_restore_stack(Emitter& e, const PlatformDesc& p, uint16_t mask) {
     for (int8_t i = SLOT_COUNT - 1; i >= 0; --i) {
@@ -497,16 +502,19 @@ void emit_inline_call(Emitter& e, uint32_t stride, uint32_t callee,
     error_fixups.push_back(e.here()); e.i32(0);
     // Stack save happens AFTER the depth check: if the check fails we jump to
     // the shared error epilogue with rsp untouched, keeping it balanced.
-    if (save_p) emit_call_save_stack(e, *save_p, save_mask);
-    // The prologue pushed 6 registers (48 B), leaving rsp 8 mod 16. A call
-    // site must be 16-aligned; service stubs reserve 40 B for the same reason.
-    e.seq({0x48, 0x83, 0xEC, 0x08});               // sub rsp,8
+    const int pushed = save_p ? emit_call_save_stack(e, *save_p, save_mask) : 0;
+    // The prologue leaves rsp 8 mod 16. Each save push flips that by 8 bytes.
+    // A call site must be 16-aligned: pad by 8 only when the push count is even.
+    // (All current platforms save 6 slots = 48 B ≡ 0, so pad=8 as before, but
+    // deriving it keeps the ABI correct if a slot becomes REG_SPILL.)
+    const uint8_t pad = (pushed % 2 == 0) ? 8 : 0;
+    if (pad) e.seq({0x48, 0x83, 0xEC, pad});        // sub rsp,pad
     e.seq({0x49, 0x81, 0xC4}); e.i32(static_cast<int32_t>(stride));  // add r12,stride
     e.b(0xE8);                                         // call rel32
     call_patches.push_back({e.here(), callee});
     e.i32(0);
     e.seq({0x49, 0x81, 0xEC}); e.i32(static_cast<int32_t>(stride));  // sub r12,stride
-    e.seq({0x48, 0x83, 0xC4, 0x08});               // add rsp,8
+    if (pad) e.seq({0x48, 0x83, 0xC4, pad});        // add rsp,pad
     if (save_p) {
         e.seq({0x49, 0x89, 0xC2});                 // mov r10,rax  (preserve result)
         emit_call_restore_stack(e, *save_p, save_mask);  // pops clobber rax

@@ -195,8 +195,8 @@ int rewrite_linear_recurrence(JModule& module) {
     int count = 0;
     for (auto& f : module.funcs) {
         if (!is_fib_like(f)) continue;
-        size_t line = f.body_ref && !f.body_ref->empty()
-                    ? f.body_ref->front()->line : 1;
+        // is_fib_like guarantees body_ref is null and body has 2 statements.
+        size_t line = !f.body.empty() ? f.body.front()->line : f.line;
         rewrite(f, line);
         ++count;
     }
