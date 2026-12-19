@@ -1060,17 +1060,20 @@ std::string FfiRuntime::libffi_version() {
 #endif
 }
 
+// Free functions (not static class members): portable across ABIs. Some
+// toolchains give member functions a non-trivial FFI_FN conversion.
+namespace {
+int32_t ffi_selftest_add(int32_t a, int32_t b) { return a + b; }
+double  ffi_selftest_mul(double a, double b) { return a * b; }
+} // namespace
+
 bool FfiRuntime::libffi_selftest() {
-    struct Local {
-        static int32_t add(int32_t a, int32_t b) { return a + b; }
-        static double  mul(double a, double b) { return a * b; }
-    };
     ffi_cif cif{};
     ffi_type* at[2] = { &ffi_type_sint32, &ffi_type_sint32 };
     if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, 2, &ffi_type_sint32, at) != FFI_OK) return false;
     int32_t a = 19, b = 23, out = 0;
     void* av[2] = { &a, &b };
-    ffi_call(&cif, FFI_FN(Local::add), &out, av);
+    ffi_call(&cif, FFI_FN(ffi_selftest_add), &out, av);
     if (out != 42) return false;
 
     ffi_cif fcif{};
@@ -1078,7 +1081,7 @@ bool FfiRuntime::libffi_selftest() {
     if (ffi_prep_cif(&fcif, FFI_DEFAULT_ABI, 2, &ffi_type_double, ft) != FFI_OK) return false;
     double x = 1.5, y = 2.5, fout = 0;
     void* fv[2] = { &x, &y };
-    ffi_call(&fcif, FFI_FN(Local::mul), &fout, fv);
+    ffi_call(&fcif, FFI_FN(ffi_selftest_mul), &fout, fv);
     return fout == 3.75;
 }
 
