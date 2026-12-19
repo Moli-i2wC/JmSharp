@@ -1812,6 +1812,27 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 advance = false;
                 break;
             }
+            case IR_TABLE_ADD: {
+                // Branchless dense dispatch: dst += deltas[idx].
+                // Table: [u32 count][u32 pad][count x i64 delta] in m_.data.
+                const size_t off = static_cast<size_t>(in.imm);
+                if (off + 8 > m_.data.size())
+                    fk(EK_INTERNAL, "TABLE_ADD outside the data section");
+                uint32_t count = 0;
+                std::memcpy(&count, m_.data.data() + off, 4);
+                const int64_t idx = slot_val(f, in.src1);
+                // Any index outside [0,count) selects the default delta,
+                // stored as entry `count` (mirrors the switch's else arm).
+                const uint64_t sel = (idx < 0 || static_cast<uint64_t>(idx) > count)
+                    ? count : static_cast<uint64_t>(idx);
+                const size_t at = off + 8 + static_cast<size_t>(sel) * 8;
+                if (at + 8 > m_.data.size())
+                    fk(EK_INTERNAL, "TABLE_ADD delta out of range");
+                int64_t delta = 0;
+                std::memcpy(&delta, m_.data.data() + at, 8);
+                slot_ref(f, in.dst) = slot_val(f, in.dst) + delta;
+                break;
+            }
             case IR_SPILL: {
                 if (in.imm < 0 || static_cast<size_t>(in.imm) >= spill_size(f))
                     fk(EK_RANGE, "SPILL slot out of range");

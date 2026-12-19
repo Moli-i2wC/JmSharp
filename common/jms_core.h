@@ -133,6 +133,11 @@ enum IROpcode : uint8_t {
     // handle->Block->data chain. src1 = array index id, src2 = byte offset reg
     // (imm<0) or imm = static byte offset, dst = value (LOAD) / value (STORE).
     IR_STACK_LOAD = 0xB7, IR_STACK_STORE = 0xB8,
+    // Branchless dense dispatch: when every arm of a switch adds a constant
+    // to the SAME accumulator, fold the whole chain into `dst += table[src1]`.
+    // src1 = index slot, imm = byte offset of an int64 table in the data
+    // section (count, then count int64 deltas). One indexed load, no branch.
+    IR_TABLE_ADD = 0xBA,
     // Function-level metadata emitted as the first instruction of a function
     // that uses stack arrays; imm = total bytes of stack area this function
     // needs. Both engines treat it as a no-op; the runtime scans it to size
@@ -958,6 +963,7 @@ inline const char* opcode_name(uint8_t op) {
         case IR_LOAD_BYTE: return "LOAD_BYTE";
         case IR_FREE: return "FREE";
         case IR_TABLE_JUMP: return "TABLE_JUMP";
+        case IR_TABLE_ADD: return "TABLE_ADD";
         case IR_ERR_KIND: return "ERR_KIND";
         case IR_STORE: return "STORE";
         case IR_SPILL: return "SPILL";

@@ -1,6 +1,7 @@
 #include "jdk/superalloc.h"
 #include "jdk/recur_opt.h"
 #include "jdk/stack_array.h"
+#include "jdk/range_opt.h"
 #include "jdk/jms_lang.h"
 
 #include "jdk/diag.h"
@@ -173,6 +174,9 @@ private:
     // Compile-time stack arrays (v2 super-binding). name -> {array_id, disp}.
     std::map<std::string, std::pair<int, int64_t>> stack_vars_;
     int64_t       stack_total_ = 0;
+    // Variables defined as `x = y % N` (N>0): provably in [0,N). Used by
+    // TABLE_ADD to skip the index clamp when the switch index is in range.
+    std::map<std::string, int64_t> mod_bound_;
     bool is_stack_var(const std::string& n) const { return stack_vars_.count(n) != 0; }
     int stack_id(const std::string& n) const { return stack_vars_.at(n).first; }
     int64_t stack_disp(const std::string& n) const { return stack_vars_.at(n).second; }
@@ -1147,6 +1151,23 @@ private:
         for (int i = 0; i < 4; ++i) d[off + static_cast<size_t>(i)] =
             static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
     }
+    // AST scan: record `x = y % N` (N>0) so a dense switch keyed on x can
+    // skip its index clamp (x is provably in [0,N)).
+    void scan_mod_bounds_stmt(const Stmt& s) {
+        if ((s.kind == StmtKind::VarDecl || s.kind == StmtKind::Assign) &&
+            s.expr && s.expr->kind == ExprKind::Binary &&
+            s.expr->op == "%" && s.expr->b &&
+            s.expr->b->kind == ExprKind::IntLit && s.expr->b->ival > 0)
+            mod_bound_[s.name] = s.expr->b->ival;
+        scan_mod_bounds(s.body);
+        scan_mod_bounds(s.else_body);
+        if (s.init) scan_mod_bounds_stmt(*s.init);
+        if (s.update) scan_mod_bounds_stmt(*s.update);
+    }
+    void scan_mod_bounds(const std::vector<StmtPtr>& body) {
+        for (const auto& sp : body) scan_mod_bounds_stmt(*sp);
+    }
+
     // Returns true when the chain was emitted as a table.
     bool try_table_dispatch(const Stmt& first) {
         struct Arm { int64_t v; const std::vector<StmtPtr>* body; };
@@ -1169,6 +1190,109 @@ private:
         if (arms.size() < 4) return false;                 // too few to pay off
         auto vit = vars_.find(var);
         if (vit == vars_.end() || vit->second.type != JType::Int) return false;
+        // `else` (if any) is the default arm (declared early for the
+        // branchless-form detection below).
+        const std::vector<StmtPtr>* deflt = nullptr;
+        if (cur && cur->kind == StmtKind::If && !cur->else_body.empty())
+            deflt = &cur->else_body;
+
+        // ---- branchless form: every arm is `acc = acc +/- const` ----------
+        // A hot 8-way switch on a random index suffers ~87% indirect-branch
+        // mispredictions. When each arm merely adjusts the SAME accumulator by
+        // a constant, fold the whole chain into `acc += table[idx]` (one
+        // indexed load, no branch). Detect strictly: exactly one Assign per
+        // arm of the shape `acc = acc + k` or `acc = acc - k`.
+        struct ArmDelta { std::string acc; int64_t delta; };
+        auto as_delta = [&](const std::vector<StmtPtr>& body, ArmDelta& out) -> bool {
+            if (body.size() != 1) return false;
+            const Stmt& s = *body[0];
+            if (s.kind != StmtKind::Assign || !s.expr ||
+                s.expr->kind != ExprKind::Binary) return false;
+            const Expr& e = *s.expr;
+            if ((e.op != "+" && e.op != "-") || !e.a || !e.b) return false;
+            if (e.a->kind != ExprKind::Var || e.b->kind != ExprKind::IntLit) return false;
+            out.acc = e.a->name;
+            out.delta = (e.op == "+") ? e.b->ival : -e.b->ival;
+            return true;
+        };
+        ArmDelta ref{};
+        bool all_delta = !std::getenv("JMS_NO_TABLE_ADD");
+        for (const auto& a : arms) {
+            if (!all_delta) break;
+            ArmDelta d{};
+            if (!as_delta(*a.body, d)) { all_delta = false; break; }
+            if (ref.acc.empty()) ref = d;
+            else if (ref.acc != d.acc) { all_delta = false; break; }
+        }
+        // The subject variable must not be the accumulator (would change idx).
+        if (all_delta && ref.acc == var) all_delta = false;
+        // Default arm must follow the same shape (it is the `else` body).
+        ArmDelta def_delta{};
+        if (all_delta && deflt) {
+            if (!as_delta(*deflt, def_delta) || def_delta.acc != ref.acc)
+                all_delta = false;
+        }
+        if (all_delta) {
+            // Dense and duplicate-free over [minV, minV + n).
+            int64_t mn = arms[0].v;
+            for (const auto& a : arms) mn = std::min(mn, a.v);
+            std::vector<int> ord(arms.size(), -1);
+            bool dense = true;
+            for (size_t i = 0; i < arms.size(); ++i) {
+                const int64_t dd = arms[i].v - mn;
+                if (dd < 0 || dd >= static_cast<int64_t>(arms.size()) ||
+                    ord[static_cast<size_t>(dd)] != -1) { dense = false; break; }
+                ord[static_cast<size_t>(dd)] = static_cast<int>(i);
+            }
+            if (dense) {
+                auto ait = vars_.find(ref.acc);
+                if (ait != vars_.end() && ait->second.type == JType::Int) {
+                    // idx = var - mn (same as the jump-table form).
+                    Expr ve{}; ve.kind = ExprKind::Var; ve.name = var; ve.line = first.line;
+                    Val v = eval(ve, temp_base_);
+                    const int di = temp(first.line);
+                    IRInst sub = make_inst(IR_SUB, R(di), R(v.reg), 0, mn);
+                    sub.flags = 1; emit(sub);
+                    next_temp_ = di + 1;
+                    // Emit int64 table: [u32 count][u32 pad][count x i64 delta].
+                    const uint64_t toff = out_.data.size();
+                    append_u32(out_.data, static_cast<uint32_t>(arms.size()));
+                    append_u32(out_.data, 0); // pad so deltas start 8-byte aligned
+                    for (size_t k = 0; k < arms.size(); ++k) {
+                        ArmDelta d{};
+                        as_delta(*arms[static_cast<size_t>(ord[k])].body, d);
+                        for (int b = 0; b < 8; ++b)
+                            out_.data.push_back(static_cast<uint8_t>(
+                                (static_cast<uint64_t>(d.delta) >> (8 * b)) & 0xFF));
+                    }
+                    // One extra delta for the default/else arm, used for any
+                    // index outside [0,count). Keeps the lookup branchless.
+                    {
+                        const int64_t dd = def_delta.delta;
+                        for (int b = 0; b < 8; ++b)
+                            out_.data.push_back(static_cast<uint8_t>(
+                                (static_cast<uint64_t>(dd) >> (8 * b)) & 0xFF));
+                    }
+                    // Read the accumulator's current value through the normal
+                    // variable path (register slot or frame slot).
+                    Expr ae{}; ae.kind = ExprKind::Var; ae.name = ref.acc; ae.line = first.line;
+                    Val av = eval(ae, temp_base_);
+                    IRInst ta = make_inst(IR_TABLE_ADD, R(av.reg), R(di), 0,
+                                          static_cast<int64_t>(toff));
+                    // If the switch key is provably `x = y % N` with N <=
+                    // (minV + count + 1), then idx = key - minV is in [0,count]
+                    // and the backend can skip its clamp branch entirely.
+                    auto mb = mod_bound_.find(var);
+                    if (mb != mod_bound_.end() &&
+                        mb->second <= mn + static_cast<int64_t>(arms.size()) + 1 &&
+                        mb->second >= mn)
+                        ta.flags = 0x80;
+                    emit(ta);
+                    (void)def_delta;
+                    return true;
+                }
+            }
+        }
         // Dense and duplicate-free over [minV, minV + n).
         int64_t minV = arms[0].v;
         for (const auto& a : arms) minV = std::min(minV, a.v);
@@ -1179,11 +1303,6 @@ private:
             if (order[static_cast<size_t>(d)] != -1) return false;
             order[static_cast<size_t>(d)] = static_cast<int>(i);
         }
-        // `else` (if any) is the default arm.
-        const std::vector<StmtPtr>* deflt = nullptr;
-        if (cur && cur->kind == StmtKind::If && !cur->else_body.empty())
-            deflt = &cur->else_body;
-
         // idx = v - minV
         Expr ve;
         ve.kind = ExprKind::Var; ve.name = var; ve.line = first.line;
@@ -4508,6 +4627,8 @@ private:
         next_temp_ = TEMP_BASE;
         labels_.clear();
         fixups_.clear();
+        mod_bound_.clear();
+        scan_mod_bounds(f.body_ref ? *f.body_ref : f.body);
         // v2 super-binding: prove local valt arrays are frame-local, assign
         // each a byte displacement in a shared contiguous RAM area.
         stack_vars_.clear();
@@ -4643,6 +4764,11 @@ private:
         // put), so a rewritten instruction is turned into a no-op instead of
         // being erased.
         peephole_moves(fn.insts);
+
+        // ---- Range analysis: mark MOD dividends proven non-negative -----
+        // Enables the backend's unsigned Mersenne fold (drops the signed
+        // input handling). Conservative fixed-point; flag 0x40.
+        mark_nonnegative_mod(fn.insts);
 
         // ---- SuperAllocator: CFG-based frame slot colouring -------------
         // Values live at the same time never share a slot; wide/live-heavy

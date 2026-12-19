@@ -1486,7 +1486,11 @@ def run_table_jump_check():
     img = BUILD / "_table.msrt"
     invoke(["-build", str(src), str(img)])
     d = invoke(["dump", str(img)]).stdout
-    if "TABLE_JUMP" not in d:
+    # A pure `acc += const` chain is now lowered to the branchless TABLE_ADD
+    # (faster than the indirect TABLE_JUMP); either dense form is acceptable.
+    form = "TABLE_ADD" if "TABLE_ADD" in d else (
+           "TABLE_JUMP" if "TABLE_JUMP" in d else None)
+    if form is None:
         raise AssertionError("dense == chain was not lowered to a table://n%s" % d)
     out = {}
     for eng in ("template", "native"):
@@ -1495,8 +1499,35 @@ def run_table_jump_check():
     if out["template"]["result"] != out["native"]["result"]:
         raise AssertionError("engines disagree: template=%r native=%r"
                              % (out["template"]["result"], out["native"]["result"]))
-    print("  %-24s OK  (TABLE_JUMP, %d steps vs chain, engines agree)"
-          % ("jump table", out["template"]["steps"]))
+    print("  %-24s OK  (%s, %d steps vs chain, engines agree)"
+          % ("jump table", form, out["template"]["steps"]))
+    # A switch whose arms are NOT constant accumulator updates must keep the
+    # indirect TABLE_JUMP (the branchless TABLE_ADD rewrite is deliberately
+    # narrow). Guard the general path with a multiplication arm.
+    src2 = BUILD / "_table_general.jms"
+    src2.write_text(
+        "int main(){\n"
+        "  int r=3; int acc=1;\n"
+        "  if(r==0){acc=acc*2;}\n"
+        "  else if(r==1){acc=acc*3;}\n"
+        "  else if(r==2){acc=acc*4;}\n"
+        "  else if(r==3){acc=acc*5;}\n"
+        "  else if(r==4){acc=acc*6;}\n"
+        "  else {acc=acc*7;}\n"
+        "  return acc;\n"
+        "}\n", encoding="utf-8")
+    img2 = BUILD / "_table_general.msrt"
+    invoke(["build", str(src2), str(img2)])
+    d2 = invoke(["dump", str(img2)]).stdout
+    if "TABLE_JUMP" not in d2:
+        raise AssertionError("general dense switch lost TABLE_JUMP: %s" % d2[:400])
+    outs2 = []
+    for eng in ("template", "native"):
+        r = invoke(["run", str(img2), "--engine=" + eng])
+        m = re.search(r"result = (-?\d+)", r.stdout)
+        outs2.append(int(m.group(1)) if m else None)
+    if outs2 != [5, 5]:
+        raise AssertionError("general switch engines disagree/wrong: %r" % outs2)
     return 1
 
 

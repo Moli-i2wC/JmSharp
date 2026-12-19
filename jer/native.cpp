@@ -611,6 +611,10 @@ SlotUse slot_effects(const IRInst& in) {
             // Leaving this unmodelled made every slot look live and forced
             // unnecessary push/pop saves around every division in the loop.
             r.use = (in.flags ? 0 : slot_bit(in.src1)); break;
+        case IR_TABLE_ADD:
+            // dst += table[src1]: reads both the accumulator and the index.
+            r.use = static_cast<uint16_t>(slot_bit(in.dst) | slot_bit(in.src1));
+            r.def = slot_bit(in.dst); break;
         case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
             r.use = slot_bit(in.src1); break;
         case IR_RET:
@@ -738,6 +742,7 @@ bool Translator::supports_opcode(uint8_t op) {
         case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
         case IR_LOAD: case IR_STORE: case IR_SPILL: case IR_RELOAD:
         case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
+        case IR_TABLE_ADD:
         case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
         case IR_NEG:
         case IR_AND: case IR_OR: case IR_XOR: case IR_NOT:
@@ -838,6 +843,7 @@ bool Translator::needs_service(uint8_t op) {
     switch (op) {
         case IR_LOAD: case IR_STORE: case IR_DIV: case IR_MOD: case IR_ALEN:
         case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
+        case IR_TABLE_ADD:
         case IR_CALL: case IR_DISPATCH:
         case IR_POOL_ALLOC: case IR_POOL_FREE: case IR_POOL_EVAL:
         case IR_FREE:
@@ -1813,7 +1819,23 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     const uint8_t s1 =
                         gpr_operand(e, p_, in.src1, GPR_TMP1);
                     const uint8_t d = gpr_dest(p_, in.dst);
-                    if (in.opcode == IR_MOD) {
+                    const bool nonneg = (in.flags & 0x40) != 0;
+                    if (nonneg && in.opcode == IR_MOD) {
+                        // Compiler proved x>=0: x % 2^k == x & (2^k-1).
+                        // Two instructions, no bias chain (matches GCC's
+                        // `and $7` for a positive loop index).
+                        gpr_mov(e, GPR_TMP1, s1);              // r10 = x
+                        if (in.imm - 1 <= 127) {
+                            e.b(rex_r(GPR_TMP1)); e.b(0x83);
+                            e.b(static_cast<uint8_t>(0xE0 | (GPR_TMP1 & 7)));
+                            e.b(static_cast<uint8_t>(in.imm - 1));
+                        } else {
+                            e.b(rex_r(GPR_TMP1)); e.b(0x81);
+                            e.b(static_cast<uint8_t>(0xE0 | (GPR_TMP1 & 7)));
+                            e.i32(static_cast<int32_t>(in.imm - 1));
+                        }
+                        gpr_store(e, p_, in.dst, GPR_TMP1);
+                    } else if (in.opcode == IR_MOD) {
                         gpr_mov(e, GPR_TMP1, s1);              // x
                         gpr_mov(e, GPR_TMP2, s1);              // bias source
                         e.b(rex_r(GPR_TMP2)); e.b(0xC1);        // shr r11, 64-k
@@ -1989,10 +2011,17 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 } else if (mersenne_ok) {
                     // x mod (2^k-1), x signed. rax = dividend.
                     // 1) sign: r11 = x>>63; rax = |x| = (x^r11)-r11
-                    e.seq({0x49, 0x89, 0xC3});              // mov r11, rax
-                    e.seq({0x49, 0xC1, 0xFB, 0x3F});        // sar r11, 63
-                    e.seq({0x4C, 0x31, 0xD8});              // xor rax, r11
-                    e.seq({0x4C, 0x29, 0xD8});              // sub rax, r11 -> |x|
+                    //    The unsigned fast path skips this (and the sign
+                    //    re-apply at the end) when the compiler's range
+                    //    analysis proved x>=0 (flag 0x40). JMS_NO_RANGE_OPT
+                    //    disables that proof for A/B comparison.
+                    const bool unsigned_in = (in.flags & 0x40) != 0;
+                    if (!unsigned_in) {
+                        e.seq({0x49, 0x89, 0xC3});          // mov r11, rax
+                        e.seq({0x49, 0xC1, 0xFB, 0x3F});    // sar r11, 63
+                        e.seq({0x4C, 0x31, 0xD8});          // xor rax, r11
+                        e.seq({0x4C, 0x29, 0xD8});          // sub rax, r11 -> |x|
+                    }
                     // 2) fold twice: v = (v & M) + (v >> k). For |x|<2^62 two
                     //    folds bring v into [0, 2^k]; v==M means remainder 0.
                     const uint32_t M = static_cast<uint32_t>((1ULL << mersenne_k) - 1);
@@ -2009,8 +2038,10 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     // keep: re-apply sign: r = (r ^ sign) - sign
                     const size_t mersenne_keep = e.here();
                     j_lo = mersenne_keep;                    // reuse j_lo to carry it
-                    e.seq({0x4C, 0x31, 0xD8});              // xor rax, r11
-                    e.seq({0x4C, 0x29, 0xD8});              // sub rax, r11 -> signed r
+                    if (!unsigned_in) {
+                        e.seq({0x4C, 0x31, 0xD8});          // xor rax, r11
+                        e.seq({0x4C, 0x29, 0xD8});          // sub rax, r11 -> signed r
+                    }
                     e.seq({0x48, 0x89, 0xC2});              // mov rdx, rax (MOD result slot)
                     // no low-bound jump; j_lo unused (0), j_fast unused (0)
                     e.b(0xE9); j_fast = e.here(); e.i32(0);  // jmp res_ready
@@ -2151,6 +2182,75 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
             case IR_NOP:
                 e.b(0x90);
                 break;
+            case IR_TABLE_ADD: {
+                // Branchless dense dispatch: dst += deltas[idx]. Inline the
+                // int64 delta table next to the code and use RIP-relative
+                // indexing -- one load + one add, no indirect branch.
+                const size_t off = static_cast<size_t>(in.imm);
+                auto rd32 = [&](size_t o) -> uint32_t {
+                    if (o + 4 > m.data.size()) return 0;
+                    const uint8_t* d = m.data.data();
+                    return static_cast<uint32_t>(d[o]) |
+                           (static_cast<uint32_t>(d[o + 1]) << 8) |
+                           (static_cast<uint32_t>(d[o + 2]) << 16) |
+                           (static_cast<uint32_t>(d[o + 3]) << 24);
+                };
+                const uint32_t count = rd32(off);
+                if (std::getenv("JMS_TBL_DBG"))
+                    std::fprintf(stderr, "[tbladd-native] off=%zu count=%u data=%zu\n",
+                                 off, count, m.data.size());
+                if (count == 0 || count > 127 || off + 8 + (count + 1) * 8 > m.data.size()) {
+                    if (!needs_service(in.opcode)) break;
+                    emit_service_call(e, func_index, pc, error_fixups, p_); break;
+                }
+                const auto am = map_register(in.dst, p_);
+                const auto im = map_register(in.src1, p_);
+                if (am.kind != MapKind::GPR || im.kind != MapKind::GPR) {
+                    if (!needs_service(in.opcode)) break;
+                    emit_service_call(e, func_index, pc, error_fixups, p_); break;
+                }
+                const uint8_t acc = am.phys, idx = im.phys;
+                // Work in r10 so the source slot is never clobbered. Clear the
+                // high bit pattern by copying through the GPR-move helper.
+                // mov r10, idx (inline ld_mov64; defined later in this TU)
+                e.b(static_cast<uint8_t>(0x48 | ((idx & 8) ? 0x04 : 0) | 0x01));
+                e.seq({0x89, static_cast<uint8_t>(0xC0 | ((idx & 7) << 3) | 2)});
+                if (!(in.flags & 0x80)) {
+                    // Compiler did NOT prove the index is in range: clamp.
+                    e.seq({0x49, 0x83, 0xFA, static_cast<uint8_t>(count)}); // cmp r10, count
+                    e.seq({0x0F, 0x86}); const size_t j_hi = e.here(); e.i32(0);
+                    e.seq({0x41, 0xBA}); e.i32(static_cast<int32_t>(count)); // mov r10d, count
+                    const size_t hi_done = e.here();
+                    e.patch_rel32(j_hi, static_cast<int32_t>(hi_done - (j_hi + 4)));
+                    e.seq({0x4D, 0x85, 0xD2});             // test r10, r10
+                    e.seq({0x0F, 0x89}); const size_t j_neg = e.here(); e.i32(0);
+                    e.seq({0x41, 0xBA}); e.i32(static_cast<int32_t>(count)); // mov r10d, count
+                    const size_t neg_done = e.here();
+                    e.patch_rel32(j_neg, static_cast<int32_t>(neg_done - (j_neg + 4)));
+                }
+                // flags&0x80: AST proof guarantees r10 in [0,count], no clamp.
+                // r11 = table base (RIP-relative), r10 = [r11 + r10*8].
+                e.seq({0x4C, 0x8D, 0x1D}); const size_t lea_at = e.here(); e.i32(0);
+                e.seq({0x4F, 0x8B, 0x14, 0xD3});           // mov r10,[r11+r10*8]
+                e.b(rex_rr(acc, 10));
+                e.seq({0x01, static_cast<uint8_t>(0xC0 | ((10 & 7) << 3) | (acc & 7))}); // add acc,r10
+                // Skip over the inline table (execution must not fall into it).
+                e.b(0xE9); const size_t j_skip_tab = e.here(); e.i32(0);
+                // Inline table: `count` arm deltas + one default delta.
+                const size_t table_base = e.here();
+                const uint8_t* d = m.data.data();
+                for (uint32_t k = 0; k <= count; ++k) {
+                    int64_t dv = 0;
+                    for (int b = 0; b < 8; ++b)
+                        dv |= static_cast<int64_t>(static_cast<uint64_t>(d[off + 8 + k * 8 + b]) << (8 * b));
+                    e.i64(static_cast<uint64_t>(dv));
+                }
+                table_lea_fixups.push_back({lea_at, table_base});
+                const size_t after_table = e.here();
+                e.patch_rel32(j_skip_tab,
+                              static_cast<int32_t>(after_table - (j_skip_tab + 4)));
+                break;
+            }
             case IR_TABLE_JUMP: {
                 // Dense dispatch as an INDIRECT JUMP. Table entries hold
                 // "target - table_base"; both are translation-time offsets, so

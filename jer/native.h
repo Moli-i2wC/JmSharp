@@ -127,9 +127,9 @@ public:
     // IDIV; IR_TABLE_JUMP already lowers to an indirect jump.
     // old:
     // (table entries are base-relative offsets, so no runtime address needed).
-    // r19: IR_TABLE_JUMP liveness modelled (no longer forces all-slot saves);
-    // GPR path emits indirect jump tables; STACK_* emit one indexed access.
-    static const char* revision() { return "r19"; }
+    // r26: TABLE_ADD skips index clamp when AST proves the key is `% N`;
+    // non-negative MOD dividends use the unsigned Mersenne/pow2 paths.
+    static const char* revision() { return "r26"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never
