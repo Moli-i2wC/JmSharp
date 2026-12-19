@@ -1,5 +1,9 @@
 name: cross-platform conformance
 
+# SHA-256 repo: force runner git to init SHA-256 so checkout fetch matches.
+env:
+  GIT_DEFAULT_HASH: sha256
+
 # Whitepaper 11.4: reproducibly exercise the implementation on platforms the
 # developer's Windows box cannot run. Public repositories get free hosted
 # Linux x64 / ARM64 runners (4 CPU / 16 GB), so no local RAM is consumed.
