@@ -1102,6 +1102,10 @@ MemoryPool::MemoryPool() {
     // Reserve once so Block addresses stay stable for the whole run.
     blocks_.reserve(kBlockReserve);
     arena_.reserve(1u << 20);       // 1 MiB initial arena, grows geometrically
+    // Strict cold access: touching a demoted block is an error instead of a
+    // silent FLASH->RAM reload. Opt in with JMS_COLD_STRICT=1 so the default
+    // hot path keeps its transparent-load semantics.
+    if (std::getenv("JMS_COLD_STRICT")) cold_access_ = ColdAccess::kStrict;
 }
 
 uint64_t MemoryPool::now_ms() {
@@ -1217,13 +1221,16 @@ int64_t MemoryPool::alloc_ex(uint32_t size, bool frag) {
 MemoryPool::Block* MemoryPool::get(int64_t handle) {
     const uint64_t idx = handle_index(static_cast<uint64_t>(handle));
     if (idx == 0 || idx > blocks_.size()) return nullptr;
-    return get_by_index(idx);
+    return get_by_index(idx, cold_access_ != ColdAccess::kStrict);
 }
 
-MemoryPool::Block* MemoryPool::get_by_index(uint64_t idx) {
+MemoryPool::Block* MemoryPool::get_by_index(uint64_t idx, bool allow_load) {
     Block* b = &blocks_[idx - 1];
     if (!b->alive) return nullptr;
     if (b->state == FLASH) {
+        if (!allow_load)
+            fk(EK_HANDLE, "demoted block accessed (JMS_COLD_STRICT): "
+                          "call $Core::GC::load(h) first");
         auto it = flash_.find(static_cast<int64_t>(idx));
         if (it == flash_.end())
             fk(EK_HANDLE, "FLASH block has no backing bytes (corrupt handle)");
@@ -1332,30 +1339,37 @@ size_t MemoryPool::flash_blocks() const {
     return n;
 }
 
+MemoryPool::Block* MemoryPool::block_meta(int64_t handle) {
+    const uint64_t idx = handle_index(static_cast<uint64_t>(handle));
+    if (idx == 0 || idx > blocks_.size()) return nullptr;
+    Block* b = &blocks_[idx - 1];
+    return b->alive ? b : nullptr;
+}
+
 bool MemoryPool::track(int64_t handle) {
-    Block* b = get(handle);
+    Block* b = block_meta(handle);
     if (!b) return false;
     b->tracked = true;
     b->last_access_ms = now_ms();
     return true;
 }
 void MemoryPool::untrack(int64_t handle) {
-    Block* b = get(handle);
+    Block* b = block_meta(handle);
     if (b) b->tracked = false;
 }
 bool MemoryPool::pin(int64_t handle) {
-    Block* b = get(handle);
+    Block* b = block_meta(handle);
     if (!b) return false;
     b->pinned = true;
     return true;
 }
 void MemoryPool::unpin(int64_t handle) {
-    Block* b = get(handle);
+    Block* b = block_meta(handle);
     if (b) b->pinned = false;
 }
 
 bool MemoryPool::demote(int64_t handle) {
-    Block* b = get(handle);
+    Block* b = block_meta(handle);   // never silently warm a FLASH block
     if (!b || b->state != RAM) return false;
     if (b->pinned || !b->frag) return false;        // continuous/foreign-visible
     if (flash_used_ + b->size > flash_cap_) return false;
@@ -1374,8 +1388,10 @@ bool MemoryPool::demote(int64_t handle) {
 bool MemoryPool::load(int64_t handle) {
     const Block* cb = get_const(handle);
     if (!cb || cb->state != FLASH) return false;
-    get(handle);                                   // transparent load path
-    return get_const(handle)->state == RAM;
+    // Explicit load must work in BOTH policies -- it is the user's way to
+    // opt back in after a strict-mode access was refused.
+    Block* b = get_by_index(handle_index(static_cast<uint64_t>(handle)), true);
+    return b && b->state == RAM;
 }
 
 // Coldness is an exponential-decay estimate: e is the natural base because the
@@ -2084,6 +2100,7 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     case 7: r = static_cast<int64_t>(pool_.flash_blocks()); break;
                     case 8: r = static_cast<int64_t>(pool_.demotions()); break;
                     case 9: r = static_cast<int64_t>(pool_.loads()); break;
+                    case 10: r = pool_.load(h) ? 1 : 0; break;  // explicit warm-up
                     default: fk(EK_INTERNAL, "unknown GC operation");
                 }
                 slot_ref(f, in.dst) = r;
@@ -3023,7 +3040,9 @@ std::vector<uint8_t> JER::native_code_of(uint32_t func_index) {
 }
 
 NativeFunction* JER::translate(uint32_t func_index, bool is_entry) {
-    if (!msrt_ || !cache_ || func_index >= states_.size()) return nullptr;
+    // The UMP cache is optional (JMS_NO_UMP=1); it must never gate the
+    // deterministic translation itself.
+    if (!msrt_ || func_index >= states_.size()) return nullptr;
     FunctionState& st = states_[func_index];
     if (st.track == ExecutionTrack::TRACK_TRANSLATED && st.translated_code)
         return st.translated_code.get();

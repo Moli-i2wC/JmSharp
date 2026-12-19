@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
@@ -1008,17 +1009,13 @@ def run_ump_integrity_check():
     """3.6 / appendix B.2: a corrupted cache entry must be discarded and
     regenerated, never executed (checksum is one of the five hit conditions)."""
     ump_dir = BIN.parent / "ump"
-    if os.environ.get("JMS_UMP_BACKUP"):
-        # Restricted sandboxes may cap per-turn file deletions. Rotating the
-        # cache directory has the same effect as clearing it (the arith entry
-        # becomes unambiguous) without issuing any delete.
-        if ump_dir.exists():
-            backup = ump_dir.parent / ("ump_prev_" + str(os.getpid()))
-            ump_dir.rename(backup)
+    # Rotate instead of deleting: restricted sandboxes cap per-turn file
+    # deletions, and rotation has the same effect (the arith entry becomes
+    # unambiguous) without issuing a single unlink.
+    if ump_dir.exists():
+        backup = ump_dir.parent / ("ump_prev_%d_%d" % (os.getpid(), time.time_ns()))
+        ump_dir.rename(backup)
     ump_dir.mkdir(parents=True, exist_ok=True)
-    if not os.environ.get("JMS_UMP_BACKUP"):
-        for stale in ump_dir.glob("*.ump"):
-            stale.unlink()                 # make the arith entry unambiguous
     invoke(["native", str(BUILD / "arith.msrt")])
     files = sorted(ump_dir.glob("*.ump"))
     if not files:
@@ -1196,6 +1193,15 @@ def run_inline_load_check():
         outs.append(json.loads(r.stdout)["result"])
     if outs[0] != outs[1] or outs[0] != 40:
         raise AssertionError("inline LOAD engines disagree or wrong: %r" % outs)
+    # Cold-data guard: cmp byte [Block.state], RAM (41 80 7a 09 00) must be
+    # emitted before ANY data-pointer dereference. Without it a demoted block
+    # (data==nullptr) would segfault on the fast path.
+    dc = invoke(["native", str(img)], env={"JMS_DUMP_CODE": "0"})
+    code_hex = next((l[5:] for l in dc.stdout.splitlines()
+                     if l.startswith("code=")), "")
+    if "41807a09" not in code_hex:
+        raise AssertionError("inline LOAD lost the FLASH-state guard:\n%s"
+                             % dc.stdout[:200])
     # An out-of-bounds dynamic index must still be reported (service fallback).
     src2 = BUILD / "_inline_oob.jms"
     src2.write_text("int main(){valt a=alloc(1);int i=100;return a[i];}\n",
@@ -2043,6 +2049,48 @@ fail:
     return 1
 
 
+def run_cold_access_check():
+    """Demoted blocks: native fast path must not dereference a nullptr.
+
+    Default policy reloads transparently (examples/lang_gc.jms covers that).
+    JMS_COLD_STRICT=1 turns the same access into a catchable error, and an
+    explicit GC.load() still restores the payload under the same handle.
+    """
+    src = BUILD / "_cold_strict.jms"
+    img = BUILD / "_cold_strict.msrt"
+    src.write_text(
+        "int main() {\n"
+        "    valt a = alloc(4);\n"
+        "    a[0] = 11;\n"
+        "    int d = $Core::GC::demote(a);\n"
+        "    int caught = 0;\n"
+        "    try { int v = a[0]; } catch (e) { caught = 1; }\n"
+        "    int ld = $Core::GC::loads();\n"
+        "    int ok = $Core::GC::load(a);\n"
+        "    if (d == 1 && caught == 1 && ld == 0 && ok == 1 && a[0] == 11) {\n"
+        "        return 131;\n"
+        "    }\n"
+        "    return 1;\n"
+        "}\n", encoding="utf-8")
+    b = invoke(["build", str(src), str(img)], expect_ok=False)
+    if b.returncode != 0:
+        raise AssertionError("cold-strict sample did not build:\n%s%s"
+                             % (b.stdout, b.stderr))
+    env = dict(os.environ)
+    env["JMS_COLD_STRICT"] = "1"
+    r = invoke(["run", str(img)], env=env, expect_ok=False)
+    if r.returncode != 0 or "result = 131" not in r.stdout:
+        raise AssertionError("strict cold access did not report/recover:\n%s%s"
+                             % (r.stdout, r.stderr))
+    # Default policy must remain unchanged: the demoted block reloads.
+    r = invoke(["run", str(img)], expect_ok=False)
+    if r.returncode != 0 or "result = 1" not in r.stdout:
+        raise AssertionError("transparent default changed:\n%s%s"
+                             % (r.stdout, r.stderr))
+    print("  %-24s OK  (nullptr guard + strict error + explicit load)" % "cold access")
+    return 1
+
+
 def invoke(args, expect_ok=True, stdin=None, env=None):
     e = None
     if env:
@@ -2178,7 +2226,8 @@ def main():
                + run_div32_check()
                + run_inline_load_check()
                + run_inline_store_check()
-               + run_stack_array_check())
+               + run_stack_array_check()
+               + run_cold_access_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

@@ -164,6 +164,13 @@ public:
     struct Hint { double k_access = 1000.0, k_idle = 3600000.0,
                          k_size = 4096.0, k_refcount = 100.0;
                   double w[4] = {0.4, 0.3, 0.2, 0.1}; };
+    // What happens when an instruction touches a demoted (FLASH) block.
+    // kTransparent: get() reloads it (default, backwards compatible).
+    // kStrict: get() reports EK_HANDLE instead of silently warming it; the
+    // program must call $Core::GC::load(h) first. Enabled by JMS_COLD_STRICT=1.
+    enum class ColdAccess : uint8_t { kTransparent = 0, kStrict = 1 };
+    void set_cold_access(ColdAccess p) { cold_access_ = p; }
+    ColdAccess cold_access() const { return cold_access_; }
 
     MemoryPool();
 
@@ -243,7 +250,12 @@ private:
     bool alloc_ram(uint32_t size, bool frag, int64_t& out_handle,
                   uint8_t type = HT_RAW, uint8_t cls = 0,
                   uint32_t depth = 0);
-    Block* get_by_index(uint64_t idx);
+    // allow_load=false -> strict cold access: a FLASH block is an error.
+    Block* get_by_index(uint64_t idx, bool allow_load = true);
+    // Metadata-only lookup: returns the Block without triggering the
+    // transparent FLASH->RAM load that get() performs. Used by
+    // track/pin/demote so operating on a cold block never silently warms it.
+    Block* block_meta(int64_t handle);
     // Arena primitives (see runtime.cpp): take an 8-byte-aligned span of
     // `size` bytes (zeroed), give it back with neighbour merging.
     static constexpr size_t kBlockReserve = 1u << 16;   // 65536 blocks
@@ -272,6 +284,7 @@ private:
     uint64_t flash_used_ = 0;
     uint64_t demotions_ = 0;
     uint64_t loads_     = 0;
+    ColdAccess cold_access_ = ColdAccess::kTransparent;
 };
 
 // Whitepaper 4.6 dispatch-slot protocol:

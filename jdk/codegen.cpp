@@ -3017,13 +3017,14 @@ private:
             static const std::map<std::string, int64_t> ops = {
                 {"track", 0},      {"untrack", 1},  {"pin", 2},   {"unpin", 3},
                 {"demote", 4},     {"collect", 5},  {"ram_blocks", 6},
-                {"flash_blocks", 7}, {"demotions", 8}, {"loads", 9}};
+                {"flash_blocks", 7}, {"demotions", 8}, {"loads", 9},
+                {"load", 10}};
             const std::string op = e.name.substr(11);
             auto it = ops.find(op);
             if (it == ops.end())
                 err({e.line, e.col}, ec::kCall,
                     "unknown $Core::GC operation '" + op + "'");
-            const bool needs_arg = it->second <= 4;
+            const bool needs_arg = it->second <= 4 || it->second == 10;
             if (needs_arg != (e.args.size() == 1))
                 err({e.line, e.col}, ec::kArgs,
                     "$Core::GC::" + op + (needs_arg ? " expects one handle"

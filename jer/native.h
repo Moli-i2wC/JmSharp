@@ -131,7 +131,10 @@ public:
     // non-negative MOD dividends use the unsigned Mersenne/pow2 paths.
     // r28: div32 magic uses a proven-non-negative dividend fast path (6 vs 11
     // instructions: no sign handling / int32 sign-extension churn).
-    static const char* revision() { return "r28"; }
+    // Bump whenever emitted bytes change: the UMP cache key includes this
+    // revision, so a toolchain upgrade cannot reuse stale machine code.
+    // r29: inline LOAD/STORE guard against demoted (FLASH, data==nullptr) blocks.
+    static const char* revision() { return "r29"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never

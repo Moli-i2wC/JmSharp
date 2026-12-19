@@ -1,0 +1,44 @@
+# P2 — 多平台机器码 / ABI 矩阵
+
+## 目标
+把"x86-64 之外"从"明确拒绝"推进到"有可用 emitter + 完整 ABI 一致性测试"。
+
+## 现状（2026-12-19，基于源码与 CI）
+- 有 emitter：`x86-64/win64`、`x86-64/sysv`（`jer/platform.h`，`has_emitter=true`）。
+- 明确拒绝：`arm64`、`riscv64`（`has_emitter=false`，翻译直接 TRACK_UNRESOLVED）。
+- 机器码由平台描述符**运行时重新翻译**，不分发预编译块。
+- 已验证：Windows MSVC / Linux x64 SysV / macOS arm64(template) / Linux arm64(template) 四套 CI 全绿。
+- 无数据：ARM64/RISC-V 本机生成的机器码、性能、正确性。
+
+## 待办（按依赖顺序）
+1. **ARM64 SysV emitter**（macOS/Linux）：先把 template 能过的核心集做成确定性翻译；加 ASLR/PAC/BTI 处理。
+2. **WinARM64**：ABI 与 SysV 不同（x18 保留等），单列描述符，不复用 arm64_desc。
+3. **RISC-V emitter**：最后做，需先决策整数寄存器预算与 ABI。
+4. **ABI 边角测试**：struct 对齐/位域/union/`long double`/varargs/回调/异常展开，各平台逐一测。
+5. **CET/CFG、栈展开、异常元数据、TLS、调试信息**：当前全未实现，按平台逐个补。
+
+## 验收
+- 每个平台有 `native == template` 的核心回归结果（CI job）。
+- ABI 边角有跨平台一致的布局/调用测试。
+- 明确记录哪些特性**不支持**（比假装支持好）。
+
+## 本轮进展（2026-12-20）
+- `--suite=platform` 已并入统一测评器：输出四个平台的 emitter 矩阵、
+  ARM64/RISC-V 的显式 TRACK_UNRESOLVED 拒绝、template 引擎可执行证据。
+- UMP 缓存键加入翻译器修订号；内联冷守卫上线时从 r28 升到 r29，
+  避免工具链升级后复用旧机器码（INV-1 差分会直接报 stale translation）。
+- 修复 `JMS_NO_UMP=1` 误把确定性翻译一起关掉的问题：缓存是可选加速，
+  不应成为 `JER::translate()` 的前置条件。
+- 新增 `JMS_TRACE_TRANSLATE=1`：打印原生翻译拒绝点与 IR opcode，
+  便于新平台定位 TRACK_UNRESOLVED 的真正原因。
+- 增加运行时回退验证：`JMS_NO_INLINE_LOAD` / `JMS_NO_INLINE_STORE` /
+  `JMS_NO_DIV32` / `JMS_NO_CALL_STACK` / `JMS_NO_UMP`，逐项确认结果仍为 120。
+- `JMS_OLD_ABI` 经实测会让 `core_calls` 返回 1（旧的 CALL 前 sync-in 会用
+  陈旧 ctx 值覆盖入参），它不是可用回退，已从支持矩阵移除；真正的老环境
+  回退是 `--engine=template`。测评器把它列在 `known_broken` 里。
+- 构建期回退（`JMS_NO_WIDE_REGS` / `JMS_NO_TABLE_ADD` /
+  `JMS_NO_STACK_ARRAY` / `JMS_NO_RANGE_OPT` / `JMS_NO_RECUR_OPT` /
+  `JMS_NO_SUPERALLOC`）由 `tests/run_tests.py` 的 guards 覆盖，需重建镜像才生效。
+
+## 状态
+矩阵清单与回退验证已落地；ARM64/WinARM64/RISC-V emitter 仍是后续大工程。

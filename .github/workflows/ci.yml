@@ -44,6 +44,19 @@ jobs:
         # --soft: timing drift warns; a missing binary or crash still fails.
         run: python3 tests/bench.py --bin build/jms --check --soft
 
+      # Every measurement capability lives behind one entry point; CI must
+      # exercise it too, otherwise a probe can rot locally without any signal.
+      - name: Build calibration harness for the core suite
+        run: gcc -O2 -o build/calib.exe tests/bench/calib.c -I tests/bench
+
+      - name: Unified benchmark suites (evidence, not a timing gate)
+        run: |
+          python3 tests/bench/bench_suites.py --suite=all --rounds=3 --json | tee suites.json
+          echo '## Unified benchmark suites' >> $GITHUB_STEP_SUMMARY
+          echo '```json' >> $GITHUB_STEP_SUMMARY
+          cat suites.json >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
       - name: Machine-code hash is byte-identical across repeated loads
         run: |
           ./build/jms build examples/arith.msa build/arith.msrt >/dev/null

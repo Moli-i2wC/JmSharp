@@ -2,6 +2,7 @@
 #include "jer/runtime.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1200,9 +1201,21 @@ static void ld_mov64(Emitter& e, uint8_t dst, uint8_t src) {
 static constexpr int32_t kLD_BaseOff = static_cast<int32_t>(offsetof(NativeContext, load_desc))
                                      + static_cast<int32_t>(offsetof(NativeContext::LoadDesc, blocks_base));
 static constexpr uint8_t kBAliveOff = static_cast<uint8_t>(offsetof(MemoryPool::Block, alive));
+static constexpr uint8_t kBStateOff = static_cast<uint8_t>(offsetof(MemoryPool::Block, state));
 static constexpr uint8_t kBSizeOff  = static_cast<uint8_t>(offsetof(MemoryPool::Block, size));
 static constexpr uint8_t kBDataOff  = static_cast<uint8_t>(offsetof(MemoryPool::Block, data));
 static constexpr uint8_t kBStride8  = static_cast<uint8_t>(sizeof(MemoryPool::Block));
+
+// A demoted block has state=FLASH and data=nullptr. The fast path must not
+// dereference that pointer: one cmp of the state byte sends cold accesses to
+// the service path, which either loads transparently or reports an error in
+// strict mode (JMS_COLD_STRICT). Cost: one byte load + a not-taken branch.
+static void ld_cold_guard(Emitter& e, std::vector<size_t>& fail) {
+    e.seq({0x41, 0x80, 0x7A, kBStateOff, 0x00});   // cmp byte [r10+state], RAM
+    e.seq({0x0F, 0x85});                            // jne slow
+    fail.push_back(e.here());
+    e.i32(0);
+}
 
 // ---- Stack-array LOAD/STORE emission (v2 super-binding) --------------------
 // A compile-time-proven local valt is bound to a contiguous RAM area whose
@@ -1268,6 +1281,7 @@ static std::vector<size_t> emit_inline_load(Emitter& e, uint8_t handle_reg,
     // mov r10,[r13+base]; add r10,r11 -> Block*
     e.seq({0x4D, 0x8B, 0x95}); e.i32(kLD_BaseOff); // mov r10,[r13+base]
     e.seq({0x4D, 0x01, 0xDA});                     // add r10,r11
+    ld_cold_guard(e, fail);                        // data==nullptr when FLASH
     // bounds: compute eff_off+8 into r11, cmp with [r10+size]
     if (dyn) {
         ld_mov64(e, 11, off_reg);                  // mov r11, offset
@@ -1323,6 +1337,7 @@ static std::vector<size_t> emit_inline_store(Emitter& e, uint8_t handle_reg,
     e.seq({0x4D, 0x6B, 0xDB, kBStride8});         // imul r11,r11,56
     e.seq({0x4D, 0x8B, 0x95}); e.i32(kLD_BaseOff); // mov r10,[r13+base]
     e.seq({0x4D, 0x01, 0xDA});                     // add r10,r11 -> Block*
+    ld_cold_guard(e, fail);                        // never write through nullptr
     if (dyn) {
         ld_mov64(e, 11, off_reg);                  // r11 = offset
         e.seq({0x49, 0x83, 0xC3, 0x08});           // add r11,8
@@ -1351,6 +1366,19 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                                                          bool is_entry) const {
     const LoadedFunction& fn = m.functions[func_index];
     Emitter e;
+    // JMS_TRACE_TRANSLATE=1 prints the exact refusal point. Deterministic
+    // translation is an INV-1 contract, so a silent UNRESOLVED is hard to
+    // debug on a new platform -- this makes the reason observable.
+    uint32_t refuse_pc = 0;
+    auto refuse = [&](const char* where) -> std::unique_ptr<NativeFunction> {
+        if (std::getenv("JMS_TRACE_TRANSLATE")) {
+            const char* op = refuse_pc < fn.insts.size()
+                ? opcode_name(fn.insts[refuse_pc].opcode) : "-";
+            std::fprintf(stderr, "[translate] refuse %s at pc=%u op=%s\n",
+                         where, refuse_pc, op);
+        }
+        return nullptr;
+    };
     // Inline STORE skips the service handler's write-undo logging. If this
     // function has a write-logging try, all STOREs must take the service path.
     bool has_wundo = false;
@@ -1526,12 +1554,14 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 break;
             }
             case IR_SPILL:
-                if (in.imm < 0 || in.imm > 4096) return nullptr;
+                refuse_pc = pc;
+                if (in.imm < 0 || in.imm > 4096) return refuse("spill-range");
                 emit_frame_store(e, static_cast<int32_t>(in.imm),
                                  gpr_operand(e, p_, in.src1, GPR_TMP1));
                 break;
             case IR_RELOAD: {
-                if (in.imm < 0 || in.imm > 4096) return nullptr;
+                refuse_pc = pc;
+                if (in.imm < 0 || in.imm > 4096) return refuse("reload-range");
                 uint8_t d = gpr_dest(p_, in.dst);
                 emit_frame_load(e, static_cast<int32_t>(in.imm), d);
                 gpr_store(e, p_, in.dst, d);
@@ -1599,7 +1629,7 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     e.patch_rel32(j_done_rel, static_cast<int32_t>(done - (j_done_rel + 4)));
                     break;
                 }
-                if (!needs_service(in.opcode)) return nullptr;
+                if (!needs_service(in.opcode)) { refuse_pc = pc; return refuse("load-service"); }
                 emit_svc();
                 break;
             }
@@ -1633,7 +1663,7 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     const size_t done = e.here();
                     e.patch_rel32(j_done_rel, static_cast<int32_t>(done - (j_done_rel + 4)));
                 } else {
-                    if (!needs_service(in.opcode)) return nullptr;
+                    if (!needs_service(in.opcode)) { refuse_pc = pc; return refuse("store-service"); }
                     emit_svc();
                 }
                 break;
@@ -2301,7 +2331,7 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 break;
             }
             default:
-                if (!needs_service(in.opcode)) return nullptr;
+                if (!needs_service(in.opcode)) { refuse_pc = pc; return refuse("no-service"); }
                 emit_svc();
                 break;
         }
@@ -2316,7 +2346,10 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
     emit_gpr_error_return(e, 2, nv_mask);
 
     for (const auto& f : fixups) {
-        if (f.target_ir > ir_offsets.size()) return nullptr;
+        if (f.target_ir > ir_offsets.size()) {
+            refuse_pc = f.target_ir;
+            return refuse("jump-target");
+        }
         const size_t target = (f.target_ir == ir_offsets.size())
                             ? fallthrough_off : ir_offsets[f.target_ir];
         int64_t rel = static_cast<int64_t>(target) -

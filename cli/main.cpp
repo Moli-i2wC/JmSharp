@@ -552,10 +552,11 @@ int cmd_bench(int argc, char** argv) {
     RunOptions opt;
     std::string platform_name;
     int iters = 50, warmup = 5;
-    bool json = false;
+    bool json = false, phases = false;
     for (int i = 3; i < argc; ++i) {
         const std::string a(argv[i]);
         if (a == "--json") { json = true; continue; }
+        if (a == "--phases") { phases = true; continue; }
         if (a.rfind("--iters=", 0) == 0) { iters = std::atoi(a.c_str() + 8); continue; }
         if (a.rfind("--warmup=", 0) == 0) { warmup = std::atoi(a.c_str() + 9); continue; }
         if (a.rfind("--platform=", 0) == 0) {
@@ -642,8 +643,20 @@ int cmd_bench(int argc, char** argv) {
                   // Deterministic: emitted code size. Load-independent, so it
                   // is the metric an optimisation is judged by; p50 is only a
                   // sanity check on a quiet machine.
-                  << ",\"code_bytes\":" << jer.native_code_bytes()
-                  << "}\n";
+                  << ",\"code_bytes\":" << jer.native_code_bytes();
+        if (phases) {
+            // Per-iteration timings in execution order: index 0 is the FIRST
+            // execute() of this JER (cold: translation + one-time service
+            // setup), later indices are warm. Lets a harness measure cold
+            // vs warm in a single process without stubbing anything.
+            std::cout << ",\"phases_us\":[";
+            for (size_t i = 0; i < us.size(); ++i) {
+                if (i) std::cout << ',';
+                std::cout << us[i];
+            }
+            std::cout << ']';
+        }
+        std::cout << "}\n";
         return 0;
     }
     std::cout << "image        " << argv[2] << "\n"
