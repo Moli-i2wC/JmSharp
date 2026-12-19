@@ -150,6 +150,7 @@ if(BUILD_TESTING)
         add_test(NAME e2e
                  COMMAND "${Python3_EXECUTABLE}"
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.py"
-                         "--bin" "$<TARGET_FILE:jms>")
+                         "--bin" "$<TARGET_FILE:jms>"
+                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
 endif()

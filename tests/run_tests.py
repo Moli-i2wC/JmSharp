@@ -1050,9 +1050,15 @@ def run_inv1_platform_check():
     """3.4 / appendix B.3: the platform descriptor is deterministic and the
     common register budget is C=8 (whitepaper 2.7)."""
     info = invoke(["native", str(BUILD / "arith.msrt")]).stdout
-    for token in ("budget=8", "platform=x86-64/win64", "fp=", "code_hash=0x"):
+    # The descriptor names the host ABI: win64 on Windows, sysv on Linux.
+    # Both are valid x86-64 emitters with the same C=8 register budget.
+    abi_ok = ("platform=x86-64/win64" in info or
+              "platform=x86-64/sysv" in info)
+    for token in ("budget=8", "fp=", "code_hash=0x"):
         if token not in info:
             raise AssertionError("platform descriptor missing %s:\n%s" % (token, info))
+    if not abi_ok:
+        raise AssertionError("platform descriptor missing x86-64 ABI:\n%s" % info)
     again = invoke(["native", str(BUILD / "arith.msrt")]).stdout
     if info != again:
         raise AssertionError("INV-1: two translations produced different output")
@@ -2038,17 +2044,6 @@ fail:
 
 
 def invoke(args, expect_ok=True, stdin=None, env=None):
-    # Non-x86-64 hosts (AArch64 macOS/Linux) have no native emitter: every
-    # --engine=native run returns TRACK_UNRESOLVED by design. Those platforms
-    # are covered by the template stub path, so transparently route the
-    # engine selector to template there instead of failing every conformance
-    # test that asks for the native engine. x86-64 hosts are unaffected.
-    import platform as _plat
-    if ("--engine=native" in args and
-            not any(a.startswith("--platform=") for a in args) and
-            _plat.machine().lower() in ("arm64", "aarch64")):
-        args = ["--engine=template" if a == "--engine=native" else a
-                for a in args]
     e = None
     if env:
         e = dict(os.environ)
