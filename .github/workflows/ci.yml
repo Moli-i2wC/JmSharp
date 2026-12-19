@@ -50,7 +50,7 @@ jobs:
             jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
             jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms_asan
-          ASAN_OPTIONS=detect_leaks=0 ./build/jms_asan selftest 2>&1 || true
+          JMS_RESULT_DBG=1 ASAN_OPTIONS=detect_leaks=0 ./build/jms_asan selftest 2>&1 || true
       - name: Full regression (default platform = SysV on Linux)
         run: python3 tests/run_tests.py --bin build/jms
       - name: "In-process benchmark (soft: wall clock varies on shared runners)"

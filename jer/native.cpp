@@ -2,6 +2,7 @@
 #include "jer/runtime.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2423,6 +2424,9 @@ int64_t Executor::execute(const NativeFunction& fn, JmsContext* ctx,
 
 // Shared error translation for the single-function and program executors.
 static int64_t runtime_result(JmsContext* ctx) {
+    if (std::getenv("JMS_RESULT_DBG"))
+        std::fprintf(stderr, "[result] ctx=%p error=%d\n",
+                     (void*)ctx, ctx ? ctx->error : -1);
     if (ctx->error != 0) {
         std::string msg;
         if (ctx->error == 1) msg = "step limit exceeded (possible infinite loop)";
