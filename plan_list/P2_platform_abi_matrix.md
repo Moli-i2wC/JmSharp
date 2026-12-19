@@ -40,5 +40,13 @@
   `JMS_NO_STACK_ARRAY` / `JMS_NO_RANGE_OPT` / `JMS_NO_RECUR_OPT` /
   `JMS_NO_SUPERALLOC`）由 `tests/run_tests.py` 的 guards 覆盖，需重建镜像才生效。
 
+## 云端 A/B（2026-12-20）
+- push CI 5/5 success；workflow_dispatch 的 10 轮干净基准 5/5 success。
+- GitHub 同一 runner class 对照旧提交 `d1ad77f` 与当前 `385ce14`：
+  arith 56.6%→69.9%、branch 83.9%→100.8%，说明此前 86.8%/90.4% 的下降
+  来自 runner 硬件差异，而非代码回归；证据见
+  `docs/bench/CLEAN_LINUX_2026-12-20.txt`。
+- CI 新增 `benchmark_ref` 输入，可在同一 runner class 上 A/B 任意分支。
+
 ## 状态
-矩阵清单与回退验证已落地；ARM64/WinARM64/RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证与云端 A/B 已落地；ARM64/WinARM64/RISC-V emitter 仍是后续大工程。

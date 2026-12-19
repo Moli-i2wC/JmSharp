@@ -1,0 +1,22 @@
+Clean Linux x64 / SysV benchmark — 2026-12-20
+Commit: 385ce14 (A/B baseline: d1ad77f via branch bench-baseline)
+Runner: GitHub Actions ubuntu-24.04, 10 rounds, fresh UMP cache per round.
+
+best (min per-round ratio), CURRENT runner class:
+  case           C ms     JMS ms    JMS/C   median
+  arith         1.163      1.664    69.9%    72.2%  (native)
+  branch        0.625      0.620   100.8%   104.9%  (native)
+  sparse        0.984      0.963   102.2%   105.6%  (native)
+  calls         0.047      0.015   313.7%   325.1%  (native)
+
+same runner class, OLD commit d1ad77f:
+  arith         1.808      3.192    56.6%    57.1%
+  branch        0.698      0.832    83.9%    84.7%
+  sparse        1.441      1.403   102.7%   103.8%
+  calls         0.089      0.023   386.9%   443.1%
+
+Conclusion: the 2026-12-19 numbers (arith 86.8%, branch 90.4%) came from a
+faster runner class. On TODAY's runner the old commit only reaches 56.6% /
+83.9%, while the current commit reaches 69.9% / 100.8% -- i.e. the code got
+faster by ~13 and ~17 percentage points; there is no code regression.
+calls remains fib(24) compile-time rewrite, not FFI; see P1_blackbox_ffi_bench.md.
