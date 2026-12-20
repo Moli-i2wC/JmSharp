@@ -900,8 +900,10 @@ void a64_prologue(a64::Code& e) {
     e.emit(a64::subi(31, 31, 32));                    // sub sp,sp,#32
     e.emit(a64::stp_u(29, 30, 31, 16));               // stp x29,x30,[sp,#16]
     e.emit(a64::stp_u(A64_CTX, A64_FRAME, 31, 0));    // stp x19,x20,[sp]
-    e.emit(a64::addreg(A64_CTX, 0, 0));               // mov x19,x0 (ctx)
-    e.emit(a64::addreg(A64_FRAME, 1, 1));             // mov x20,x1 (frame)
+    // NOTE: `add x19,x0,x0` would DOUBLE x0 (2*ctx)! A64 mov-from-reg uses
+    // the zero register as the second source: add x19, x0, xzr.
+    e.emit(a64::addreg(A64_CTX, 0, 31));              // x19 = x0 + 0 = ctx
+    e.emit(a64::addreg(A64_FRAME, 1, 31));            // x20 = x1 + 0 = frame
 }
 void a64_epilogue(a64::Code& e) {
     e.emit(a64::ldp_u(A64_CTX, A64_FRAME, 31, 0));    // ldp x19,x20,[sp]
