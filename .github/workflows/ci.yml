@@ -118,10 +118,12 @@ jobs:
       - name: ARM64 minimal emitter native == template
         run: |
           ./build/jms build tests/bench/arm64_min.jms build/arm64_min.msrt >/dev/null
-          T=$(./build/jms run build/arm64_min.msrt --platform=arm64 --engine=template | grep 'result =')
-          N=$(JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_min.msrt --platform=arm64 --engine=native | grep 'result =')
-          echo "template: $T"
-          echo "native:   $N"
+          ./build/jms run build/arm64_min.msrt --platform=arm64 --engine=template > tpl.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_min.msrt --platform=arm64 --engine=native > nat.txt 2>&1 || true
+          echo "--- template ---"; cat tpl.txt
+          echo "--- native ---"; cat nat.txt
+          T=$(grep 'result =' tpl.txt || true)
+          N=$(grep 'result =' nat.txt || true)
           test "$T" = "$N"
           echo "$T" | grep -q 'result = 42'
 
@@ -173,10 +175,12 @@ jobs:
       - name: ARM64 minimal emitter native == template
         run: |
           ./build/jms build tests/bench/arm64_min.jms build/arm64_min.msrt >/dev/null
-          T=$(./build/jms run build/arm64_min.msrt --engine=template | grep 'result =')
-          N=$(JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_min.msrt --engine=native | grep 'result =')
-          echo "template: $T"
-          echo "native:   $N"
+          ./build/jms run build/arm64_min.msrt --engine=template > tpl.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_min.msrt --engine=native > nat.txt 2>&1 || true
+          echo "--- template ---"; cat tpl.txt
+          echo "--- native ---"; cat nat.txt
+          T=$(grep 'result =' tpl.txt || true)
+          N=$(grep 'result =' nat.txt || true)
           test "$T" = "$N"
           echo "$T" | grep -q 'result = 42'
 

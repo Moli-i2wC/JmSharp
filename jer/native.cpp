@@ -2560,6 +2560,8 @@ int64_t Executor::execute(const NativeFunction& fn, JmsContext* ctx,
         VirtualFree(mem, 0, MEM_RELEASE);
         throw JmsError("executor: RW->RX switch failed");
     }
+    // No-op on x86, required on Windows ARM64 (split D/I caches).
+    FlushInstructionCache(GetCurrentProcess(), mem, size);
 #else
     long ps = sysconf(_SC_PAGESIZE);
     size_t mapped = ((size + ps - 1) / ps) * ps;
@@ -2571,6 +2573,13 @@ int64_t Executor::execute(const NativeFunction& fn, JmsContext* ctx,
         munmap(mem, mapped);
         throw JmsError("executor: RW->RX switch failed");
     }
+    // ARM64 has a split D/I cache: freshly written instructions can stay in
+    // D-cache and the I-cache may fetch stale bytes after RW->RX. GCC/Clang
+    // emit a no-op on x86 and the required icache invalidate on AArch64.
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin___clear_cache(static_cast<char*>(mem),
+                            static_cast<char*>(mem) + size);
+#endif
 #endif
     // 3.5: int (*)(JmsContext*, void* frame_base). The 64-bit result is an
     // out parameter in ctx->result; failures use ctx->error, while rax keeps
@@ -2638,6 +2647,7 @@ int64_t Executor::execute_program(const std::vector<const NativeFunction*>& func
         VirtualFree(mem, 0, MEM_RELEASE);
         throw JmsError("executor: RW->RX switch failed");
     }
+    FlushInstructionCache(GetCurrentProcess(), mem, size);
 #else
     const long ps = sysconf(_SC_PAGESIZE);
     const size_t mapped = ((size + ps - 1) / ps) * ps;
@@ -2649,6 +2659,12 @@ int64_t Executor::execute_program(const std::vector<const NativeFunction*>& func
         munmap(mem, mapped);
         throw JmsError("executor: RW->RX switch failed");
     }
+    // See execute_function: required on AArch64 to make written code visible
+    // to the instruction cache; a no-op on x86-64.
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin___clear_cache(static_cast<char*>(mem),
+                            static_cast<char*>(mem) + size);
+#endif
 #endif
     using EntryFn = int64_t (*)(JmsContext*, void*);
     EntryFn entry = reinterpret_cast<EntryFn>(

@@ -67,6 +67,19 @@
   阶段 2 将实现 translate_arm64 最小子集（MOV_IMM/ADD/SUB/RET + service call），
   阶段 3 在 macOS/Linux ARM64 runner 上做 native==template 一致性验证。
 
+## ARM64 emitter — 阶段 2（2026-12-20，最小 Translator）
+- `native.cpp` 新增 `translate_arm64`：frame-resident 后端，x19=ctx，
+  槽在 `[x19+kRegOff+i*8]`；白名单 MOV_IMM/64、MOV_REG、ADD/SUB（立即数
+  + 寄存器）、RET/RET_VOID，其余返回 nullptr 保持 TRACK_UNRESOLVED。
+- AAPCS64 prologue/epilogue：sub sp,#32 + stp x29/x30 + stp x19/x20，
+  MOVZ/MOVK 构造 64 位立即数，slot 读写用 LDR/STR unsigned offset。
+- `PlatformDesc` 加 `aarch64` 标记；`arm64_desc.has_emitter` 由
+  `JMS_ARM64_EMITTER=1` 打开——默认仍显式拒绝，既有 CI 的 refusal 检查不变。
+- UMP revision r30→r31；本地反汇编验证 AArch64 字节流正确（movz/str/ldr/
+  add/result/ret）。
+- CI 两台 ARM64 runner（Linux ARM64 + macOS ARM64）新增 `tests/bench/
+  arm64_min.jms` 的 native==template 一致性步骤（opt-in 后必须 result=42 且相等）。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 编码基石已落地；
-ARM64 Translator 子集与 RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 阶段 1/2 已落地；
+阶段 2 的 native==template 云端结果待验证，RISC-V emitter 仍是后续大工程。
