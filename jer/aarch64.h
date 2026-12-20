@@ -18,23 +18,26 @@ namespace a64 {
 
 inline constexpr uint32_t MOVZ_W = 0x52800000u;  // 32-bit
 inline constexpr uint32_t MOVZ_X = 0xD2800000u;  // 64-bit
+// MOVK verified with capstone: 0xF2800000 (0xE3000000 is NOT a valid A64 op).
 inline constexpr uint32_t MOVK_W = 0x32800000u;
-inline constexpr uint32_t MOVK_X = 0xE3000000u;
+inline constexpr uint32_t MOVK_X = 0xF2800000u;
 inline constexpr uint32_t ADDI_W = 0x11000000u;
 inline constexpr uint32_t ADDI_X = 0x91000000u;
 inline constexpr uint32_t SUBI_W = 0x11000000u;
 inline constexpr uint32_t SUBI_X = 0xD1000000u;
-inline constexpr uint32_t CMPI_X = 0xB1000000u;
+inline constexpr uint32_t CMPI_X = 0xF1000000u;  // SUBS (CMP); 0xB100... is CMN
 inline constexpr uint32_t ADDREG_W = 0x0B000000u;
 inline constexpr uint32_t ADDREG_X = 0x8B000000u;
 inline constexpr uint32_t SUBREG_W = 0x4B000000u;
 inline constexpr uint32_t SUBREG_X = 0xCB000000u;
 inline constexpr uint32_t MADD_W = 0x1B000000u;
 inline constexpr uint32_t MADD_X = 0x9B000000u;
-inline constexpr uint32_t LDR_U_W = 0xB8400000u;  // unsigned offset, scale 4
-inline constexpr uint32_t LDR_U_X = 0xF8400000u;  // unsigned offset, scale 8
-inline constexpr uint32_t STR_U_W = 0xB8000000u;
-inline constexpr uint32_t STR_U_X = 0xF8000000u;
+// NOTE: verified with capstone. Unsigned-offset STR/LDR are 0xF9/0xFD...
+// (0xF8... is the PRE-INDEX family and silently writes back the base!).
+inline constexpr uint32_t LDR_U_W = 0xB9400000u;  // unsigned offset, scale 4
+inline constexpr uint32_t LDR_U_X = 0xF9400000u;  // unsigned offset, scale 8
+inline constexpr uint32_t STR_U_W = 0xB9000000u;
+inline constexpr uint32_t STR_U_X = 0xF9000000u;
 inline constexpr uint32_t B_IMM = 0x14000000u;
 inline constexpr uint32_t BL_IMM = 0x94000000u;
 inline constexpr uint32_t B_COND = 0x54000000u;
@@ -43,7 +46,7 @@ inline constexpr uint32_t NOP = 0xD503201Fu;
 inline constexpr uint32_t STP_PRE = 0xA9BF0000u;  // store pair, pre-index
 inline constexpr uint32_t LDP_POST = 0xA8C10000u; // load pair, post-index
 inline constexpr uint32_t STP_U = 0xA9000000u;    // store pair, unsigned offset
-inline constexpr uint32_t LDP_U = 0xA8400000u;    // load pair, unsigned offset
+inline constexpr uint32_t LDP_U = 0xA9400000u;    // load pair, unsigned offset (0xA8C0... is post-index)
 inline constexpr uint32_t BLR = 0xD63F0000u;      // branch with link to reg
 inline constexpr uint32_t CBNZ = 0x35000000u;     // compare and branch nonzero
 

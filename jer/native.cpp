@@ -920,9 +920,9 @@ void a64_mov64(a64::Code& e, uint8_t rd, uint64_t v) {
         if (part) e.emit(a64::movk(rd, part, lane));
     }
 }
-// slot i -> x0
-void a64_load_slot(a64::Code& e, uint8_t i) {
-    e.emit(a64::ldr_u(0, A64_CTX, kRegOff + i * 8));
+// slot i -> xN (caller chooses the scratch so two operands can coexist).
+void a64_load_slot(a64::Code& e, uint8_t i, uint8_t dst = 0) {
+    e.emit(a64::ldr_u(dst, A64_CTX, kRegOff + i * 8));
 }
 // x0 -> slot i
 void a64_store_slot(a64::Code& e, uint8_t i) {
@@ -972,7 +972,7 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
                     if (in.opcode == IR_ADD) e.emit(a64::addi(0, 0, imm));
                     else e.emit(a64::subi(0, 0, imm));
                 } else {
-                    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2))); // x1 = src2
+                    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1); // x1 = src2
                     if (in.opcode == IR_ADD) e.emit(a64::addreg(0, 0, 1));
                     else e.emit(a64::subreg(0, 0, 1));
                 }
