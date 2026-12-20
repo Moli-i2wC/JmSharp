@@ -1,5 +1,6 @@
 #include "jer/native.h"
 #include "jer/runtime.h"
+#include "jer/aarch64.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -870,8 +871,140 @@ std::unique_ptr<NativeFunction> Translator::translate(const LoadedMsrt& m,
         if (!supports_opcode(in.opcode)) return nullptr;
     // 3.4 / 2.7 rule 4: the choice is a STATIC rule of the platform
     // descriptor, never a runtime counter or a profile.
+    if (p_.aarch64) return translate_arm64(m, func_index, is_entry);
     return p_.gpr_resident ? translate_gpr(m, func_index, is_entry)
                            : translate_frame(m, func_index, is_entry);
+}
+
+// ---------------------------------------------------------------------------
+// P2 phase 2: AArch64 (AAPCS64) frame-resident backend, minimal subset.
+// Every JMS slot lives in ctx->regs at [x19+kRegOff+i*8]. x19 holds the
+// JmsContext* for the whole function. Only instructions with a proven-simple
+// lowering are emitted; anything else returns nullptr so the function stays
+// TRACK_UNRESOLVED (the template stub is the correctness oracle). This is a
+// deterministic subset, NOT a profile-driven JIT (INV-1).
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr int32_t a64ResultOff = static_cast<int32_t>(offsetof(NativeContext, result));
+constexpr int32_t a64ErrorOff  = static_cast<int32_t>(offsetof(NativeContext, error));
+constexpr int32_t a64SelfOff   = static_cast<int32_t>(offsetof(NativeContext, service_self));
+constexpr int32_t a64StepOff   = static_cast<int32_t>(offsetof(NativeContext, service_step));
+
+// x19 = ctx (callee-saved), x20 = frame base (kept for ABI parity),
+// x0/x1/x2/x3 = service args / scratch. AAPCS64 requires 16-byte SP
+// alignment at public interfaces and callee-saved x19/x20/x29/x30 preserved.
+constexpr uint8_t A64_CTX = 19, A64_FRAME = 20;
+
+void a64_prologue(a64::Code& e) {
+    e.emit(a64::subi(31, 31, 32));                    // sub sp,sp,#32
+    e.emit(a64::stp_u(29, 30, 31, 16));               // stp x29,x30,[sp,#16]
+    e.emit(a64::stp_u(A64_CTX, A64_FRAME, 31, 0));    // stp x19,x20,[sp]
+    e.emit(a64::addreg(A64_CTX, 0, 0));               // mov x19,x0 (ctx)
+    e.emit(a64::addreg(A64_FRAME, 1, 1));             // mov x20,x1 (frame)
+}
+void a64_epilogue(a64::Code& e) {
+    e.emit(a64::ldp_u(A64_CTX, A64_FRAME, 31, 0));    // ldp x19,x20,[sp]
+    e.emit(a64::ldp_u(29, 30, 31, 16));               // ldp x29,x30,[sp,#16]
+    e.emit(a64::addi(31, 31, 32));                    // add sp,sp,#32
+    e.emit(a64::RET);
+}
+// Load a 64-bit immediate with MOVZ/MOVK (4 x 16-bit lanes).
+void a64_mov64(a64::Code& e, uint8_t rd, uint64_t v) {
+    int lane = 0;
+    while (lane < 4 && ((v >> (lane * 16)) & 0xFFFF) == 0) ++lane;
+    if (lane == 4) { e.emit(a64::movz(rd, 0, 0)); return; }
+    e.emit(a64::movz(rd, static_cast<uint16_t>(v >> (lane * 16)), lane));
+    for (++lane; lane < 4; ++lane) {
+        const uint16_t part = static_cast<uint16_t>(v >> (lane * 16));
+        if (part) e.emit(a64::movk(rd, part, lane));
+    }
+}
+// slot i -> x0
+void a64_load_slot(a64::Code& e, uint8_t i) {
+    e.emit(a64::ldr_u(0, A64_CTX, kRegOff + i * 8));
+}
+// x0 -> slot i
+void a64_store_slot(a64::Code& e, uint8_t i) {
+    e.emit(a64::str_u(0, A64_CTX, kRegOff + i * 8));
+}
+
+} // namespace
+
+std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
+                                                            uint32_t func_index,
+                                                            bool is_entry) const {
+    (void)is_entry;   // minimal subset emits the same AAPCS64 prologue for all
+    const LoadedFunction& fn = m.functions[func_index];
+    // Whitelist: emit only ops whose semantics are fully covered below.
+    for (const auto& in : fn.insts) {
+        switch (in.opcode) {
+            case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
+            case IR_ADD: case IR_SUB: case IR_RET: case IR_RET_VOID:
+                break;
+            default:
+                return nullptr;   // stay TRACK_UNRESOLVED, template handles it
+        }
+    }
+
+    a64::Code e;
+    a64_prologue(e);
+    for (const auto& in : fn.insts) {
+        const uint8_t d = static_cast<uint8_t>(reg_index(in.dst));
+        const uint8_t s1 = static_cast<uint8_t>(reg_index(in.src1));
+        switch (in.opcode) {
+            case IR_NOP:
+                e.emit(a64::NOP);
+                break;
+            case IR_MOV_IMM: case IR_MOV_IMM64:
+                a64_mov64(e, 0, static_cast<uint64_t>(in.imm));
+                a64_store_slot(e, d);
+                break;
+            case IR_MOV_REG:
+                if (d == s1) break;   // peephole no-op marker
+                a64_load_slot(e, s1);
+                a64_store_slot(e, d);
+                break;
+            case IR_ADD: case IR_SUB: {
+                a64_load_slot(e, s1);                       // x0 = src1
+                if (in.flags) {                             // folded constant
+                    const uint16_t imm = static_cast<uint16_t>(in.imm);
+                    if (in.opcode == IR_ADD) e.emit(a64::addi(0, 0, imm));
+                    else e.emit(a64::subi(0, 0, imm));
+                } else {
+                    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2))); // x1 = src2
+                    if (in.opcode == IR_ADD) e.emit(a64::addreg(0, 0, 1));
+                    else e.emit(a64::subreg(0, 0, 1));
+                }
+                a64_store_slot(e, d);
+                break;
+            }
+            case IR_RET:
+                a64_load_slot(e, s1);                       // x0 = result
+                e.emit(a64::str_u(0, A64_CTX, a64ResultOff)); // ctx->result
+                a64_epilogue(e);
+                break;
+            case IR_RET_VOID:
+                e.emit(a64::movz(0, 0, 0));
+                e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
+                a64_epilogue(e);
+                break;
+            default:
+                return nullptr;   // unreachable: whitelist above
+        }
+    }
+    // Implicit fall-through return (0), same as the x86 backend.
+    e.emit(a64::movz(0, 0, 0));
+    e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
+    a64_epilogue(e);
+
+    auto nf = std::make_unique<NativeFunction>();
+    nf->func_index = func_index;
+    nf->code = e.bytes();
+    nf->frame_slots = std::max<uint32_t>(fn.spill_count, 1);
+    nf->frame_size = nf->frame_slots * SLOT_BYTES;
+    nf->hash = native_code_hash(nf->code);
+    return nf;
 }
 
 // Conservative emission strategy: every JMS slot is lowered to the frame-slot

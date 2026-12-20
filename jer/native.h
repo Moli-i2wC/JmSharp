@@ -135,7 +135,9 @@ public:
     // revision, so a toolchain upgrade cannot reuse stale machine code.
     // r29: inline LOAD/STORE guard against demoted (FLASH, data==nullptr) blocks.
     // r30: div32 quotient lands inline (one fewer branch in the hot loop).
-    static const char* revision() { return "r30"; }
+    // r31: AArch64 minimal backend (separate fingerprint 'A64_', does not
+    //      affect x86-64 emitted bytes but shares the revision namespace).
+    static const char* revision() { return "r31"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never
@@ -146,6 +148,12 @@ private:
                                                   uint32_t func_index,
                                                   bool is_entry) const;
     std::unique_ptr<NativeFunction> translate_frame(const LoadedMsrt& m,
+                                                    uint32_t func_index,
+                                                    bool is_entry) const;
+    // P2 phase 2: AArch64 fixed-width backend, frame-resident slots, minimal
+    // deterministic subset. Returns nullptr for anything it cannot emit so
+    // the caller keeps the explicit TRACK_UNRESOLVED contract.
+    std::unique_ptr<NativeFunction> translate_arm64(const LoadedMsrt& m,
                                                     uint32_t func_index,
                                                     bool is_entry) const;
     PlatformDesc p_;

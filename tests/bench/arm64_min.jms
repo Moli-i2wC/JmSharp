@@ -1,0 +1,9 @@
+// EXPECT 42
+// P2 phase 2: ARM64 minimal-subset program. Uses only MOV_IMM/ADD/RET, all
+// covered by translate_arm64, so JMS_ARM64_EMITTER=1 can produce native code.
+// The x86 backends and the template stub must agree with the AArch64 backend.
+int main() {
+    int a = 10;
+    int b = 32;
+    return a + b;
+}

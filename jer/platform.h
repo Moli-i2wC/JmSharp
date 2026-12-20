@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace jms {
@@ -38,6 +39,7 @@ struct PlatformDesc {
     uint8_t calling_convention = CC_WIN64;
     bool    can_promote_slot = false;
     bool    gpr_resident = false;            // 3.4 static rule: keep C slots in GPRs
+    bool    aarch64 = false;                 // AArch64 fixed-width backend (vs x86-64)
     bool    has_emitter = false;             // backend has an instruction selector
     std::array<uint8_t, 16> platform_fp{};   // appendix B.3
     const char* name = "x86-64";
@@ -100,11 +102,16 @@ inline const PlatformDesc& arm64_desc() {
         p.calling_convention = CC_SYSV;
         p.can_promote_slot = false;
         p.gpr_resident = false;
-        p.has_emitter = false;
+        p.aarch64 = true;
+        // P2 phase 2: the ARM64 backend starts as an explicit refusal (INV-1
+        // contract). JMS_ARM64_EMITTER=1 opts into the minimal deterministic
+        // subset so native==template can be A/B-tested on real ARM64 runners
+        // without changing the default refusal behaviour.
+        p.has_emitter = std::getenv("JMS_ARM64_EMITTER") != nullptr;
         const uint8_t fp[16] = { 'A','6','4','_', 0,0,0,TRANSLATOR_REV,
                                  0,0, 1,8, 0,0,0,0 };
         for (size_t i = 0; i < 16; ++i) p.platform_fp[i] = fp[i];
-        p.name = "arm64 (no emitter yet)";
+        p.name = p.has_emitter ? "arm64 (minimal emitter)" : "arm64 (no emitter yet)";
         return p;
     }();
     return d;

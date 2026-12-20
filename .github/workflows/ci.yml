@@ -113,6 +113,18 @@ jobs:
         run: |
           ./build/jms run build/core_calls.msrt --engine=template --platform=arm64 | grep 'result = 120'
 
+      # P2 phase 2: minimal AArch64 emitter. The default path above still
+      # verifies explicit refusal; here we opt in and require native == template.
+      - name: ARM64 minimal emitter native == template
+        run: |
+          ./build/jms build tests/bench/arm64_min.jms build/arm64_min.msrt >/dev/null
+          T=$(./build/jms run build/arm64_min.msrt --platform=arm64 --engine=template | grep 'result =')
+          N=$(JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_min.msrt --platform=arm64 --engine=native | grep 'result =')
+          echo "template: $T"
+          echo "native:   $N"
+          test "$T" = "$N"
+          echo "$T" | grep -q 'result = 42'
+
   macos-arm64:
     name: macOS arm64 - template stub + explicit emitter refusal
     runs-on: macos-latest            # Apple Silicon (arm64)
@@ -155,6 +167,18 @@ jobs:
       - name: Template stub executes correctly
         run: |
           ./build/jms run build/core_calls.msrt --engine=template | grep 'result = 120'
+
+      # P2 phase 2: native AArch64 code runs on Apple Silicon; compare with
+      # the template oracle on the same minimal-subset program.
+      - name: ARM64 minimal emitter native == template
+        run: |
+          ./build/jms build tests/bench/arm64_min.jms build/arm64_min.msrt >/dev/null
+          T=$(./build/jms run build/arm64_min.msrt --engine=template | grep 'result =')
+          N=$(JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_min.msrt --engine=native | grep 'result =')
+          echo "template: $T"
+          echo "native:   $N"
+          test "$T" = "$N"
+          echo "$T" | grep -q 'result = 42'
 
   windows-msvc:
     name: Windows - MSVC 2026 CMake path

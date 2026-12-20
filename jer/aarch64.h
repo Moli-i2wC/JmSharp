@@ -42,6 +42,10 @@ inline constexpr uint32_t RET = 0xD65F03C0u;
 inline constexpr uint32_t NOP = 0xD503201Fu;
 inline constexpr uint32_t STP_PRE = 0xA9BF0000u;  // store pair, pre-index
 inline constexpr uint32_t LDP_POST = 0xA8C10000u; // load pair, post-index
+inline constexpr uint32_t STP_U = 0xA9000000u;    // store pair, unsigned offset
+inline constexpr uint32_t LDP_U = 0xA8400000u;    // load pair, unsigned offset
+inline constexpr uint32_t BLR = 0xD63F0000u;      // branch with link to reg
+inline constexpr uint32_t CBNZ = 0x35000000u;     // compare and branch nonzero
 
 inline uint32_t movz(uint8_t rd, uint16_t imm, uint8_t hw = 0, bool x = true) {
     return (x ? MOVZ_X : MOVZ_W) | (uint32_t(hw & 3) << 21) |
@@ -101,6 +105,25 @@ inline uint32_t bl_imm(int32_t words) {
 inline uint32_t b_cond(uint8_t cond, int32_t words) {
     return B_COND | ((static_cast<uint32_t>(words) & 0x7FFFFu) << 5) |
            (cond & 15);
+}
+// STP/LDP pair, unsigned offset scaled by 8 (imm7 in [-64,63]).
+inline uint32_t stp_u(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t byte_off,
+                      bool x = true) {
+    const uint32_t imm7 = static_cast<uint32_t>(byte_off / 8) & 0x7Fu;
+    return (x ? STP_U : (STP_U & ~0x80000000u)) | (imm7 << 15) |
+           (uint32_t(rt2 & 31) << 10) | (uint32_t(rn & 31) << 5) | (rt1 & 31);
+}
+inline uint32_t ldp_u(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t byte_off,
+                      bool x = true) {
+    const uint32_t imm7 = static_cast<uint32_t>(byte_off / 8) & 0x7Fu;
+    return (x ? LDP_U : (LDP_U & ~0x80000000u)) | (imm7 << 15) |
+           (uint32_t(rt2 & 31) << 10) | (uint32_t(rn & 31) << 5) | (rt1 & 31);
+}
+inline uint32_t blr(uint8_t rn) { return BLR | (uint32_t(rn & 31) << 5); }
+// cbnz Rt, +words (64-bit when x=true).
+inline uint32_t cbnz(uint8_t rt, int32_t words, bool x = true) {
+    return (x ? CBNZ : (CBNZ & ~0x80000000u)) |
+           ((static_cast<uint32_t>(words) & 0x7FFFFu) << 5) | (rt & 31);
 }
 
 // Minimal code buffer: fixed-width words with slot-based PC-relative patching.
