@@ -20,7 +20,7 @@ JOBS=${JOBS:-8}
 SRCS=(
   jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp jdk/bundle.cpp
   common/classfile.cpp jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp
-  jer/archive.cpp jer/disasm.cpp jdk/superalloc.cpp jdk/recur_opt.cpp jdk/stack_array.cpp jdk/range_opt.cpp jdk/strength_opt.cpp cli/main.cpp
+  jer/archive.cpp jer/disasm.cpp jdk/superalloc.cpp jdk/recur_opt.cpp jdk/stack_array.cpp jdk/range_opt.cpp cli/main.cpp
 )
 OBJDIR=$(mktemp -d)
 trap 'rm -rf "$OBJDIR"' EXIT

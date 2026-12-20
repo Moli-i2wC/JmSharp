@@ -2,7 +2,6 @@
 #include "jdk/recur_opt.h"
 #include "jdk/stack_array.h"
 #include "jdk/range_opt.h"
-#include "jdk/strength_opt.h"
 #include "jdk/jms_lang.h"
 
 #include "jdk/diag.h"
@@ -4777,14 +4776,6 @@ private:
         // Enables the backend's unsigned Mersenne fold (drops the signed
         // input handling). Conservative fixed-point; flag 0x40.
         mark_nonnegative_mod(fn.insts);
-
-        // ---- Strength reduction: i/C -> incremental quotient -----------
-        // A step-1 induction variable divided by a loop-invariant constant
-        // is rewritten to a branch-free SETcc-carry counter, removing the
-        // 3-cycle imul dependency chain from the inner loop (arith kernel).
-        // Must run AFTER label fixups (absolute jump targets are relocated)
-        // and BEFORE superalloc (new slots get coloured together).
-        (void)strength_reduce_div(fn.insts);
 
         // ---- SuperAllocator: CFG-based frame slot colouring -------------
         // Values live at the same time never share a slot; wide/live-heavy
