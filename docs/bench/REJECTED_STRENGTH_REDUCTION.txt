@@ -1,0 +1,38 @@
+REJECTED EXPERIMENT — compile-time strength reduction for `i / C` (2026-12-20)
+Commit 26fbce8 applied, then REVERTED by 8dbdfdd. Do NOT retry.
+
+Hypothesis: arith's inner loop `acc += i*3 - i/7` pays a 3-cycle imul magic
+division every iteration. Replace it with an incremental quotient counter:
+  q = floor(i/7), r = i%7, seeded once before the loop
+  each iteration: r++; carry = (r==7); q += carry; r &= (carry-1)
+Branch-free (IR_ICMP SETcc), all slots REG_ARITH so they stay GPR-resident.
+
+Implementation (jdk/strength_opt.cpp, IR pass before superalloc):
+- strict pattern: single backward JUMP, step-1 induction var initialised to a
+  non-negative constant, exactly one immediate DIV, 3 free slots.
+- emitted: MOV_REG(idiv,q) + ADD/ICMP/ADD/SUB/AND before the back edge;
+  absolute jump targets relocated.
+- Correctness: result 55021 in BOTH engines; 95 examples + 108 guards passed
+  (peephole guard isolated with JMS_NO_STRENGTH_OPT=1).
+
+RESULT: MASSIVE REGRESSION. Same-runner 10-round benchmark (run 50594520411):
+  arith  38.1% median (JMS 3.179ms)   vs  71.8% median before (JMS 1.548ms)
+  branch 107.2%, sparse 105.8%, calls 316% (unchanged)
+JMS arith got ~2x SLOWER.
+
+Root cause: the carry counter forms a longer DEPENDENCY CHAIN than the magic
+multiply it replaced:
+  r++ -> cmp -> sete -> movzx -> (q+=carry, carry-=1) -> r&=carry -> next r++
+Every step depends on the previous; ~6 serial 1-cycle ops. The magic path is
+  imul(3cyc) -> shr -> add -> sar, where the induction var i advances
+INDEPENDENTLY in parallel (no serial dependency on the quotient). Fewer
+"cycles per op" lost to a longer critical path. This echoes the earlier
+Mersenne-vs-magic finding: fewer instructions != faster; dependency depth wins.
+
+Conclusion: for a step-1 induction division, the magic multiply is already
+near-optimal. In particular the unconditional `jmp done` removed in r32 was
+free (100% predicted); the multiplication itself is NOT the removable cost —
+it is overlapped with the independent loop counter update. Reverted cleanly.
+
+Method takeaway: any future arith optimisation must be validated on the
+critical PATH, not instruction count; and via same-runner A/B (10 rounds).
