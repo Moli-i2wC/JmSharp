@@ -2228,7 +2228,9 @@ Interpreter::StepOutcome Interpreter::step_once() {
                     fk(EK_POOL, "pool allocation size out of range: " +
                                    std::to_string(bytes));
                 slot_ref(f, in.dst) = pool_.alloc_typed(
-                    htype ? htype : HT_RAW, 0, static_cast<uint32_t>(bytes),
+                    htype ? static_cast<uint8_t>(htype)
+                          : static_cast<uint8_t>(HT_RAW),
+                    0, static_cast<uint32_t>(bytes),
                     form != 0, static_cast<uint32_t>(frames_size()));
                 break;
             }

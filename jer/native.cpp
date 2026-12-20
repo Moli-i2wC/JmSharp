@@ -1600,7 +1600,7 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
         // changing, so the translated pc still advances to the next IR inst.
         const bool force_service =
             in.opcode == IR_TEST ||
-            (in.opcode == IR_SHL || in.opcode == IR_SHR) && in.flags == 0 ||
+            ((in.opcode == IR_SHL || in.opcode == IR_SHR) && in.flags == 0) ||
             in.opcode == IR_SHORT_CIRCUIT_VAR;
         // Single-effect opcodes: their service handler reads/writes only the
         // slots the instruction names, so a narrow sync is enough.
@@ -1799,7 +1799,6 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     // Success: rax holds the value -> store to the destination
                     // slot. The service path below does the same via ctx->regs.
                     gpr_store(e, p_, in.dst, 10);  // value in r10 -> dst (RAX preserved!)
-                    const size_t j_done = e.here();
                     e.b(0xE9); const size_t j_done_rel = e.here(); e.i32(0);
                     // Slow path: the ordinary service call reports the error.
                     const size_t slow = e.here();
@@ -1835,7 +1834,6 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 }
                 if (can_inline) {
                     auto fails = emit_inline_store(e, hm.phys, in.imm, off_reg, vm.phys);
-                    const size_t j_done = e.here();
                     e.b(0xE9); const size_t j_done_rel = e.here(); e.i32(0);
                     const size_t slow = e.here();
                     for (size_t at : fails)

@@ -50,6 +50,11 @@ struct Val {
     int reg = 0;
     JType type = JType::Error;
     std::string cls;      // record class, when type is an object handle
+    // Two-arg form covers the pervasive `return {reg, type}` sites; without
+    // it each one trips -Wmissing-field-initializers for `cls`.
+    Val() = default;
+    Val(int r, JType t) : reg(r), type(t) {}
+    Val(int r, JType t, std::string c) : reg(r), type(t), cls(std::move(c)) {}
 };
 // A local lives either in a REGISTER SLOT (the variable holder: slots handed
 // out from the top of the register file) or, when that window is exhausted, in
@@ -274,7 +279,7 @@ private:
         sig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
         sigs_[name] = sig;
         subst_[name] = bind;
-        extra_.push_back(Extra{&tf, name, jt.name});
+        extra_.push_back(Extra{&tf, name, jt.name, {}, false});
         return name;
     }
 
@@ -433,7 +438,7 @@ private:
         sig.index = idx;
         sigs_[name] = sig;          // visible to a recursive instantiation
         subst_[name] = bind;
-        extra_.push_back(Extra{&tf, name, std::string()});
+        extra_.push_back(Extra{&tf, name, std::string(), {}, false});
         // Remember the binding: a linker receiving this module can skip this
         // instance and only monomorphise the bindings it has not seen.
         TemplateInstance rec;
@@ -835,7 +840,7 @@ private:
                 for (const auto& p : meth.params) sig.params.push_back(p.type);
                 sig.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
                 sigs_[c.name + "$" + meth.name] = sig;
-                extra_.push_back(Extra{&meth, c.name + "$" + meth.name, c.name});
+                extra_.push_back(Extra{&meth, c.name + "$" + meth.name, c.name, {}, false});
             }
         }
         build_change_functions();
@@ -2539,7 +2544,6 @@ private:
             // Default target of the slot: the `@Lchange` implementation when
             // there is one, otherwise `none` so `run_change()` lands on the
             // root's own body.
-            uint32_t default_idx = none_idx;
             std::string default_name = none_name;
 
             // Install the `$none` stub first: a later @Lchange registration
@@ -2822,7 +2826,7 @@ private:
         for (const auto& p : f->params) sg.params.push_back(p.type);
         sg.index = static_cast<uint32_t>(m_.funcs.size() + extra_.size());
         sigs_[name] = sg;
-        extra_.push_back(Extra{f.get(), name, std::string()});
+        extra_.push_back(Extra{f.get(), name, std::string(), {}, false});
         lam_store_.push_back(std::move(f));
         return name;
     }
