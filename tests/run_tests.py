@@ -1109,7 +1109,12 @@ def run_code_size_check():
         "    return acc % 65536;\n"
         "}\n", encoding="utf-8")
     img = BUILD / "_peep.msrt"
-    invoke(["-build", str(src), str(img)])
+    # Isolate the peephole contract: strength reduction intentionally inserts
+    # MOV_REG + carry instructions for `i/7`, which would trip the "no MOV_REG"
+    # and "<=12 IR" assertions without being a peephole regression.
+    peep_env = dict(os.environ)
+    peep_env["JMS_NO_STRENGTH_OPT"] = "1"
+    invoke(["-build", str(src), str(img)], env=peep_env)
     d = invoke(["dump", str(img)]).stdout
     # Two constant initialisations (`int i = 0`, `int acc = 0`) must land
     # STRAIGHT in the variable slots: no temporary, therefore no MOV_REG in

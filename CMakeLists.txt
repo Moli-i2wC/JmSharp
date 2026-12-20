@@ -32,6 +32,7 @@ add_library(jms_jdk STATIC
     jdk/recur_opt.cpp
     jdk/stack_array.cpp
     jdk/range_opt.cpp
+    jdk/strength_opt.cpp
     jdk/bundle.cpp)
 target_link_libraries(jms_jdk PUBLIC jms_core jms_common)
 
