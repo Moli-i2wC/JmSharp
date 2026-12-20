@@ -34,9 +34,12 @@ if not probe.exists():
             "common/classfile.cpp", "jer/runtime.cpp", "jer/ffi.cpp",
             "jer/native.cpp", "jer/filesys.cpp", "jer/archive.cpp",
             "jer/disasm.cpp"]
-    libffi = (str(root / "third_party" / "mingw64" / "lib" / "libffi.dll.a")
-              if (root / "third_party" / "mingw64" / "lib" / "libffi.dll.a").exists()
-              else None)
+    # The bundled libffi.dll.a is a WINDOWS import library: linking it on
+    # Linux produces "dangerous relocation: R_AMD64_IMAGEBASE". Only use it
+    # on Windows; POSIX goes through pkg-config below.
+    mingw_libffi = root / "third_party" / "mingw64" / "lib" / "libffi.dll.a"
+    libffi = (str(mingw_libffi)
+              if sys.platform == "win32" and mingw_libffi.exists() else None)
     cmd = [cc, "-std=c++17", "-O2"] + inc + srcs + ["-o", str(probe)]
     if libffi:
         cmd.append(libffi)
