@@ -2128,6 +2128,40 @@ def run_disk_flash_check():
     return 1
 
 
+def run_arm64_emu_check():
+    """P2: execute the emitted AArch64 bytes locally via Unicorn/capstone.
+
+    Verifies both the inline subset (result=42) and the service-call path
+    (DIV/MOD via AAPCS64 stub, result=95) without an ARM64 host. If the
+    optional Python deps are missing, report a skip rather than failing.
+    """
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "arm64 emu")
+        return 0
+    checks = [
+        ("tests/bench/arm64_min.jms", "arm64_emu_check.py", "arm64_min.msrt"),
+        ("tests/bench/arm64_service.jms", "arm64_service_emu_check.py", "arm64_service.msrt"),
+    ]
+    n = 0
+    for src, script, img in checks:
+        s = ROOT / src
+        out = BUILD / img
+        b = invoke(["build", str(s), str(out)], expect_ok=False)
+        if b.returncode != 0:
+            raise AssertionError("arm64 emu build failed: %s\n%s" % (src, b.stderr[-200:]))
+        r = subprocess.run([sys.executable, str(ROOT / "tests" / "bench" / script),
+                            str(BIN), str(out)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AssertionError("arm64 emu check failed: %s\n%s%s"
+                                 % (script, r.stdout, r.stderr[-300:]))
+        n += 1
+    print("  %-24s OK  (inline + service-call, Unicorn)" % "arm64 emu")
+    return n
+
+
 def invoke(args, expect_ok=True, stdin=None, env=None):
     e = None
     if env:
@@ -2265,7 +2299,8 @@ def main():
                + run_inline_store_check()
                + run_stack_array_check()
                + run_cold_access_check()
-               + run_disk_flash_check())
+               + run_disk_flash_check()
+               + run_arm64_emu_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 
