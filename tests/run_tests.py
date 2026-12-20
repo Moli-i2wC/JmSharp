@@ -2142,23 +2142,28 @@ def run_arm64_emu_check():
         print("  %-24s SKIP (pip install capstone unicorn)" % "arm64 emu")
         return 0
     checks = [
-        ("tests/bench/arm64_min.jms", "arm64_emu_check.py", "arm64_min.msrt"),
-        ("tests/bench/arm64_service.jms", "arm64_service_emu_check.py", "arm64_service.msrt"),
+        ("tests/bench/arm64_min.jms", "arm64_emu_check.py", "arm64_min.msrt", None),
+        ("tests/bench/arm64_service.jms", "arm64_service_emu_check.py", "arm64_service.msrt", None),
+        # Phase 4: while-loop control flow (ICMP + BRANCH_FALSE + JUMP).
+        ("tests/bench/arm64_loop.jms", "arm64_emu_check.py", "arm64_loop.msrt", "55"),
     ]
     n = 0
-    for src, script, img in checks:
+    for src, script, img, expected in checks:
         s = ROOT / src
         out = BUILD / img
         b = invoke(["build", str(s), str(out)], expect_ok=False)
         if b.returncode != 0:
             raise AssertionError("arm64 emu build failed: %s\n%s" % (src, b.stderr[-200:]))
-        r = subprocess.run([sys.executable, str(ROOT / "tests" / "bench" / script),
-                            str(BIN), str(out)], capture_output=True, text=True)
+        cmd = [sys.executable, str(ROOT / "tests" / "bench" / script),
+               str(BIN), str(out)]
+        if expected is not None:
+            cmd.append(expected)
+        r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             raise AssertionError("arm64 emu check failed: %s\n%s%s"
                                  % (script, r.stdout, r.stderr[-300:]))
         n += 1
-    print("  %-24s OK  (inline + service-call, Unicorn)" % "arm64 emu")
+    print("  %-24s OK  (inline + service-call + loop, Unicorn)" % "arm64 emu")
     return n
 
 

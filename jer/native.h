@@ -139,7 +139,9 @@ public:
     //      affect x86-64 emitted bytes but shares the revision namespace).
     // r32: div32 emits NO unreachable IDIV/service cold blocks (break past
     //      them); arith hot loop drops from 3 to 2 branches, 648 -> 438 bytes.
-    static const char* revision() { return "r32"; }
+    // r33: ARM64 phase 4 — inline ICMP (CMP+CSET) and local control flow
+    //      (CBZ/CBNZ + B with PC-relative patch). x86 bytes unchanged.
+    static const char* revision() { return "r33"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never

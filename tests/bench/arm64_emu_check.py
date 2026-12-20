@@ -67,7 +67,9 @@ except Exception as e:
     print(json.dumps({"suite": "arm64-emu", "error": str(e)}))
     sys.exit(1)
 
+expected = int(sys.argv[3]) if len(sys.argv) > 3 else 42
 print(json.dumps({"suite": "arm64-emu", "code_bytes": len(code),
                   "instructions": len(list(md.disasm(code, 0))),
-                  "result": result, "ok": result == 42}))
-sys.exit(0 if result == 42 else 1)
+                  "result": result, "expected": expected,
+                  "ok": result == expected}))
+sys.exit(0 if result == expected else 1)

@@ -956,15 +956,25 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
     const LoadedFunction& fn = m.functions[func_index];
     // Whitelist: ALU ops emitted inline, plus any op whose effect lives in
     // the service layer (pool / logic stack / DIV / MOD / LOAD / STORE ...).
-    // Control flow (branch/call) is NOT emitted yet -- stays TRACK_UNRESOLVED.
+    // Phase 4 adds local control flow (JUMP / BRANCH_*); CALL/DISPATCH still
+    // stay TRACK_UNRESOLVED.
     auto inline_op = [](uint8_t op) {
         switch (op) {
             case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
             case IR_ADD: case IR_SUB: case IR_MUL: case IR_RET: case IR_RET_VOID:
+            case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
+            case IR_ICMP:
                 return true;
             default: return false;
         }
     };
+    // Validate jump targets up front (absolute IR indices).
+    for (const auto& in : fn.insts) {
+        if ((in.opcode == IR_JUMP || in.opcode == IR_BRANCH_TRUE ||
+             in.opcode == IR_BRANCH_FALSE) &&
+            (in.imm < 0 || static_cast<size_t>(in.imm) > fn.insts.size()))
+            return nullptr;
+    }
     for (const auto& in : fn.insts) {
         if (!inline_op(in.opcode) && !needs_service(in.opcode))
             return nullptr;   // control flow / unsupported -- template handles it
@@ -975,7 +985,13 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
     a64::Code e;
     a64_prologue(e);
     std::vector<size_t> error_fixups;
+    // Phase 4: map each IR pc to the word index of its first emitted insn,
+    // and collect branch slots to patch once all targets are known.
+    std::vector<size_t> ir_word(fn.insts.size() + 1, 0);
+    struct A64BranchFix { size_t slot; int64_t target_pc; bool is_b; };
+    std::vector<A64BranchFix> branch_fixups;
     for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
+        ir_word[pc] = e.here();
         const IRInst& in = fn.insts[pc];
         const uint8_t d = static_cast<uint8_t>(reg_index(in.dst));
         const uint8_t s1 = static_cast<uint8_t>(reg_index(in.src1));
@@ -1021,6 +1037,41 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
                 e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
                 a64_epilogue(e);
                 break;
+            case IR_ICMP: {
+                // JMS cmp_flag: 0== 1!= 2< 3<= 4> 5>=  -> A64 cond
+                static const uint8_t kCond[6] = { 0, 1, 11, 13, 12, 10 };
+                const uint8_t rel = in.flags & 0x07;
+                const uint8_t cond = rel < 6 ? kCond[rel] : 0;
+                a64_load_slot(e, s1);                       // x0 = lhs
+                if (in.flags & 0x08) {
+                    // cmp x0, #imm (single CMP immediate, then CSET)
+                    e.emit(a64::cmpi(0, static_cast<uint16_t>(in.imm)));
+                } else {
+                    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1);
+                    e.emit(a64::cmp_reg(0, 1));
+                }
+                e.emit(a64::cset(0, cond));                 // w0 = 0/1
+                a64_store_slot(e, d);
+                break;
+            }
+            case IR_JUMP: {
+                const size_t slot = e.here();
+                e.emit(a64::b_imm(0));              // patched below
+                branch_fixups.push_back({slot, in.imm, true});
+                break;
+            }
+            case IR_BRANCH_TRUE: case IR_BRANCH_FALSE: {
+                // The condition slot holds a 0/1 bool (IR_ICMP SETcc, or a
+                // service-written bool). Load it into w0 and use CBZ/CBNZ.
+                a64_load_slot(e, s1);               // x0 = cond (0/1)
+                const size_t slot = e.here();
+                const bool nz = (in.opcode == IR_BRANCH_TRUE);
+                // CBZ/CBNZ operate on Wt when x=false; the bool is a byte
+                // widened to 64-bit, low 32 bits are enough for 0/1.
+                e.emit(nz ? a64::cbnz(0, 0, false) : a64::cbz(0, 0, false));
+                branch_fixups.push_back({slot, in.imm, false});
+                break;
+            }
             default: {
                 // Any remaining op is a service-layer effect. Frame-resident
                 // slots already live in ctx->regs, so the service sees and
@@ -1030,10 +1081,20 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
             }
         }
     }
-    // Implicit fall-through return (0), same as the x86 backend.
+    // Phase 4: patch local branches. ir_word[size()] is the fall-through
+    // (implicit return) word index; targets are absolute IR indices.
+    ir_word[fn.insts.size()] = e.here();
     e.emit(a64::movz(0, 0, 0));
     e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
     a64_epilogue(e);
+    for (const auto& fx : branch_fixups) {
+        const size_t target = (fx.target_pc >= 0 &&
+                               static_cast<size_t>(fx.target_pc) <= fn.insts.size())
+                            ? ir_word[static_cast<size_t>(fx.target_pc)]
+                            : ir_word[fn.insts.size()];
+        if (fx.is_b) e.patch_branch(fx.slot, target, a64::B_IMM);
+        else e.patch_cbz(fx.slot, target);
+    }
     // Cold error block: service returned non-zero -> ctx->error = code,
     // result 0, then the same epilogue. All cbnz fixups land here.
     {

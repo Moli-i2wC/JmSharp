@@ -26,6 +26,8 @@ inline constexpr uint32_t ADDI_X = 0x91000000u;
 inline constexpr uint32_t SUBI_W = 0x11000000u;
 inline constexpr uint32_t SUBI_X = 0xD1000000u;
 inline constexpr uint32_t CMPI_X = 0xF1000000u;  // SUBS (CMP); 0xB100... is CMN
+inline constexpr uint32_t CMP_REG = 0xEB000000u; // SUBS XZR,Xn,Xm
+inline constexpr uint32_t CSINC_W = 0x1A800400u; // CSET = CSINC Wd,WZR,WZR,inv(cond)
 inline constexpr uint32_t ADDREG_W = 0x0B000000u;
 inline constexpr uint32_t ADDREG_X = 0x8B000000u;
 inline constexpr uint32_t SUBREG_W = 0x4B000000u;
@@ -128,6 +130,21 @@ inline uint32_t blr(uint8_t rn) { return BLR | (uint32_t(rn & 31) << 5); }
 inline uint32_t cbnz(uint8_t rt, int32_t words, bool x = true) {
     return (x ? CBNZ_X : CBNZ_W) |
            ((static_cast<uint32_t>(words) & 0x7FFFFu) << 5) | (rt & 31);
+}
+// cbz Rt, +words — CBNZ with bit24 cleared (0x35->0x34, 0xB5->0xB4).
+inline uint32_t cbz(uint8_t rt, int32_t words, bool x = true) {
+    return cbnz(rt, words, x) & ~(1u << 24);
+}
+// cmp Xn, Xm (SUBS XZR, Xn, Xm) — Unicorn-verified.
+inline uint32_t cmp_reg(uint8_t rn, uint8_t rm) {
+    return CMP_REG | ((uint32_t(rm & 31)) << 16) | ((uint32_t(rn & 31)) << 5) | 31;
+}
+// cset Wd, cond -> Wd = cond ? 1 : 0. ARM's CSET is CSINC with the INVERTED
+// condition (CSINC yields Rn+1 when cond true; with Rn=Rm=ZR that is 1).
+// cond codes: 0=EQ 1=NE 2=CS 3=CC 4=MI 5=PL 6=VS 7=VC 8=HI 9=LS 10=GE 11=LT 12=GT 13=LE
+inline uint32_t cset(uint8_t wd, uint8_t cond) {
+    return CSINC_W | (31u << 16) | ((uint32_t(cond ^ 1) & 15) << 12) |
+           (31u << 5) | (wd & 31);
 }
 
 // Minimal code buffer: fixed-width words with slot-based PC-relative patching.

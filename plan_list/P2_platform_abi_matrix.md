@@ -116,7 +116,18 @@
   credential manager 缓存过期、GUI 无法交互而尚未推送；MCP 通道不兼容
   SHA-256 仓库（64 位 blob SHA 解析失败）。用户回来后一次 `git push` 即可。
 
+## ARM64 阶段 4（2026-12-20，本地控制流）
+- `translate_arm64` 内联发射 `IR_ICMP`（AArch64 `CMP` + `CSET`，Unicorn 逐位
+  验证 0/1 语义）；新增 `IR_JUMP`/`BRANCH_TRUE`/`BRANCH_FALSE` 发射
+  （`B` + `CBZ`/`CBNZ`，PC-相对 word patch）。
+- 预扫描跳转目标建立 `pc -> word` 映射；循环体记录每个 IR 的首 word；
+  末尾统一 patch 所有分支。CALL/DISPATCH 仍显式拒绝。
+- 新增 `tests/bench/arm64_loop.jms`（1..10 求和=55），Unicorn 本地执行
+  result=55、capstone 无异常编码；已接入 run_tests.py guard 与 CI
+  Linux x64 emu + 两台 ARM64 真机 native==template 步骤。
+- UMP revision r32→r33（AArch64 发射字节变化）。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 阶段 1/2 全部完成并经
-真机验证；阶段 3（service call）本地已验证、待推送后云端真机确认。
-RISC-V emitter 与 ARM64 控制流子集仍是后续大工程。
+矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 阶段 1/2/3 全部完成并经
+真机验证；阶段 4（本地控制流）本地 Unicorn 已验证、待推送后云端真机确认。
+CALL/DISPATCH 与 RISC-V emitter 仍是后续大工程。

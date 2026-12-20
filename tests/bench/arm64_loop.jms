@@ -1,0 +1,12 @@
+// P2 phase 4: ARM64 local control flow. Uses MOV_IMM/ADD/ICMP/BRANCH_FALSE/
+// JUMP/RET — all covered by translate_arm64 after phase 4.
+// Sum 1..10 = 55.
+int main() {
+    int i = 1;
+    int sum = 0;
+    while (i < 11) {
+        sum = sum + i;
+        i = i + 1;
+    }
+    return sum;
+}
