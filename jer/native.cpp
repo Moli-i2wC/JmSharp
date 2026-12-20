@@ -1911,6 +1911,15 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 const bool save2 = (lv & 0x0004) != 0 && dst_slot != 2;
                 if (save0) e.b(0x50);            // push rax
                 if (save2) e.b(0x52);            // push rdx
+                const uint8_t res = in.opcode == IR_DIV ? 0 : 2;
+                const bool res_lost = (res == 0 ? save0 : save2);
+                auto landing = [&]() {            // result -> destination slot
+                    if (res_lost) gpr_mov(e, GPR_TMP1, res);
+                    if (save2) e.b(0x5A);        // pop rdx
+                    if (save0) e.b(0x58);        // pop rax
+                    gpr_store(e, p_, in.dst, res_lost ? GPR_TMP1 : res);
+                };
+                size_t j_done_fast = 0;           // div32's own fall-through exit
                 // Divisor first: it must not sit in RAX/RDX (x86 encodings 0
                 // and 2, i.e. slots 0 and 2), which CQO and IDIV own. A
                 // frame-slot operand arrives in r11 already.
@@ -2032,7 +2041,12 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                         e.seq({0x44, 0x29, 0xD8});          // sub eax, r11d
                         e.seq({0x48, 0x63, 0xC0});          // movsxd rax, eax
                     }
-                    e.b(0xE9); j_fast = e.here(); e.i32(0);
+                    // Inline the result landing here so the hot path falls
+                    // through to `jmp done` instead of taking j_fast over
+                    // the IDIV cold block. Saves one unconditional branch
+                    // per constant division (the arith dimension's inner loop).
+                    landing();
+                    e.b(0xE9); j_done_fast = e.here(); e.i32(0);
                 } else if (mersenne_ok) {
                     // x mod (2^k-1), x signed. rax = dividend.
                     // 1) sign: r11 = x>>63; rax = |x| = (x^r11)-r11
@@ -2119,14 +2133,10 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                 e.b(static_cast<uint8_t>(0xF8 | (div & 7)));
                 // Quotient (DIV) or remainder (MOD) into scratch, then restore
                 // the two slots before writing the destination (it may BE
-                // slot 0 or slot 3).
-                const uint8_t res = in.opcode == IR_DIV ? 0 : 2;
-                const bool res_lost = (res == 0 ? save0 : save2);
+                // slot 0 or slot 3). This landing is the IDIV cold path;
+                // div32 already emitted its own landing inline above.
                 const size_t res_ready = e.here();
-                if (res_lost) gpr_mov(e, GPR_TMP1, res);
-                if (save2) e.b(0x5A);            // pop rdx
-                if (save0) e.b(0x58);            // pop rax
-                gpr_store(e, p_, in.dst, res_lost ? GPR_TMP1 : res);
+                landing();
                 e.b(0xE9);                       // jmp done
                 const size_t j_done = e.here();
                 e.i32(0);
@@ -2147,8 +2157,10 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                     link(j_ovf, slow);
                 }
                 link(j_done, done);
+                if (j_done_fast) link(j_done_fast, done);
                 if (div32) {
-                    link(j_fast, res_ready);
+                    // j_fast no longer emitted: div32 falls through to its
+                    // inline landing, then j_done_fast -> done.
                 } else if (mersenne_ok) {
                     // j_hi is `jne keep` inside the mersenne sequence: target is
                     // the instruction right after this jump (the xor sign block).

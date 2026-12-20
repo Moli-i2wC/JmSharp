@@ -134,7 +134,8 @@ public:
     // Bump whenever emitted bytes change: the UMP cache key includes this
     // revision, so a toolchain upgrade cannot reuse stale machine code.
     // r29: inline LOAD/STORE guard against demoted (FLASH, data==nullptr) blocks.
-    static const char* revision() { return "r29"; }
+    // r30: div32 quotient lands inline (one fewer branch in the hot loop).
+    static const char* revision() { return "r30"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never
