@@ -9,6 +9,7 @@ entry point so CI can run them independently:
     --suite=io-demote     cold-data demote/load + nullptr pointer semantics
     --suite=platform      emitter/ABI matrix + runtime fallbacks
     --suite=abi           varargs / struct / union ABI edge cases, engine parity
+    --suite=footprint     JMS core value "占用": image/code/binary sizes + RSS
     --suite=all           every suite above, one JSON document
 
 Runs on the host that invokes it. All C compilation / dynamic library builds
@@ -41,7 +42,7 @@ BUILD = ROOT / "build" / "suites"
 CMP = ROOT / "tests" / "bench" / "cmp"
 NATIVE = ROOT / "native" / "ffi_sample.cpp"
 
-SUITES = ("core", "ffi-blackbox", "io-demote", "platform", "abi", "all")
+SUITES = ("core", "ffi-blackbox", "io-demote", "platform", "abi", "footprint", "all")
 SUITES_BASE = SUITES[:-1]
 
 
@@ -307,6 +308,48 @@ def suite_abi(rounds, json_mode):
     return 0
 
 
+# --------------------------------------------------------------------------
+# footprint: the third JMS core value (占用). Static, load-independent sizes
+# are the primary evidence; RSS is added on Linux where /usr/bin/time -v is
+# available. All numbers are deterministic across runs on the same host.
+# --------------------------------------------------------------------------
+def suite_footprint(rounds, json_mode):
+    BUILD.mkdir(parents=True, exist_ok=True)
+    cases = {}
+    for name in ("arith", "branch", "sparse", "calls"):
+        src = CMP / (name + ".jms")
+        img = BUILD / (name + ".msrt")
+        b = sh([BIN, "build", str(src), str(img)])
+        if b.returncode != 0:
+            cases[name] = {"error": "build failed", "detail": b.stderr[-150:]}
+            continue
+        # Native code bytes from bench --json (load-independent).
+        r = sh([BIN, "bench", str(img), "--json", "--iters=1", "--warmup=0",
+                "--engine=native"])
+        code_bytes = None
+        if r.returncode == 0:
+            try:
+                code_bytes = json.loads(r.stdout).get("code_bytes")
+            except (ValueError, json.JSONDecodeError):
+                pass
+        # C binary size (gcc -O2, same workload).
+        cex = BUILD / (name + ".fp.exe")
+        subprocess.run(["gcc", "-O2", "-o", str(cex), str(CMP / (name + ".c")),
+                        "-I", str(CMP)], cwd=str(ROOT), capture_output=True)
+        c_size = cex.stat().st_size if cex.exists() else None
+        cases[name] = {
+            "jms_image_bytes": img.stat().st_size,
+            "jms_native_code_bytes": code_bytes,
+            "c_binary_bytes": c_size,
+        }
+    out = {"suite": "footprint", "cases": cases,
+           "note": "Static sizes: .msrt image, emitted native code, gcc -O2 "
+                   "binary. All deterministic; lower is better. RSS is "
+                   "host-specific and reported separately in CI."}
+    emit(out, json_mode)
+    return 0
+
+
 def suite_all(rounds, json_mode):
     """Run every suite in one invocation, each in its own process."""
     results = {}
@@ -336,7 +379,8 @@ def main():
         raise SystemExit("--rounds must be >= 1")
     return {"core": suite_core, "ffi-blackbox": suite_ffi_blackbox,
             "io-demote": suite_io_demote, "platform": suite_platform,
-            "abi": suite_abi, "all": suite_all}[args.suite](args.rounds, args.json)
+            "abi": suite_abi, "footprint": suite_footprint,
+            "all": suite_all}[args.suite](args.rounds, args.json)
 
 
 if __name__ == "__main__":

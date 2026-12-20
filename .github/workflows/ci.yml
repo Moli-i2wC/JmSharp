@@ -66,7 +66,7 @@ jobs:
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |
           python3 tests/bench/bench_suites.py --suite=all --rounds=3 --json | tee suites.json
-          python3 -c "import json; d=json.load(open('suites.json')); assert d['results']['abi']['parity'], d['results']['abi']"
+          python3 -c "import json; d=json.load(open('suites.json')); assert d['results']['abi']['parity'], d['results']['abi']; assert d['results']['footprint']['cases']['arith']['jms_image_bytes'] < 2000, d['results']['footprint']"
           echo '## Unified benchmark suites' >> $GITHUB_STEP_SUMMARY
           echo '```json' >> $GITHUB_STEP_SUMMARY
           cat suites.json >> $GITHUB_STEP_SUMMARY

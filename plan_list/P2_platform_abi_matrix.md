@@ -98,7 +98,25 @@
 - 最终云端：Linux ARM64 与 macOS ARM64 两台真机 runner 的 native==template
   全部 success，`engine = native` + `result = 42`。CI 5/5 success。
 
+## ARM64 阶段 3（2026-12-20，service call 路径；本地已验证）
+- `translate_arm64` 增加固定 service call 站点：AAPCS64 x0=self、
+  w1=func、w2=pc、x3=slots、`blr x4`(service_step)，w0 非零跳冷 error 块
+  （写 ctx->error）。Frame-resident slot 本就在 ctx->regs，调用前后**无需**
+  同步——这是 frame-resident 后端的结构性优势。
+- 白名单从"仅内联算术"扩展到"内联算术（含 MUL）∪ needs_service"，
+  一次解锁 DIV/MOD/LOAD/STORE/POOL_* 等；控制流（BRANCH/CALL）仍拒绝。
+- 修复两处新 bug：CBNZ 的 base 常量命名反了（0x35000000 是 32 位 CBNZW，
+  0xB5000000 才是 64 位）；`patch_cbz` 丢失了 opcode base，导致发射 `udf`
+  非法指令——改为保留高 8 位+Rt、只替换 imm19。
+- 新增 `tests/bench/arm64_service_emu_check.py`：Unicorn hook `blr` 模拟
+  service_step，验证 x0/x3/x4 参数与 DIV/MOD 结果写回；本地得 result=95，
+  两次 service call 的 self/step/slots 全对。两个 Unicorn 检查已接入
+  `run_tests.py` guard（95 examples + 108 guards passed）。
+- **注意**：阶段 3 的两个 commit（6fd8cba、ec05503）因用户离开期间
+  credential manager 缓存过期、GUI 无法交互而尚未推送；MCP 通道不兼容
+  SHA-256 仓库（64 位 blob SHA 解析失败）。用户回来后一次 `git push` 即可。
+
 ## 状态
 矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 阶段 1/2 全部完成并经
-真机验证；ARM64 最小子集仍不含 DIV/MOD/LOAD/STORE/CALL（保持显式拒绝），
-RISC-V emitter 与 ARM64 子集扩展仍是后续大工程。
+真机验证；阶段 3（service call）本地已验证、待推送后云端真机确认。
+RISC-V emitter 与 ARM64 控制流子集仍是后续大工程。
