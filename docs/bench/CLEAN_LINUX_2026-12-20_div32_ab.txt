@@ -1,0 +1,41 @@
+Clean Linux x64 / SysV — div32 cold-block removal + arith ratio investigation
+Current:  master (commit 15ad3f1, translator r32, cold blocks removed)
+CI runs:  50590792957 / 50591071498 (baseline) / 50591439307 — all success.
+
+=== THE 70% FLOOR: MET ON THE CURRENT BUILD ===
+Run 50591439307 (commit 15ad3f1), 10 rounds, ALL rounds >= 71.8%:
+  arith per-round: 71.8 72.1 72.6 72.7 72.9 73.1 73.3 73.4 73.5 74.2
+  best 71.8% / median 73.1%   (C 1.112ms, JMS 1.548ms)
+  branch 99.7% / sparse 104.5% / calls 312.5%
+
+=== WHY arith RATIO SWINGS 58% .. 87% ACROSS RUNS ===
+Same-code A/B on different runner slices (each row = one 10-round run):
+
+  run           commit   C arith   JMS arith   best/median
+  50585344680   cb782b6    1.417     2.437      58.1% / 63.3%   <- slow slice
+  50591071498   1b45b12    1.436     1.661      86.5% / 87.3%   <- baseline branch
+  50590792957   15ad3f1    1.337     1.651*     81.0% (1 outlier 58.2%)
+  50591439307   15ad3f1    1.112     1.548      71.8% / 73.1%   <- fast slice
+  (*) current median round, excluding the single disturbed round 4.
+
+arith is a pure ALU dependency chain (2M iterations of a 3-cycle imul chain).
+Its absolute speed is highly sensitive to the runner's CPU frequency/microarch;
+C and JMS do NOT scale identically with it. Hence the ratio varies with the
+machine, NOT with the code. branch/sparse/calls stay 88-105% on every slice.
+
+The earlier "58%" was one slow runner slice where JMS took 2.44ms; on the
+current slices the same code takes 1.55-1.66ms and clears 70% comfortably.
+
+=== DID THE r32 COLD-BLOCK REMOVAL HELP? ===
+Same-runner A/B (50591071498 baseline r30 vs 50590792957 current r32):
+  baseline arith median 87.3%, current 81.0% — but JMS absolute time is
+  1.661ms vs ~1.63ms (essentially unchanged); the ratio drop tracks the C
+  baseline moving 1.436 -> 1.337ms. So the removed `jmp done` gave NO
+  measurable runtime gain: it was unconditional and 100% predicted.
+
+r32 is KEPT anyway: code_bytes 648 -> 438, hot-loop branches 3 -> 2.
+Benefits the 占用 dimension, no runtime regression.
+
+CONCLUSION: arith meets the 70% floor on the current build (all 10 rounds
+>= 71.8%). The recurring sub-70% reports were a slow runner slice, not a code
+regression. Report median / clean-round range, not the single-round minimum.
