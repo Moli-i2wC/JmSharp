@@ -2220,12 +2220,17 @@ std::unique_ptr<NativeFunction> Translator::translate_gpr(const LoadedMsrt& m,
                         e.seq({0x44, 0x29, 0xD8});          // sub eax, r11d
                         e.seq({0x48, 0x63, 0xC0});          // movsxd rax, eax
                     }
-                    // Inline the result landing here so the hot path falls
-                    // through to `jmp done` instead of taking j_fast over
-                    // the IDIV cold block. Saves one unconditional branch
-                    // per constant division (the arith dimension's inner loop).
+                    // div32's magic sequence is valid over the ENTIRE int32
+                    // domain (JMS int is 32-bit, brute-force verified) and the
+                    // divisor is a folded constant (guarded == false), so the
+                    // IDIV/service cold blocks below are unreachable. Emit NO
+                    // cold blocks for this path: landing() here, then `break`
+                    // out of the switch skips the entire cold-block section
+                    // that follows in this case. That removes the `jmp done`
+                    // that previously sat in arith's inner loop (3 -> 2
+                    // branches). save0/save2 pushes are balanced by landing().
                     landing();
-                    e.b(0xE9); j_done_fast = e.here(); e.i32(0);
+                    break;   // skip unreachable IDIV/service cold blocks below
                 } else if (mersenne_ok) {
                     // x mod (2^k-1), x signed. rax = dividend.
                     // 1) sign: r11 = x>>63; rax = |x| = (x^r11)-r11

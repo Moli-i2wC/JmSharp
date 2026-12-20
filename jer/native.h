@@ -137,7 +137,9 @@ public:
     // r30: div32 quotient lands inline (one fewer branch in the hot loop).
     // r31: AArch64 minimal backend (separate fingerprint 'A64_', does not
     //      affect x86-64 emitted bytes but shares the revision namespace).
-    static const char* revision() { return "r31"; }
+    // r32: div32 emits NO unreachable IDIV/service cold blocks (break past
+    //      them); arith hot loop drops from 3 to 2 branches, 648 -> 438 bytes.
+    static const char* revision() { return "r32"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never
