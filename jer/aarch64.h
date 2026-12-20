@@ -1,0 +1,144 @@
+#pragma once
+// AArch64 (AAPCS64) instruction encoder for the JER native backend.
+//
+// This is PHASE 1 of the ARM64 emitter (plan_list/P2): a self-contained,
+// deterministic encoder whose correctness can be verified on ANY host via
+// selftest byte assertions -- no ARM64 cross-toolchain or QEMU required.
+// The x86-64 emitter in native.cpp is a byte stream with rel32 fixups;
+// AArch64 is fixed-width (4 bytes) with PC-relative fields in instruction
+// slots, so the encoder exposes explicit word/BL patch helpers instead.
+//
+// Encoding sources: ARM ARM DDI 0487 (A64 instruction set). Every formula
+// below is cross-checked against canonical GNU-as output in selftest.
+#include <cstdint>
+#include <vector>
+
+namespace jms {
+namespace a64 {
+
+inline constexpr uint32_t MOVZ_W = 0x52800000u;  // 32-bit
+inline constexpr uint32_t MOVZ_X = 0xD2800000u;  // 64-bit
+inline constexpr uint32_t MOVK_W = 0x32800000u;
+inline constexpr uint32_t MOVK_X = 0xE3000000u;
+inline constexpr uint32_t ADDI_W = 0x11000000u;
+inline constexpr uint32_t ADDI_X = 0x91000000u;
+inline constexpr uint32_t SUBI_W = 0x11000000u;
+inline constexpr uint32_t SUBI_X = 0xD1000000u;
+inline constexpr uint32_t CMPI_X = 0xB1000000u;
+inline constexpr uint32_t ADDREG_W = 0x0B000000u;
+inline constexpr uint32_t ADDREG_X = 0x8B000000u;
+inline constexpr uint32_t SUBREG_W = 0x4B000000u;
+inline constexpr uint32_t SUBREG_X = 0xCB000000u;
+inline constexpr uint32_t MADD_W = 0x1B000000u;
+inline constexpr uint32_t MADD_X = 0x9B000000u;
+inline constexpr uint32_t LDR_U_W = 0xB8400000u;  // unsigned offset, scale 4
+inline constexpr uint32_t LDR_U_X = 0xF8400000u;  // unsigned offset, scale 8
+inline constexpr uint32_t STR_U_W = 0xB8000000u;
+inline constexpr uint32_t STR_U_X = 0xF8000000u;
+inline constexpr uint32_t B_IMM = 0x14000000u;
+inline constexpr uint32_t BL_IMM = 0x94000000u;
+inline constexpr uint32_t B_COND = 0x54000000u;
+inline constexpr uint32_t RET = 0xD65F03C0u;
+inline constexpr uint32_t NOP = 0xD503201Fu;
+inline constexpr uint32_t STP_PRE = 0xA9BF0000u;  // store pair, pre-index
+inline constexpr uint32_t LDP_POST = 0xA8C10000u; // load pair, post-index
+
+inline uint32_t movz(uint8_t rd, uint16_t imm, uint8_t hw = 0, bool x = true) {
+    return (x ? MOVZ_X : MOVZ_W) | (uint32_t(hw & 3) << 21) |
+           (uint32_t(imm) << 5) | rd;
+}
+inline uint32_t movk(uint8_t rd, uint16_t imm, uint8_t hw, bool x = true) {
+    return (x ? MOVK_X : MOVK_W) | (uint32_t(hw & 3) << 21) |
+           (uint32_t(imm) << 5) | rd;
+}
+inline uint32_t addi(uint8_t rd, uint8_t rn, uint16_t imm, uint8_t sh = 0,
+                     bool x = true) {
+    return (x ? ADDI_X : ADDI_W) | (uint32_t(sh & 1) << 22) |
+           (uint32_t(imm & 0xFFF) << 10) | (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t subi(uint8_t rd, uint8_t rn, uint16_t imm, uint8_t sh = 0,
+                     bool x = true) {
+    return (x ? SUBI_X : SUBI_W) | (uint32_t(sh & 1) << 22) |
+           (uint32_t(imm & 0xFFF) << 10) | (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t cmpi(uint8_t rn, uint16_t imm, bool x = true) {
+    return (x ? CMPI_X : (CMPI_X & ~0x80000000u)) |
+           (uint32_t(imm & 0xFFF) << 10) | (uint32_t(rn & 31) << 5) | 31;
+}
+inline uint32_t addreg(uint8_t rd, uint8_t rn, uint8_t rm, bool x = true) {
+    return (x ? ADDREG_X : ADDREG_W) | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t subreg(uint8_t rd, uint8_t rn, uint8_t rm, bool x = true) {
+    return (x ? SUBREG_X : SUBREG_W) | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+// RD = RN * RM  (MADD with RA = XZR/WZR)
+inline uint32_t mul(uint8_t rd, uint8_t rn, uint8_t rm, bool x = true) {
+    return (x ? MADD_X : MADD_W) | (uint32_t(rm & 31) << 16) |
+           (31u << 10) | (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t ldr_u(uint8_t rt, uint8_t rn, uint32_t byte_off, bool x = true) {
+    const uint32_t scale = x ? 8 : 4;
+    const uint32_t imm12 = (byte_off / scale) & 0xFFF;
+    return (x ? LDR_U_X : LDR_U_W) | (imm12 << 10) |
+           (uint32_t(rn & 31) << 5) | (rt & 31);
+}
+inline uint32_t str_u(uint8_t rt, uint8_t rn, uint32_t byte_off, bool x = true) {
+    const uint32_t scale = x ? 8 : 4;
+    const uint32_t imm12 = (byte_off / scale) & 0xFFF;
+    return (x ? STR_U_X : STR_U_W) | (imm12 << 10) |
+           (uint32_t(rn & 31) << 5) | (rt & 31);
+}
+// word-relative branch offsets (each AArch64 instruction = 1 word = 4 bytes)
+inline uint32_t b_imm(int32_t words) {
+    return B_IMM | (static_cast<uint32_t>(words) & 0x03FFFFFFu);
+}
+inline uint32_t bl_imm(int32_t words) {
+    return BL_IMM | (static_cast<uint32_t>(words) & 0x03FFFFFFu);
+}
+// cond: 0=EQ 1=NE 2=CS 3=CC 4=MI 5=PL 6=VS 7=VC 8=HI 9=LS 10=GE 11=LT 12=GT 13=LE
+inline uint32_t b_cond(uint8_t cond, int32_t words) {
+    return B_COND | ((static_cast<uint32_t>(words) & 0x7FFFFu) << 5) |
+           (cond & 15);
+}
+
+// Minimal code buffer: fixed-width words with slot-based PC-relative patching.
+struct Code {
+    std::vector<uint32_t> w;
+    void emit(uint32_t insn) { w.push_back(insn); }
+    size_t here() const { return w.size(); }
+    // Reserve a branch slot; returns its index for patch_branch().
+    size_t branch(uint32_t (*make)(int32_t)) {
+        size_t at = w.size();
+        emit(make(0));
+        return at;
+    }
+    // words = target_index - slot_index (both are instruction indices).
+    void patch_branch(size_t at, size_t target_index, uint32_t base_mask) {
+        int64_t words = static_cast<int64_t>(target_index) -
+                        static_cast<int64_t>(at);
+        uint32_t imm = static_cast<uint32_t>(words);
+        if (base_mask == BL_IMM) w[at] = bl_imm(words);
+        else if (base_mask == B_IMM) w[at] = b_imm(words);
+        else w[at] = B_COND | (w[at] & 15) | ((imm & 0x7FFFFu) << 5);
+    }
+    void patch_bcond(size_t at, size_t target_index) {
+        int64_t words = static_cast<int64_t>(target_index) -
+                        static_cast<int64_t>(at);
+        w[at] = B_COND | (w[at] & 15) |
+                ((static_cast<uint32_t>(words) & 0x7FFFFu) << 5);
+    }
+    // Flatten to little-endian bytes (AAPCS64 little-endian).
+    std::vector<uint8_t> bytes() const {
+        std::vector<uint8_t> out;
+        out.reserve(w.size() * 4);
+        for (uint32_t x : w)
+            for (int i = 0; i < 4; ++i)
+                out.push_back(static_cast<uint8_t>(x >> (8 * i)));
+        return out;
+    }
+};
+
+} // namespace a64
+} // namespace jms

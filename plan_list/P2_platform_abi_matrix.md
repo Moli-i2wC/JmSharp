@@ -57,6 +57,16 @@
 - 云端实测 arith 69.9%→82.7%（median 83.8%），见
   `docs/bench/CLEAN_LINUX_2026-12-20_div32.txt`。
 
+## ARM64 emitter — 阶段 1（2026-12-20，编码基石）
+- 新增 `jer/aarch64.h`：AArch64 定长指令编码器（MOVZ/MOVK、ADD/SUB
+  imm+reg、MADD、LDR/STR unsigned offset、B/BL/B.cond、RET/NOP、小端字节流、
+  PC-相对分支 patch）。编码位对照 ARM ARM DDI 0487 + GNU as。
+- `cli/main.cpp selftest` 增加 16 条编码断言 + 分支 patch + 小端 flatten
+  检查；本地无 ARM64 工具链也能验证字节正确性，且所有 CI job 都会跑。
+- 这是 emitter 的基石，尚未接入 Translator（ARM64 仍显式拒绝 native）；
+  阶段 2 将实现 translate_arm64 最小子集（MOV_IMM/ADD/SUB/RET + service call），
+  阶段 3 在 macOS/Linux ARM64 runner 上做 native==template 一致性验证。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B 与 arith 提速已落地；
-ARM64/WinARM64/RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 编码基石已落地；
+ARM64 Translator 子集与 RISC-V emitter 仍是后续大工程。

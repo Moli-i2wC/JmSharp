@@ -3,6 +3,7 @@
 #include "jdk/bundle.h"
 #include "jer/disasm.h"
 #include "jer/runtime.h"
+#include "jer/aarch64.h"
 #include "common/archive.h"
 #include "common/classfile.h"
 
@@ -1063,9 +1064,65 @@ int cmd_native(int argc, char** argv) {
     return 0;
 }
 
+// P2 phase 1: AArch64 encoder byte-level conformance. Runs on every host
+// through selftest -- no ARM64 machine or cross-toolchain needed. The
+// expected words are canonical GNU-as encodings (ARM ARM DDI 0487).
+static bool aarch64_encoder_selftest() {
+    using namespace jms::a64;
+    struct Case { uint32_t got, exp; const char* name; };
+    const Case cases[] = {
+        { movz(0, 1),        0xD2800020u, "movz x0,#1" },
+        { movz(1, 0x1234),   0xD2824681u, "movz x1,#0x1234" },
+        { movk(0, 1, 1),     0xE3200020u, "movk x0,#1,hw1" },
+        { addi(0, 1, 8),     0x91002020u, "add x0,x1,#8" },
+        { subi(2, 2, 1),     0xD1000442u, "sub x2,x2,#1" },
+        { cmpi(0, 7),        0xB1001C1Fu, "cmp x0,#7" },
+        { addreg(0, 1, 2),   0x8B020020u, "add x0,x1,x2" },
+        { subreg(0, 1, 2),   0xCB020020u, "sub x0,x1,x2" },
+        { mul(0, 1, 2),      0x9B027C20u, "mul x0,x1,x2" },
+        { ldr_u(0, 1, 8),    0xF8400420u, "ldr x0,[x1,#8]" },
+        { str_u(0, 1, 8),    0xF8000420u, "str x0,[x1,#8]" },
+        { b_imm(1),          0x14000001u, "b +1word" },
+        { bl_imm(2),         0x94000002u, "bl +2words" },
+        { b_cond(0, 4),      0x54000080u, "b.eq +4words" },
+        { RET,               0xD65F03C0u, "ret" },
+        { NOP,               0xD503201Fu, "nop" },
+    };
+    for (const auto& c : cases) {
+        if (c.got != c.exp) {
+            std::cerr << "selftest failed: AArch64 " << c.name
+                      << " got 0x" << std::hex << c.got
+                      << " expected 0x" << c.exp << std::dec << "\n";
+            return false;
+        }
+    }
+    // Branch patching: b at slot 0 -> slot 3 must encode imm19=3.
+    Code code;
+    size_t at = code.branch(&b_imm);
+    code.emit(NOP); code.emit(NOP); code.emit(RET);
+    code.patch_branch(at, 3, B_IMM);
+    if (code.w[at] != 0x14000003u) {
+        std::cerr << "selftest failed: AArch64 branch patch\n";
+        return false;
+    }
+    // Little-endian flatten: RET -> C0 03 5F D6.
+    Code c2; c2.emit(RET);
+    const auto bs = c2.bytes();
+    if (bs.size() != 4 || bs[0] != 0xC0 || bs[1] != 0x03 ||
+        bs[2] != 0x5F || bs[3] != 0xD6) {
+        std::cerr << "selftest failed: AArch64 little-endian bytes\n";
+        return false;
+    }
+    return true;
+}
+
 int cmd_selftest() {
     // Whitepaper protocols that have no dedicated IR opcode are asserted at
     // the C++ level: 4.6 dispatch slots and 5.1 six-level pool.
+    if (!aarch64_encoder_selftest()) {
+        std::cerr << "selftest failed: AArch64 encoder check\n";
+        return 1;
+    }
     if (!spec_protocol_selftest()) {
         std::cerr << "selftest failed: 4.6 / 5.1 protocol check\n";
         return 1;
@@ -1142,8 +1199,8 @@ entry
         std::cerr << "selftest failed: corrupted image was accepted\n";
         return 1;
     }
-    std::cout << "selftest OK: 4.6 slots + 5.1 pool + INV-2 image guard, "
-                 "libffi " << FfiRuntime::libffi_version()
+    std::cout << "selftest OK: 4.6 slots + 5.1 pool + INV-2 image guard + "
+                 "AArch64 encoder, libffi " << FfiRuntime::libffi_version()
               << " + assemble -> serialize -> load -> interpret\n";
     return 0;
 }
