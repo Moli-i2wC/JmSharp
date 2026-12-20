@@ -48,7 +48,8 @@ inline constexpr uint32_t LDP_POST = 0xA8C10000u; // load pair, post-index
 inline constexpr uint32_t STP_U = 0xA9000000u;    // store pair, unsigned offset
 inline constexpr uint32_t LDP_U = 0xA9400000u;    // load pair, unsigned offset (0xA8C0... is post-index)
 inline constexpr uint32_t BLR = 0xD63F0000u;      // branch with link to reg
-inline constexpr uint32_t CBNZ = 0x35000000u;     // compare and branch nonzero
+inline constexpr uint32_t CBNZ_W = 0x35000000u;   // cbnz Wt (32-bit)
+inline constexpr uint32_t CBNZ_X = 0xB5000000u;   // cbnz Xt (64-bit)
 
 inline uint32_t movz(uint8_t rd, uint16_t imm, uint8_t hw = 0, bool x = true) {
     return (x ? MOVZ_X : MOVZ_W) | (uint32_t(hw & 3) << 21) |
@@ -125,7 +126,7 @@ inline uint32_t ldp_u(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t byte_off,
 inline uint32_t blr(uint8_t rn) { return BLR | (uint32_t(rn & 31) << 5); }
 // cbnz Rt, +words (64-bit when x=true).
 inline uint32_t cbnz(uint8_t rt, int32_t words, bool x = true) {
-    return (x ? CBNZ : (CBNZ & ~0x80000000u)) |
+    return (x ? CBNZ_X : CBNZ_W) |
            ((static_cast<uint32_t>(words) & 0x7FFFFu) << 5) | (rt & 31);
 }
 
@@ -153,6 +154,15 @@ struct Code {
         int64_t words = static_cast<int64_t>(target_index) -
                         static_cast<int64_t>(at);
         w[at] = B_COND | (w[at] & 15) |
+                ((static_cast<uint32_t>(words) & 0x7FFFFu) << 5);
+    }
+    // CBNZ/CBZ carry the register in bits 4..0 (not a condition code), so
+    // they must be patched separately from B.cond.
+    void patch_cbz(size_t at, size_t target_index) {
+        int64_t words = static_cast<int64_t>(target_index) -
+                        static_cast<int64_t>(at);
+        // Keep opcode bits (31..24) and Rt (4..0); replace imm19 (23..5).
+        w[at] = (w[at] & 0xFF00001Fu) |
                 ((static_cast<uint32_t>(words) & 0x7FFFFu) << 5);
     }
     // Flatten to little-endian bytes (AAPCS64 little-endian).

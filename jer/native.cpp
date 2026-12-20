@@ -926,6 +926,22 @@ void a64_mov64(a64::Code& e, uint8_t rd, uint64_t v) {
 void a64_load_slot(a64::Code& e, uint8_t i, uint8_t dst = 0) {
     e.emit(a64::ldr_u(dst, A64_CTX, kRegOff + i * 8));
 }
+// Fixed service call site: service_step(self, func, pc, slots).
+// AAPCS64: x0=self, w1=func, w2=pc, x3=slots; result in w0 (0 = ok).
+// Frame-resident slots already live in ctx->regs, so NO GPR sync is needed
+// before or after the call -- the service writes the same array we read.
+// Returns the slot index of the `cbnz w0, error` fixup.
+size_t a64_service_call(a64::Code& e, uint32_t func_index, uint32_t pc) {
+    e.emit(a64::ldr_u(0, A64_CTX, a64SelfOff));        // x0 = self
+    e.emit(a64::movz(1, static_cast<uint16_t>(func_index), 0, false)); // w1 = func
+    e.emit(a64::movz(2, static_cast<uint16_t>(pc), 0, false));         // w2 = pc
+    e.emit(a64::addi(3, A64_CTX, kRegOff));            // x3 = &ctx->regs
+    e.emit(a64::ldr_u(4, A64_CTX, a64StepOff));        // x4 = service_step
+    e.emit(a64::blr(4));                               // call it
+    const size_t fixup = e.here();
+    e.emit(a64::cbnz(0, 0, false));                    // cbnz w0, error
+    return fixup;
+}
 // x0 -> slot i
 void a64_store_slot(a64::Code& e, uint8_t i) {
     e.emit(a64::str_u(0, A64_CTX, kRegOff + i * 8));
@@ -938,20 +954,29 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
                                                             bool is_entry) const {
     (void)is_entry;   // minimal subset emits the same AAPCS64 prologue for all
     const LoadedFunction& fn = m.functions[func_index];
-    // Whitelist: emit only ops whose semantics are fully covered below.
-    for (const auto& in : fn.insts) {
-        switch (in.opcode) {
+    // Whitelist: ALU ops emitted inline, plus any op whose effect lives in
+    // the service layer (pool / logic stack / DIV / MOD / LOAD / STORE ...).
+    // Control flow (branch/call) is NOT emitted yet -- stays TRACK_UNRESOLVED.
+    auto inline_op = [](uint8_t op) {
+        switch (op) {
             case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
-            case IR_ADD: case IR_SUB: case IR_RET: case IR_RET_VOID:
-                break;
-            default:
-                return nullptr;   // stay TRACK_UNRESOLVED, template handles it
+            case IR_ADD: case IR_SUB: case IR_MUL: case IR_RET: case IR_RET_VOID:
+                return true;
+            default: return false;
         }
+    };
+    for (const auto& in : fn.insts) {
+        if (!inline_op(in.opcode) && !needs_service(in.opcode))
+            return nullptr;   // control flow / unsupported -- template handles it
     }
+    // Service calls encode func_index and pc as 16-bit MOVZ immediates.
+    if (func_index > 0xFFFF || fn.insts.size() > 0xFFFF) return nullptr;
 
     a64::Code e;
     a64_prologue(e);
-    for (const auto& in : fn.insts) {
+    std::vector<size_t> error_fixups;
+    for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
+        const IRInst& in = fn.insts[pc];
         const uint8_t d = static_cast<uint8_t>(reg_index(in.dst));
         const uint8_t s1 = static_cast<uint8_t>(reg_index(in.src1));
         switch (in.opcode) {
@@ -967,16 +992,21 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
                 a64_load_slot(e, s1);
                 a64_store_slot(e, d);
                 break;
-            case IR_ADD: case IR_SUB: {
+            case IR_ADD: case IR_SUB: case IR_MUL: {
                 a64_load_slot(e, s1);                       // x0 = src1
                 if (in.flags) {                             // folded constant
                     const uint16_t imm = static_cast<uint16_t>(in.imm);
                     if (in.opcode == IR_ADD) e.emit(a64::addi(0, 0, imm));
-                    else e.emit(a64::subi(0, 0, imm));
+                    else if (in.opcode == IR_SUB) e.emit(a64::subi(0, 0, imm));
+                    else {                                  // MUL by constant
+                        a64_mov64(e, 1, static_cast<uint64_t>(in.imm));
+                        e.emit(a64::mul(0, 0, 1));           // 64-bit multiply
+                    }
                 } else {
                     a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1); // x1 = src2
                     if (in.opcode == IR_ADD) e.emit(a64::addreg(0, 0, 1));
-                    else e.emit(a64::subreg(0, 0, 1));
+                    else if (in.opcode == IR_SUB) e.emit(a64::subreg(0, 0, 1));
+                    else e.emit(a64::mul(0, 0, 1));
                 }
                 a64_store_slot(e, d);
                 break;
@@ -991,14 +1021,30 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
                 e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
                 a64_epilogue(e);
                 break;
-            default:
-                return nullptr;   // unreachable: whitelist above
+            default: {
+                // Any remaining op is a service-layer effect. Frame-resident
+                // slots already live in ctx->regs, so the service sees and
+                // writes exactly the array we load from -- no sync needed.
+                error_fixups.push_back(a64_service_call(e, func_index, pc));
+                break;
+            }
         }
     }
     // Implicit fall-through return (0), same as the x86 backend.
     e.emit(a64::movz(0, 0, 0));
     e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
     a64_epilogue(e);
+    // Cold error block: service returned non-zero -> ctx->error = code,
+    // result 0, then the same epilogue. All cbnz fixups land here.
+    {
+        const size_t err = e.here();
+        // w0 still holds the service status; store its low 32 bits to error.
+        e.emit(a64::str_u(0, A64_CTX, a64ErrorOff, false));   // str w0,[x19+error]
+        e.emit(a64::movz(0, 0, 0));
+        e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
+        a64_epilogue(e);
+        for (size_t at : error_fixups) e.patch_cbz(at, err);
+    }
 
     auto nf = std::make_unique<NativeFunction>();
     nf->func_index = func_index;

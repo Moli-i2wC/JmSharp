@@ -134,6 +134,16 @@ jobs:
           N=$(grep 'result =' nat.txt || true)
           test "$T" = "$N"
           echo "$T" | grep -q 'result = 42'
+          # P2 phase 3: service-call path (DIV/MOD through the AAPCS64 stub).
+          ./build/jms build tests/bench/arm64_service.jms build/arm64_service.msrt >/dev/null
+          ./build/jms run build/arm64_service.msrt --platform=arm64 --engine=template > tpl2.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_service.msrt --platform=arm64 --engine=native > nat2.txt 2>&1 || true
+          echo "--- service template ---"; cat tpl2.txt
+          echo "--- service native ---"; cat nat2.txt
+          T2=$(grep 'result =' tpl2.txt || true)
+          N2=$(grep 'result =' nat2.txt || true)
+          test "$T2" = "$N2"
+          echo "$N2" | grep -q 'result = 95'
 
   macos-arm64:
     name: macOS arm64 - template stub + explicit emitter refusal
@@ -191,6 +201,16 @@ jobs:
           N=$(grep 'result =' nat.txt || true)
           test "$T" = "$N"
           echo "$T" | grep -q 'result = 42'
+          # P2 phase 3: service-call path (DIV/MOD through the AAPCS64 stub).
+          ./build/jms build tests/bench/arm64_service.jms build/arm64_service.msrt >/dev/null
+          ./build/jms run build/arm64_service.msrt --engine=template > tpl2.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_service.msrt --engine=native > nat2.txt 2>&1 || true
+          echo "--- service template ---"; cat tpl2.txt
+          echo "--- service native ---"; cat nat2.txt
+          T2=$(grep 'result =' tpl2.txt || true)
+          N2=$(grep 'result =' nat2.txt || true)
+          test "$T2" = "$N2"
+          echo "$N2" | grep -q 'result = 95'
 
   windows-msvc:
     name: Windows - MSVC 2026 CMake path
