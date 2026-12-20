@@ -122,6 +122,10 @@ jobs:
           JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_min.msrt --platform=arm64 --engine=native > nat.txt 2>&1 || true
           echo "--- template ---"; cat tpl.txt
           echo "--- native ---"; cat nat.txt
+          if ! grep -q 'result =' nat.txt; then
+            echo "--- gdb backtrace (diagnostic) ---"
+            gdb -batch -ex run -ex bt --args env JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_min.msrt --platform=arm64 --engine=native 2>&1 | tail -40 || true
+          fi
           T=$(grep 'result =' tpl.txt || true)
           N=$(grep 'result =' nat.txt || true)
           test "$T" = "$N"
