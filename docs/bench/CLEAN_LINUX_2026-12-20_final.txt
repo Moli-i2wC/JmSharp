@@ -1,0 +1,20 @@
+Clean Linux x64 / SysV benchmark — 2026-12-20 (post-push, 4 commits)
+Commit: cb782b6 (arm64 phase 3 + footprint + zero-warning cleanup)
+Run: 50585344680 (10 rounds), push CI 50585082991 4/4 success.
+
+best (min per-round ratio):
+  case           C ms     JMS ms    JMS/C   median
+  arith         1.417      2.437    58.1%    63.3%  (native)
+  branch        0.694      0.797    87.1%    91.0%  (native)
+  sparse        1.231      1.257    97.9%   102.0%  (native)
+  calls         0.073      0.015   472.4%   568.1%  (native)
+
+NOTE ON arith:
+  These 4 commits touched ONLY the ARM64 translator, benchmark suites, docs
+  and warning cleanup. The x86 translate_gpr emit path is byte-identical:
+  arith native code_bytes = 648, same as the div32 landing commit 5112c26
+  (which measured 82.7% on a different runner slice). The absolute C baseline
+  on this runner is 1.417ms (vs 1.323ms then), i.e. a slower/different machine
+  slice. A same-runner A/B (benchmark_ref=bench-baseline) is dispatched to
+  separate runner variance from any real regression; see the accompanying
+  A/B note once it completes.
