@@ -48,5 +48,15 @@
   `docs/bench/CLEAN_LINUX_2026-12-20.txt`。
 - CI 新增 `benchmark_ref` 输入，可在同一 runner class 上 A/B 任意分支。
 
+## arith 提速（2026-12-20，r30）
+- div32 常量除法原先在快路径发射 `jmp res_ready` 跳过 IDIV 冷块；
+  现在把结果落位内联到快路径尾部，直接 fall-through 到 `jmp done`。
+  arith 内循环 `i/7` 每次少一条无条件跳转（2M 次/轮）。
+- 同时修正 `j_done_fast==0` 时误 patch 偏移 0 的崩溃（非 div32 的 DIV）。
+- UMP 修订号 r29→r30（emitted bytes 变化必须升 revision）。
+- 云端实测 arith 69.9%→82.7%（median 83.8%），见
+  `docs/bench/CLEAN_LINUX_2026-12-20_div32.txt`。
+
 ## 状态
-矩阵清单、回退验证与云端 A/B 已落地；ARM64/WinARM64/RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证、云端 A/B 与 arith 提速已落地；
+ARM64/WinARM64/RISC-V emitter 仍是后续大工程。

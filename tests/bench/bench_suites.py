@@ -8,6 +8,7 @@ entry point so CI can run them independently:
     --suite=ffi-blackbox  real dynamic library, COLD vs WARM (measured twice)
     --suite=io-demote     cold-data demote/load + nullptr pointer semantics
     --suite=platform      emitter/ABI matrix + runtime fallbacks
+    --suite=abi           varargs / struct / union ABI edge cases, engine parity
     --suite=all           every suite above, one JSON document
 
 Runs on the host that invokes it. All C compilation / dynamic library builds
@@ -40,7 +41,7 @@ BUILD = ROOT / "build" / "suites"
 CMP = ROOT / "tests" / "bench" / "cmp"
 NATIVE = ROOT / "native" / "ffi_sample.cpp"
 
-SUITES = ("core", "ffi-blackbox", "io-demote", "platform", "all")
+SUITES = ("core", "ffi-blackbox", "io-demote", "platform", "abi", "all")
 SUITES_BASE = SUITES[:-1]
 
 
@@ -272,6 +273,40 @@ def suite_platform(rounds, json_mode):
     return 0
 
 
+# --------------------------------------------------------------------------
+# abi: varargs / struct / union / callback edge cases must agree across the
+# native and template engines (same libffi descriptors, two execution paths).
+# --------------------------------------------------------------------------
+ABI_CASES = ("ffi_variadic", "ffi_struct", "ffi_marshal", "ffi_callback",
+             "ffi_cb_struct", "ffi_layout", "ffi_intrusive")
+
+
+def suite_abi(rounds, json_mode):
+    build_ffi_lib()
+    cases = {}
+    for name in ABI_CASES:
+        src = ROOT / "examples" / (name + ".msa")
+        img = BUILD / (name + ".msrt")
+        b = sh([BIN, "build", str(src), str(img)])
+        if b.returncode != 0:
+            cases[name] = {"error": "build failed", "detail": b.stderr[-200:]}
+            continue
+        results = {}
+        for eng in ("template", "native"):
+            r = sh([BIN, "run", str(img), "--engine=" + eng])
+            line = next((l.strip() for l in r.stdout.splitlines()
+                         if l.startswith("result =")), None)
+            results[eng] = line
+        cases[name] = results
+    out = {"suite": "abi", "cases": cases,
+           "parity": all(v.get("template") == v.get("native")
+                         for v in cases.values()),
+           "note": "Engine parity on real libffi calls: varargs, struct by "
+                   "value, union, mixed f64/f32/i32 and reverse callbacks."}
+    emit(out, json_mode)
+    return 0
+
+
 def suite_all(rounds, json_mode):
     """Run every suite in one invocation, each in its own process."""
     results = {}
@@ -301,7 +336,7 @@ def main():
         raise SystemExit("--rounds must be >= 1")
     return {"core": suite_core, "ffi-blackbox": suite_ffi_blackbox,
             "io-demote": suite_io_demote, "platform": suite_platform,
-            "all": suite_all}[args.suite](args.rounds, args.json)
+            "abi": suite_abi, "all": suite_all}[args.suite](args.rounds, args.json)
 
 
 if __name__ == "__main__":

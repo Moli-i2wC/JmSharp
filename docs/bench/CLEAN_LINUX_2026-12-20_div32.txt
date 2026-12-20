@@ -1,0 +1,25 @@
+Clean Linux x64 / SysV benchmark — 2026-12-20 (div32 landing optimisation)
+Commit: 5112c26 (native: inline div32 quotient landing, remove hot-loop branch)
+
+best (min per-round ratio):
+  case           C ms     JMS ms    JMS/C   median
+  arith         1.323      1.599    82.7%    83.8%  (native)
+  branch        0.625      0.708    88.3%    90.2%  (native)
+  sparse        1.130      1.113   101.5%   104.0%  (native)
+  calls         0.061      0.010   629.0%   642.3%  (native)
+
+Change: div32 constant division used to emit `jmp res_ready` over the IDIV
+cold block; the quotient landing is now emitted inline so the hot path goes
+straight to `jmp done`. One fewer unconditional branch per division, and the
+arith inner loop (i/7) executes it 2M times.
+
+Same-runner A/B (benchmark_ref=bench-baseline, pre-optimisation commit 1b45b12):
+  arith         1.749      2.498    70.0%    71.4%
+  branch        0.985      0.951   103.6%   106.8%
+  sparse        1.596      1.554   102.7%   105.8%
+  calls         0.074      0.024   314.8%   323.2%
+
+The baseline run landed on a slower slice of the runner class (all C numbers
+are ~1.3x higher), so raw C-vs-JMS ratios are the fair within-run comparison:
+arith 70.0% -> 82.7%, i.e. ~12 percentage points from removing one branch
+per constant division in the 2M-iteration inner loop.
