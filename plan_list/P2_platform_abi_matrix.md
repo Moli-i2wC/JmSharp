@@ -80,6 +80,25 @@
 - CI 两台 ARM64 runner（Linux ARM64 + macOS ARM64）新增 `tests/bench/
   arm64_min.jms` 的 native==template 一致性步骤（opt-in 后必须 result=42 且相等）。
 
+## ARM64 阶段 2 验证（2026-12-20，完成）
+- 初次云端 native==template 失败并 Segfault；用 **capstone** 解码发现最初
+  的编码模型有 4 处错误：`STR/LDR` 用了 pre-index base（0xF8/0xF84，会
+  写回基址）而非 unsigned（0xF9/0xF94）、`MOVK` base 错（0xE300 无效，
+  应为 0xF280）、`CMP` 用了 0xB100（实为 CMN，应为 0xF100）、`LDP`
+  用了 LDNP/post-index base（应为 0xA940）。selftest 之前"自洽"是错模型
+  互相印证，capstone 才暴露真相——现在 selftest 的 expected 全部来自
+  capstone 验证，并加了 STP/LDP/BLR/CBNZ 断言。
+- 另两处真实 bug：`add x19,x0,x0` 把 ctx 翻倍（应为 `add x19,x0,xzr`）；
+  ADD 寄存器形式两个源都 load 进 x0 导致 self-clobber（第二个源改用 x1）。
+- 增加 RW→RX 后的指令缓存刷新：POSIX `__builtin___clear_cache`、
+  Windows `FlushInstructionCache`（AArch64 split D/I cache 必需）。
+- 新增 `tests/bench/arm64_emu_check.py`：用 **Unicorn** 在 x86 上直接执行
+  发射的 AArch64 字节并断言 result=42，本地可复现、无需 ARM64 硬件；
+  接入 Linux x64 CI job 做快速反馈。
+- 最终云端：Linux ARM64 与 macOS ARM64 两台真机 runner 的 native==template
+  全部 success，`engine = native` + `result = 42`。CI 5/5 success。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 阶段 1/2 已落地；
-阶段 2 的 native==template 云端结果待验证，RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 阶段 1/2 全部完成并经
+真机验证；ARM64 最小子集仍不含 DIV/MOD/LOAD/STORE/CALL（保持显式拒绝），
+RISC-V emitter 与 ARM64 子集扩展仍是后续大工程。
