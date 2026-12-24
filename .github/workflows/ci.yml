@@ -42,7 +42,9 @@ jobs:
             jdk/stack_array.cpp jdk/range_opt.cpp \
             common/classfile.cpp \
             jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
-            jer/archive.cpp jer/disasm.cpp cli/main.cpp \
+            jer/backend_registry.cpp jer/backends/rwx.cpp \
+            jer/backends/backend_x64.cpp jer/backends/backend_arm64.cpp \
+            jer/backends/backend_riscv.cpp jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms
       - name: Full regression (default platform = SysV on Linux)
         run: python3 tests/run_tests.py --bin build/jms
@@ -117,7 +119,9 @@ jobs:
             jdk/stack_array.cpp jdk/range_opt.cpp \
             common/classfile.cpp \
             jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
-            jer/archive.cpp jer/disasm.cpp cli/main.cpp \
+            jer/backend_registry.cpp jer/backends/rwx.cpp \
+            jer/backends/backend_x64.cpp jer/backends/backend_arm64.cpp \
+            jer/backends/backend_riscv.cpp jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms
       - name: Verify the ARM64 descriptor refuses native translation
         run: |
@@ -227,7 +231,9 @@ jobs:
             jdk/stack_array.cpp jdk/range_opt.cpp \
             common/classfile.cpp \
             jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
-            jer/archive.cpp jer/disasm.cpp cli/main.cpp \
+            jer/backend_registry.cpp jer/backends/rwx.cpp \
+            jer/backends/backend_x64.cpp jer/backends/backend_arm64.cpp \
+            jer/backends/backend_riscv.cpp jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -o build/jms
       - name: Template stub executes on this host (no native emitter on arm64)
         # The full regression suite expects the x86-64 native emitter and is
@@ -363,7 +369,9 @@ jobs:
             jdk/stack_array.cpp jdk/range_opt.cpp \
             common/classfile.cpp \
             jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp \
-            jer/archive.cpp jer/disasm.cpp cli/main.cpp \
+            jer/backend_registry.cpp jer/backends/rwx.cpp \
+            jer/backends/backend_x64.cpp jer/backends/backend_arm64.cpp \
+            jer/backends/backend_riscv.cpp jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms
       - name: Build calibration harness
         run: gcc -O2 -o build/calib.exe tests/bench/calib.c -I tests/bench

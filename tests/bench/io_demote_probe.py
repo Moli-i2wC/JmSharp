@@ -32,7 +32,10 @@ if not probe.exists():
             "jdk/codegen.cpp", "jdk/bundle.cpp", "jdk/superalloc.cpp",
             "jdk/recur_opt.cpp", "jdk/stack_array.cpp", "jdk/range_opt.cpp",
             "common/classfile.cpp", "jer/runtime.cpp", "jer/ffi.cpp",
-            "jer/native.cpp", "jer/filesys.cpp", "jer/archive.cpp",
+            "jer/native.cpp", "jer/backend_registry.cpp",
+            "jer/backends/rwx.cpp", "jer/backends/backend_x64.cpp",
+            "jer/backends/backend_arm64.cpp", "jer/backends/backend_riscv.cpp",
+            "jer/filesys.cpp", "jer/archive.cpp",
             "jer/disasm.cpp"]
     # The bundled libffi.dll.a is a WINDOWS import library: linking it on
     # Linux produces "dangerous relocation: R_AMD64_IMAGEBASE". Only use it

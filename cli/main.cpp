@@ -3,7 +3,7 @@
 #include "jdk/bundle.h"
 #include "jer/disasm.h"
 #include "jer/runtime.h"
-#include "jer/aarch64.h"
+#include "jer/backend_registry.h"
 #include "common/archive.h"
 #include "common/classfile.h"
 
@@ -88,6 +88,7 @@ int usage(bool ok) {
        << "                                         concurrent engines, one per thread\n"
        << "  jms bench <file.msrt> [--engine=native|template] [--iters=N] [--warmup=M]\n"
        << "            [--json]                     in-process timing (no startup cost)\n"
+       << "  jms backends                           list ABI v1 JER backend plugins\n"
        << "  jms selftest                           built-in end-to-end smoke test\n";
     return ok ? 0 : 1;
 }
@@ -1075,87 +1076,11 @@ int cmd_native(int argc, char** argv) {
     return 0;
 }
 
-// P2 phase 1: AArch64 encoder byte-level conformance. Runs on every host
-// through selftest -- no ARM64 machine or cross-toolchain needed. The
-// expected words are canonical GNU-as encodings (ARM ARM DDI 0487).
-static bool aarch64_encoder_selftest() {
-    using namespace jms::a64;
-    struct Case { uint32_t got, exp; const char* name; };
-    const Case cases[] = {
-        { movz(0, 1),        0xD2800020u, "movz x0,#1" },
-        { movz(1, 0x1234),   0xD2824681u, "movz x1,#0x1234" },
-        { movk(0, 1, 1),     0xF2A00020u, "movk x0,#1,hw1" },
-        { addi(0, 1, 8),     0x91002020u, "add x0,x1,#8" },
-        { subi(2, 2, 1),     0xD1000442u, "sub x2,x2,#1" },
-        { cmpi(0, 7),        0xF1001C1Fu, "cmp x0,#7" },
-        { addreg(0, 1, 2),   0x8B020020u, "add x0,x1,x2" },
-        { subreg(0, 1, 2),   0xCB020020u, "sub x0,x1,x2" },
-        { mul(0, 1, 2),      0x9B027C20u, "mul x0,x1,x2" },
-        { sdiv(0, 0, 1),     0x9AC10C00u, "sdiv x0,x0,x1" },
-        { msub(0, 2, 1, 0),  0x9B018040u, "msub x0,x2,x1,x0" },
-        { andreg(0, 0, 1),   0x8A010000u, "and x0,x0,x1" },
-        { orrreg(0, 0, 1),   0xAA010000u, "orr x0,x0,x1" },
-        { eorreg(0, 0, 1),   0xCA010000u, "eor x0,x0,x1" },
-        { ornreg(0, 31, 0),  0xAA2003E0u, "mvn x0,x0" },
-        { ldr_u(0, 1, 8),    0xF9400420u, "ldr x0,[x1,#8]" },
-        { str_u(0, 1, 8),    0xF9000420u, "str x0,[x1,#8]" },
-        { stp_u(29, 30, 31, 16), 0xA9017BFDu, "stp x29,x30,[sp,#16]" },
-        { ldp_u(29, 30, 31, 16), 0xA9417BFDu, "ldp x29,x30,[sp,#16]" },
-        { blr(4),            0xD63F0080u, "blr x4" },
-        { cbnz(0, 4, false), 0x35000080u, "cbnz w0,+4" },
-        { cbnz(0, 4),        0xB5000080u, "cbnz x0,+4" },
-        { b_imm(1),          0x14000001u, "b +1word" },
-        { bl_imm(2),         0x94000002u, "bl +2words" },
-        { b_cond(0, 4),      0x54000080u, "b.eq +4words" },
-        { b_cond(12, 0),     0x5400000Cu, "b.gt +0" },
-        { cmp_reg(20, 0),    0xEB00029Fu, "cmp x20,x0" },
-        { str_u(0, 20, 16),  0xF9000A80u, "str x0,[x20,#16]" },
-        { ldr_u(0, 20, 24),  0xF9400E80u, "ldr x0,[x20,#24]" },
-        { RET,               0xD65F03C0u, "ret" },
-        { NOP,               0xD503201Fu, "nop" },
-    };
-    for (const auto& c : cases) {
-        if (c.got != c.exp) {
-            std::cerr << "selftest failed: AArch64 " << c.name
-                      << " got 0x" << std::hex << c.got
-                      << " expected 0x" << c.exp << std::dec << "\n";
-            return false;
-        }
-    }
-    // Branch patching: b at slot 0 -> slot 3 must encode imm19=3.
-    Code code;
-    size_t at = code.branch(&b_imm);
-    code.emit(NOP); code.emit(NOP); code.emit(RET);
-    code.patch_branch(at, 3, B_IMM);
-    if (code.w[at] != 0x14000003u) {
-        std::cerr << "selftest failed: AArch64 branch patch\n";
-        return false;
-    }
-    // B.cond shares the imm19 field with CBNZ, so patch_cbz also repairs the
-    // CALL depth guard's b.gt without destroying its condition code.
-    Code c3;
-    c3.emit(b_cond(12, 0));
-    c3.patch_cbz(0, 5);
-    if (c3.w[0] != 0x540000ACu) {
-        std::cerr << "selftest failed: AArch64 b.gt patch\n";
-        return false;
-    }
-    // Little-endian flatten: RET -> C0 03 5F D6.
-    Code c2; c2.emit(RET);
-    const auto bs = c2.bytes();
-    if (bs.size() != 4 || bs[0] != 0xC0 || bs[1] != 0x03 ||
-        bs[2] != 0x5F || bs[3] != 0xD6) {
-        std::cerr << "selftest failed: AArch64 little-endian bytes\n";
-        return false;
-    }
-    return true;
-}
-
 int cmd_selftest() {
     // Whitepaper protocols that have no dedicated IR opcode are asserted at
     // the C++ level: 4.6 dispatch slots and 5.1 six-level pool.
-    if (!aarch64_encoder_selftest()) {
-        std::cerr << "selftest failed: AArch64 encoder check\n";
+    if (!backend_selftest_all()) {
+        std::cerr << "selftest failed: JER backend plugin ABI/encoder check\n";
         return 1;
     }
     if (!spec_protocol_selftest()) {
@@ -1235,9 +1160,33 @@ entry
         return 1;
     }
     std::cout << "selftest OK: 4.6 slots + 5.1 pool + INV-2 image guard + "
-                 "AArch64 encoder, libffi " << FfiRuntime::libffi_version()
+                 "JER backend ABI v1, libffi " << FfiRuntime::libffi_version()
               << " + assemble -> serialize -> load -> interpret\n";
     return 0;
+}
+
+// Frozen-ABI introspection: proves JER core and every backend plugin were
+// compiled against the same ABI and IR protocol versions.
+int cmd_backends() {
+    std::cout << "ir_protocol=" << JMS_IR_PROTOCOL_VERSION
+              << "  backend_abi=" << JMS_BACKEND_ABI_VERSION
+              << "  plugins=" << registered_backends().size() << "\n";
+    for (const JmsBackendInfo* i : registered_backends()) {
+        std::string fp;
+        char buf[3];
+        for (uint8_t b : i->platform_fp) {
+            std::snprintf(buf, sizeof(buf), "%02X", b);
+            fp += buf;
+        }
+        std::cout << "  " << i->platform_id << "  " << i->name
+                  << "  abi=" << i->abi_version
+                  << "  ir=" << i->ir_protocol_version
+                  << "  rev=" << i->revision
+                  << "  fp=" << fp
+                  << "  flags=0x" << std::hex << i->flags << std::dec
+                  << "  subset=\"" << i->subset_name << "\"\n";
+    }
+    return backend_selftest_all() ? 0 : 1;
 }
 
 } // namespace
@@ -1258,6 +1207,7 @@ int main(int argc, char** argv) {
         if (cmd == "native")   return cmd_native(argc, argv);
         if (cmd == "bench")    return cmd_bench(argc, argv);
         if (cmd == "stress")   return cmd_stress(argc, argv);
+        if (cmd == "backends") return cmd_backends();
         if (cmd == "selftest") return cmd_selftest();
         std::cerr << "unknown command: " << cmd << "\n";
         return usage(false);

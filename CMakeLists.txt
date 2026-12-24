@@ -91,18 +91,57 @@ else()
     endif()
 endif()
 
+# ---------------------------------------------------------------------------
+# JER backend plugins (C ABI v1, pinned to JMS_IR_PROTOCOL_VERSION).
+# Each platform backend is an independent library implementing
+# jer/backend_api.h. A JER binary can link ALL of them (static registration,
+# selected by platform fingerprint) or just ONE (single-platform JER), or
+# load a .so/.dll exporting jms_backend_entry() at runtime.
+# ---------------------------------------------------------------------------
+option(JMS_BACKEND_X64   "Build the x86-64 (Win64/SysV) JER backend" ON)
+option(JMS_BACKEND_ARM64 "Build the AArch64 JER backend" ON)
+option(JMS_BACKEND_RISCV "Build the RISC-V refusal stub backend" ON)
+
+add_library(jms_backend_api INTERFACE)
+target_link_libraries(jms_backend_api INTERFACE jms_core)
+
+add_library(jms_backend_support STATIC jer/backends/rwx.cpp)
+target_link_libraries(jms_backend_support PUBLIC jms_backend_api)
+
+set(JMS_BACKEND_LIBS jms_backend_support)
+if(JMS_BACKEND_X64)
+    add_library(jms_backend_x64 STATIC jer/backends/backend_x64.cpp)
+    target_compile_definitions(jms_backend_x64 PUBLIC JMS_HAS_BACKEND_X64)
+    target_link_libraries(jms_backend_x64 PUBLIC jms_backend_api)
+    list(APPEND JMS_BACKEND_LIBS jms_backend_x64)
+endif()
+if(JMS_BACKEND_ARM64)
+    add_library(jms_backend_arm64 STATIC jer/backends/backend_arm64.cpp)
+    target_compile_definitions(jms_backend_arm64 PUBLIC JMS_HAS_BACKEND_ARM64)
+    target_link_libraries(jms_backend_arm64 PUBLIC jms_backend_api)
+    list(APPEND JMS_BACKEND_LIBS jms_backend_arm64)
+endif()
+if(JMS_BACKEND_RISCV)
+    add_library(jms_backend_riscv STATIC jer/backends/backend_riscv.cpp)
+    target_compile_definitions(jms_backend_riscv PUBLIC JMS_HAS_BACKEND_RISCV)
+    target_link_libraries(jms_backend_riscv PUBLIC jms_backend_api)
+    list(APPEND JMS_BACKEND_LIBS jms_backend_riscv)
+endif()
+
 # Minimal JER: read-only loader + interpreting runtime + libffi-driven bridge.
-add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp
-    jer/archive.cpp jer/disasm.cpp)
+# JER core links NO compiler (jdk) code; only the frozen IR protocol in
+# common/ and the registered backend plugins.
+add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp
+    jer/backend_registry.cpp jer/filesys.cpp jer/archive.cpp jer/disasm.cpp)
 add_library(jms_superalloc STATIC jdk/superalloc.cpp)
 # superalloc.cpp includes "jdk/superalloc.h" (project-root-relative), so it
 # needs the same include path as the other targets via jms_core.
 target_link_libraries(jms_superalloc PUBLIC jms_core)
-target_link_libraries(jms_jer PUBLIC jms_superalloc)
 # i2wC is the vendored compressor behind `.irp` archives; only archive.cpp
 # includes it, so the include path stays PRIVATE.
 target_include_directories(jms_jer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/i2wC)
-target_link_libraries(jms_jer PUBLIC jms_core jms_common jms_libffi)
+target_link_libraries(jms_jer PUBLIC jms_core jms_common jms_libffi
+    ${JMS_BACKEND_LIBS})
 
 # Unified CLI: build / dump / run / trace / selftest.
 add_executable(jms cli/main.cpp)

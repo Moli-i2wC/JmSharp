@@ -15,6 +15,13 @@ namespace jms {
 // File format constants
 // ---------------------------------------------------------------------------
 constexpr uint32_t MSRT_VERSION       = 6;   // 6: export directory + data section; MDLL magic
+// Frozen IR / image protocol shared by the compiler (jdk), the JER core, and
+// every JER backend plugin. A compiler may only emit an image whose version
+// matches this constant, and a backend plugin refuses any image whose
+// JMS_IR_PROTOCOL_VERSION differs. Versioned independently of the backend
+// ABI (jer/backend_api.h): IR changes bump this, emitter changes bump the
+// backend's translator revision.
+constexpr uint32_t JMS_IR_PROTOCOL_VERSION = MSRT_VERSION;
 constexpr uint32_t MSRT_HEADER_SIZE  = 40;
 constexpr uint32_t FLAG_PLATFORM_FP  = 0x1;  // optional 16B platform fingerprint
 constexpr uint32_t FLAG_DEBUG        = 0x2;  // optional debug symbols

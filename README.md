@@ -91,8 +91,10 @@ ctest --test-dir build/msvc2026 -C Release --output-on-failure
 ```bash
 g++ -std=c++17 -O2 -Wall -Wextra -I. -I third_party/mingw64/include \
     jdk/assembler.cpp jdk/lexer.cpp jdk/parser.cpp jdk/codegen.cpp \
-    jer/runtime.cpp jer/ffi.cpp jer/native.cpp cli/main.cpp \
-    third_party/mingw64/lib/libffi.dll.a -o build/jms.exe
+    jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/backend_registry.cpp \
+    jer/backends/rwx.cpp jer/backends/backend_x64.cpp \
+    jer/backends/backend_arm64.cpp jer/backends/backend_riscv.cpp \
+    cli/main.cpp third_party/mingw64/lib/libffi.dll.a -o build/jms.exe
 g++ -std=c++17 -O2 -shared native/ffi_sample.cpp -o build/ffi_sample.dll
 cp third_party/mingw64/bin/libffi-8.dll build/
 python tests/run_tests.py --bin build/jms.exe

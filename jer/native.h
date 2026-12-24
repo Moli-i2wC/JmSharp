@@ -5,6 +5,7 @@
 // translation result, and ExecutionTrack records which functions still need
 // the TRACK_UNRESOLVED template stub.
 #include "jer/platform.h"
+#include "jer/backend_api.h"
 
 #include <cstdint>
 #include <memory>
@@ -108,62 +109,29 @@ struct FunctionState {
 // 3.3 Translator: fixed, one-to-one / one-to-many instruction selection.
 // Every opcode has a deterministic emission rule; opcodes with out-of-register
 // effects emit a fixed call into NativeServices (the 3.3 service stub).
+// 3.3 Translator facade: JER core contains NO ISA emitter. Every
+// translation is delegated to the registered C ABI v1 backend plugin whose
+// descriptor matches `PlatformDesc::platform_fp`; the plugin owns instruction
+// selection, code linking, and W^X execution.
 class Translator {
 public:
     explicit Translator(const PlatformDesc& p = current_platform()) : p_(p) {}
     // `is_entry` controls the ABI prologue: only the entry function is
     // called from C++ with (JmsContext*, frame_base); inline CALL targets
-    // keep r13/r12/r14/r15 from the caller and use no ABI prologue.
+    // inherit the caller's frame registers and use no ABI prologue.
     std::unique_ptr<NativeFunction> translate(const LoadedMsrt& m,
                                              uint32_t func_index,
                                              bool is_entry = true) const;
-    static bool supports_opcode(uint8_t op);
-    static bool needs_service(uint8_t op);
-    static const char* subset_name() { return "x86-64 full deterministic subset"; }
-    // Bump this whenever the emitter can produce different machine code for
-    // the same IR. The cache path embeds it, so a stale `.ump` from an older
-    // emitter can never be served to a newer one.
-    // r14: division by 2^k is four ALU instructions (GCC sequence) instead of
-    // IDIV; IR_TABLE_JUMP already lowers to an indirect jump.
-    // old:
-    // (table entries are base-relative offsets, so no runtime address needed).
-    // r26: TABLE_ADD skips index clamp when AST proves the key is `% N`;
-    // non-negative MOD dividends use the unsigned Mersenne/pow2 paths.
-    // r28: div32 magic uses a proven-non-negative dividend fast path (6 vs 11
-    // instructions: no sign handling / int32 sign-extension churn).
-    // Bump whenever emitted bytes change: the UMP cache key includes this
-    // revision, so a toolchain upgrade cannot reuse stale machine code.
-    // r29: inline LOAD/STORE guard against demoted (FLASH, data==nullptr) blocks.
-    // r30: div32 quotient lands inline (one fewer branch in the hot loop).
-    // r31: AArch64 minimal backend (separate fingerprint 'A64_', does not
-    //      affect x86-64 emitted bytes but shares the revision namespace).
-    // r32: div32 emits NO unreachable IDIV/service cold blocks (break past
-    //      them); arith hot loop drops from 3 to 2 branches, 648 -> 438 bytes.
-    // r33: ARM64 phase 4 — inline ICMP (CMP+CSET) and local control flow
-    //      (CBZ/CBNZ + B with PC-relative patch). x86 bytes unchanged.
-    // r34: ARM64 phase 5 — inline BL CALL (frame-layer switch + depth guard)
-    //      and frame SPILL/RELOAD. x86 bytes unchanged.
-    // r35: ARM64 phase 6 — inline constant DIV/MOD (SDIV/MSUB), AND/OR/XOR/
-    //      NEG/NOT, and imm12-safe ADD/SUB/ICMP. x86 bytes unchanged.
-    static const char* revision() { return "r35"; }
+    static bool supports_opcode(uint8_t op,
+                                const PlatformDesc& p = current_platform());
+    static bool needs_service(uint8_t op,
+                              const PlatformDesc& p = current_platform());
+    static const char* subset_name(const PlatformDesc& p = current_platform());
+    // Emitted-byte revision of the active backend plugin (feeds the .ump
+    // cache key, so a toolchain upgrade cannot reuse stale machine code).
+    static const char* revision(const PlatformDesc& p = current_platform());
     const PlatformDesc& platform() const { return p_; }
 private:
-    // 3.4: two static emission strategies chosen only by PlatformDesc, never
-    // by a runtime counter. gpr_resident keeps the C public slots in physical
-    // GPRs (phys_of_slot); the conservative strategy lowers every slot to the
-    // frame-slot layout (2.7 rule 4).
-    std::unique_ptr<NativeFunction> translate_gpr(const LoadedMsrt& m,
-                                                  uint32_t func_index,
-                                                  bool is_entry) const;
-    std::unique_ptr<NativeFunction> translate_frame(const LoadedMsrt& m,
-                                                    uint32_t func_index,
-                                                    bool is_entry) const;
-    // P2 phase 2: AArch64 fixed-width backend, frame-resident slots, minimal
-    // deterministic subset. Returns nullptr for anything it cannot emit so
-    // the caller keeps the explicit TRACK_UNRESOLVED contract.
-    std::unique_ptr<NativeFunction> translate_arm64(const LoadedMsrt& m,
-                                                    uint32_t func_index,
-                                                    bool is_entry) const;
     PlatformDesc p_;
 };
 
@@ -173,14 +141,15 @@ private:
 class Executor {
 public:
     static int64_t execute(const NativeFunction& fn, JmsContext* ctx,
-                           void* frame_base);
-    // 3.3 inline CALL: translate every function into ONE RW->RX code page,
-    // patch call displacements by callee index, and enter at `entry`.
-    // On AArch64 the patch is a word-relative BL instead of x86 rel32.
+                           void* frame_base,
+                           const PlatformDesc& p = current_platform());
+    // 3.3 inline CALL: the backend plugin links every function into ONE
+    // RW->RX code page, patches its ISA-specific call displacements by
+    // callee index, and enters at `entry_index`.
     static int64_t execute_program(const std::vector<const NativeFunction*>& funcs,
                                    uint32_t entry_index, JmsContext* ctx,
                                    void* frame_base, uint32_t frame_stride,
-                                   bool aarch64 = false);
+                                   const PlatformDesc& p = current_platform());
 };
 
 // 3.6 / appendix B.2: 40-byte header, all five conditions must match.

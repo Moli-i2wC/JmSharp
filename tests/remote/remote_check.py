@@ -40,6 +40,10 @@ SOURCES = [
     "jer/ffi.h", "jer/runtime.h", "jer/runtime.cpp",
     "jer/filesys.h", "jer/filesys.cpp",
     "jer/platform.h", "jer/native.h", "jer/native.cpp",
+    "jer/backend_api.h", "jer/backend_registry.h", "jer/backend_registry.cpp",
+    "jer/backends/aarch64.h", "jer/backends/rwx.h", "jer/backends/rwx.cpp",
+    "jer/backends/backend_x64.cpp", "jer/backends/backend_arm64.cpp",
+    "jer/backends/backend_riscv.cpp",
     "tests/remote/ffi_stub.cpp",
     "lib/mstring.msh",           # uploaded flat: $include finds it in "."
 ]

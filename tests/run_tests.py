@@ -379,7 +379,10 @@ def build_with_compiler():
     out = BUILD / ("jms.exe" if sys.platform == "win32" else "jms")
     sources = ["jdk/assembler.cpp", "jdk/lexer.cpp", "jdk/parser.cpp",
                "jdk/codegen.cpp", "jer/runtime.cpp", "jer/ffi.cpp",
-               "jer/native.cpp", "cli/main.cpp"]
+               "jer/native.cpp", "jer/backend_registry.cpp",
+               "jer/backends/rwx.cpp", "jer/backends/backend_x64.cpp",
+               "jer/backends/backend_arm64.cpp", "jer/backends/backend_riscv.cpp",
+               "cli/main.cpp"]
     libffi_root = ROOT / "third_party" / "mingw64"
     vendored = (libffi_root / "include" / "ffi.h").is_file()
     cmd = [cc, "-std=c++17", "-O2", "-Wall", "-Wextra", "-I", str(ROOT)]
@@ -2222,6 +2225,63 @@ def run_arm64_arith_emu_check():
     return 1
 
 
+def run_backend_plugin_abi_check():
+    """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
+
+    `jms backends` must report every registered plugin pinned to the same ABI
+    and IR protocol versions; the standalone handshake probe must reject any
+    mismatched ABI, IR protocol, magic, or incomplete vtable before init().
+    """
+    out = invoke(["backends"]).stdout
+    if "ir_protocol=6" not in out or "backend_abi=1" not in out:
+        raise AssertionError("backend ABI/protocol constants drifted: %s" % out)
+    lines = [l for l in out.splitlines() if l.startswith("  ") and "abi=" in l]
+    if len(lines) < 4:
+        raise AssertionError("expected >= 4 registered backend plugins: %s" % out)
+    for l in lines:
+        if "abi=1" not in l or "ir=6" not in l:
+            raise AssertionError("plugin version mismatch: %s" % l)
+    cc = shutil.which("g++") or shutil.which("clang++")
+    if not cc:
+        print("  %-24s OK  (CLI introspection; no C++ compiler for probe)"
+              % "backend ABI v1")
+        return 1
+    BUILD.mkdir(exist_ok=True)
+    exe = BUILD / ("backend_abi_check.exe" if sys.platform == "win32"
+                   else "backend_abi_check")
+    cmd = [cc, "-std=c++17", "-O2", "-I", str(ROOT),
+           str(ROOT / "tests/bench/backend_abi_check.cpp"),
+           str(ROOT / "jer/backend_registry.cpp"), "-o", str(exe)]
+    if sys.platform != "win32":
+        cmd.append("-ldl")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("ABI probe compile failed: %s" % r.stderr[-400:])
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("ABI probe failed (rc=%d): %s %s"
+                             % (r.returncode, r.stdout, r.stderr[-300:]))
+    # Dynamic plugin: build the AArch64 backend as a DSO and load it through
+    # the version-negotiated entry point.
+    plugin = BUILD / ("jms_backend_arm64.dll" if sys.platform == "win32"
+                      else "libjms_backend_arm64.so")
+    dcmd = [cc, "-std=c++17", "-O2", "-shared", "-DJMS_BACKEND_DSO",
+            "-I", str(ROOT), str(ROOT / "jer/backends/backend_arm64.cpp"),
+            str(ROOT / "jer/backends/rwx.cpp"), "-o", str(plugin)]
+    if sys.platform != "win32":
+        dcmd.insert(3, "-fPIC")
+    r = subprocess.run(dcmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("plugin DSO compile failed: %s" % r.stderr[-500:])
+    r = subprocess.run([str(exe), str(plugin)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("dynamic plugin check failed (rc=%d): %s %s"
+                             % (r.returncode, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (ABI v1 / IR v6 handshake + strict refusal + dlopen)"
+          % "backend ABI v1")
+    return 1
+
+
 def invoke(args, expect_ok=True, stdin=None, env=None):
     e = None
     if env:
@@ -2362,7 +2422,8 @@ def main():
                + run_disk_flash_check()
                + run_arm64_emu_check()
                + run_arm64_call_emu_check()
-               + run_arm64_arith_emu_check())
+               + run_arm64_arith_emu_check()
+               + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

@@ -3128,7 +3128,7 @@ NativeFunction* JER::translate(uint32_t func_index, bool is_entry) {
         // the number of opcodes outside the emitted subset, NOT a counter.
         uint32_t pending = 0;
         for (const auto& in : msrt_->functions[func_index].insts)
-            if (!Translator::supports_opcode(in.opcode)) ++pending;
+            if (!tr.supports_opcode(in.opcode)) ++pending;
         st.track = ExecutionTrack::TRACK_UNRESOLVED;
         st.pending_count = pending;
         return nullptr;
@@ -3339,7 +3339,7 @@ RunResult JER::execute(RunOptions opt) {
     if (opt.engine == Engine::NATIVE && program.empty())
         fk(EK_INTERNAL, "a function is TRACK_UNRESOLVED: deterministic "
                        "translation is not available (" +
-                       std::string(Translator::subset_name()) + ")");
+                       std::string(Translator::subset_name(platform_)) + ")");
 
     RunResult r;
     if (!program.empty()) {
@@ -3390,8 +3390,7 @@ RunResult JER::execute(RunOptions opt) {
         ctx.load_desc.stack_base = comps_->stack_area.empty()
             ? nullptr : comps_->stack_area.data();
         r.value = Executor::execute_program(program, entry, &ctx,
-                                            frame.get(), stride,
-                                            platform_.aarch64);
+                                            frame.get(), stride, platform_);
         r.steps = ctx.steps + service.steps_consumed();
         r.engine_used = "native";
         r.native_hash = program[entry] ? program[entry]->hash : 0;

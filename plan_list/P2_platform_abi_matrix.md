@@ -180,6 +180,34 @@
 - 两台 ARM64 真机 native==template 通过 min=42 / service=95 / loop=55 /
   core_calls=120 / imm=1000 / arith=1030 / bitops=70；Unicorn 本地检查同步通过。
 
+## JER / 编译器完全分离 + 后端插件 ABI v1（2026-12-24）
+- **边界冻结**：编译器（`jdk/`）与 JER（`jer/`）只通过 `common/jms_core.h`
+  的 IR/镜像协议连接，新增 `JMS_IR_PROTOCOL_VERSION`（= MSRT_VERSION 6）。
+  `jms_jer` 不再链接任何 `jdk/` 源码（移除了遗留的 `jms_superalloc` 依赖）；
+  `jdk/` 也不包含任何 `jer/` 头文件。
+- **固定 C ABI 插件**：新增 `jer/backend_api.h`，定义 `JMS_BACKEND_ABI_VERSION=1`
+  + `JMS_IR_PROTOCOL_VERSION` 双重版本握手、POD 结构 `JmsBackendInfo` /
+  `JmsBackendVTable` / `JmsNativeCode` / `JmsCallPatch` / `JmsBackendHost`；
+  STL 对象/异常/分配器不跨边界（插件用 malloc/free 管理代码缓冲）。
+  每次翻译、每次整程序启动各一次虚表调用；生成代码仍直接走固定 service
+  站点，**每指令 0 插件开销**。
+- **独立后端**：单体 `jer/native.cpp`（约 3000 行）拆为
+  `jer/backends/backend_x64.cpp`（Win64+SysV）、`backend_arm64.cpp`（含
+  `jer/backends/aarch64.h` 与编码器自检）、`backend_riscv.cpp`（显式拒绝）、
+  共享支持 `jer/backends/rwx.{h,cpp}`。`jer/native.cpp` 只剩协议门面
+  （`Translator` / `Executor` / `UmpCache`）。插件静态注册或运行时由
+  `JMS_BACKEND_PLUGIN` / `JMS_BACKEND_DIR` `dlopen`/`LoadLibrary`；
+  `JMS_BACKEND_DSO` 宏编译出仅导出 `jms_backend_entry(abi, ir)` 的动态插件。
+- CMake 新增 `jms_backend_api` / `jms_backend_support` / `jms_backend_x64` /
+  `jms_backend_arm64` / `jms_backend_riscv` 与 `JMS_BACKEND_X64/ARM64/RISCV`
+  开关，可按平台裁剪成单后端 JER。
+- **可观测性**：`jms backends` 打印协议版本与全部插件描述符；新增
+  `tests/bench/backend_abi_check.cpp`（ABI/IR 版本不匹配、坏 magic、缺槽位
+  必须在 `init()` 前拒绝；动态 `dlopen` 加载 ARM64 DSO 并验证
+  `jms_backend_entry` 对错版本返回 `nullptr`），接入全量回归。
+- **零字节变化**：重构前后 `core_calls` 6 个函数代码哈希完全一致
+  （x86: 527/331/512 字节，ARM64: 240/132/228 字节），UMP 指纹不变。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B 与 ARM64 阶段 1/2/3/4/5/6 全部完成并经真机验证。
-DISPATCH 与 RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6 与 JER 后端插件化
+（ABI v1）全部完成；DISPATCH 与 RISC-V emitter 仍是后续大工程。
