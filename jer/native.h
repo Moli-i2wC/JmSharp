@@ -141,7 +141,9 @@ public:
     //      them); arith hot loop drops from 3 to 2 branches, 648 -> 438 bytes.
     // r33: ARM64 phase 4 — inline ICMP (CMP+CSET) and local control flow
     //      (CBZ/CBNZ + B with PC-relative patch). x86 bytes unchanged.
-    static const char* revision() { return "r33"; }
+    // r34: ARM64 phase 5 — inline BL CALL (frame-layer switch + depth guard)
+    //      and frame SPILL/RELOAD. x86 bytes unchanged.
+    static const char* revision() { return "r34"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never
@@ -171,10 +173,12 @@ public:
     static int64_t execute(const NativeFunction& fn, JmsContext* ctx,
                            void* frame_base);
     // 3.3 inline CALL: translate every function into ONE RW->RX code page,
-    // patch call rel32 displacements by callee index, and enter at `entry`.
+    // patch call displacements by callee index, and enter at `entry`.
+    // On AArch64 the patch is a word-relative BL instead of x86 rel32.
     static int64_t execute_program(const std::vector<const NativeFunction*>& funcs,
                                    uint32_t entry_index, JmsContext* ctx,
-                                   void* frame_base, uint32_t frame_stride);
+                                   void* frame_base, uint32_t frame_stride,
+                                   bool aarch64 = false);
 };
 
 // 3.6 / appendix B.2: 40-byte header, all five conditions must match.

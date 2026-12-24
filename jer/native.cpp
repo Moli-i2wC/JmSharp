@@ -896,20 +896,54 @@ constexpr int32_t a64StepOff   = static_cast<int32_t>(offsetof(NativeContext, se
 // alignment at public interfaces and callee-saved x19/x20/x29/x30 preserved.
 constexpr uint8_t A64_CTX = 19, A64_FRAME = 20;
 
-void a64_prologue(a64::Code& e) {
-    e.emit(a64::subi(31, 31, 32));                    // sub sp,sp,#32
-    e.emit(a64::stp_u(29, 30, 31, 16));               // stp x29,x30,[sp,#16]
-    e.emit(a64::stp_u(A64_CTX, A64_FRAME, 31, 0));    // stp x19,x20,[sp]
-    // NOTE: `add x19,x0,x0` would DOUBLE x0 (2*ctx)! A64 mov-from-reg uses
-    // the zero register as the second source: add x19, x0, xzr.
-    e.emit(a64::addreg(A64_CTX, 0, 31));              // x19 = x0 + 0 = ctx
-    e.emit(a64::addreg(A64_FRAME, 1, 31));            // x20 = x1 + 0 = frame
+// Only the C++ entry receives (ctx, frame_base) in x0/x1. Inline BL CALL
+// targets inherit x19/x20 from their caller, so reloading them would destroy
+// the live context. They still save x29/x30 because BL clobbers LR.
+void a64_prologue(a64::Code& e, bool is_entry) {
+    if (is_entry) {
+        e.emit(a64::subi(31, 31, 32));                // sub sp,sp,#32
+        e.emit(a64::stp_u(29, 30, 31, 16));           // stp x29,x30,[sp,#16]
+        e.emit(a64::stp_u(A64_CTX, A64_FRAME, 31, 0));// stp x19,x20,[sp]
+        // NOTE: `add x19,x0,x0` would DOUBLE x0 (2*ctx)! A64 mov-from-reg
+        // uses the zero register as second source: add x19, x0, xzr.
+        e.emit(a64::addreg(A64_CTX, 0, 31));          // x19 = x0 + 0 = ctx
+        e.emit(a64::addreg(A64_FRAME, 1, 31));        // x20 = x1 + 0 = frame
+    } else {
+        e.emit(a64::subi(31, 31, 16));                // sub sp,sp,#16
+        e.emit(a64::stp_u(29, 30, 31, 0));            // stp x29,x30,[sp]
+    }
 }
-void a64_epilogue(a64::Code& e) {
-    e.emit(a64::ldp_u(A64_CTX, A64_FRAME, 31, 0));    // ldp x19,x20,[sp]
-    e.emit(a64::ldp_u(29, 30, 31, 16));               // ldp x29,x30,[sp,#16]
-    e.emit(a64::addi(31, 31, 32));                    // add sp,sp,#32
+void a64_epilogue(a64::Code& e, bool is_entry) {
+    if (is_entry) {
+        e.emit(a64::ldp_u(A64_CTX, A64_FRAME, 31, 0));// ldp x19,x20,[sp]
+        e.emit(a64::ldp_u(29, 30, 31, 16));           // ldp x29,x30,[sp,#16]
+        e.emit(a64::addi(31, 31, 32));                // add sp,sp,#32
+    } else {
+        e.emit(a64::ldp_u(29, 30, 31, 0));            // ldp x29,x30,[sp]
+        e.emit(a64::addi(31, 31, 16));                // add sp,sp,#16
+    }
     e.emit(a64::RET);
+}
+// Inline CALL: x20 is the current frame layer base. Check it against
+// ctx->load_desc.frame_limit, advance by one stride, BL to the callee (patched
+// by Executor once all functions sit in the shared code page), then restore.
+// The depth check is a single compare (no memory RMW chain), matching x86.
+size_t a64_inline_call(a64::Code& e, uint32_t stride, uint32_t callee,
+                       std::vector<size_t>& error_fixups,
+                       std::vector<std::pair<size_t, uint32_t>>& call_patches) {
+    const int32_t limit_off =
+        static_cast<int32_t>(offsetof(NativeContext, load_desc.frame_limit));
+    e.emit(a64::ldr_u(0, A64_CTX, limit_off));        // x0 = frame_limit
+    e.emit(a64::cmp_reg(A64_FRAME, 0));               // cmp x20, x0
+    const size_t depth_fix = e.here();
+    e.emit(a64::b_cond(12, 0));                       // b.gt error (GT=12)
+    error_fixups.push_back(depth_fix);
+    e.emit(a64::addi(A64_FRAME, A64_FRAME, stride));  // x20 += stride
+    const size_t bl_word = e.here();
+    e.emit(a64::bl_imm(0));                           // patched by Executor
+    call_patches.push_back({bl_word * 4, callee});    // byte offset in code
+    e.emit(a64::subi(A64_FRAME, A64_FRAME, stride));  // x20 -= stride
+    return bl_word;
 }
 // Load a 64-bit immediate with MOVZ/MOVK (4 x 16-bit lanes).
 void a64_mov64(a64::Code& e, uint8_t rd, uint64_t v) {
@@ -952,18 +986,17 @@ void a64_store_slot(a64::Code& e, uint8_t i) {
 std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
                                                             uint32_t func_index,
                                                             bool is_entry) const {
-    (void)is_entry;   // minimal subset emits the same AAPCS64 prologue for all
     const LoadedFunction& fn = m.functions[func_index];
     // Whitelist: ALU ops emitted inline, plus any op whose effect lives in
     // the service layer (pool / logic stack / DIV / MOD / LOAD / STORE ...).
-    // Phase 4 adds local control flow (JUMP / BRANCH_*); CALL/DISPATCH still
-    // stay TRACK_UNRESOLVED.
+    // Phase 4 added local control flow; phase 5 adds inline BL CALL and frame
+    // SPILL/RELOAD. DISPATCH still uses the service call.
     auto inline_op = [](uint8_t op) {
         switch (op) {
             case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
             case IR_ADD: case IR_SUB: case IR_MUL: case IR_RET: case IR_RET_VOID:
             case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
-            case IR_ICMP:
+            case IR_ICMP: case IR_SPILL: case IR_RELOAD: case IR_CALL:
                 return true;
             default: return false;
         }
@@ -983,8 +1016,9 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
     if (func_index > 0xFFFF || fn.insts.size() > 0xFFFF) return nullptr;
 
     a64::Code e;
-    a64_prologue(e);
+    a64_prologue(e, is_entry);
     std::vector<size_t> error_fixups;
+    std::vector<std::pair<size_t, uint32_t>> call_patches;
     // Phase 4: map each IR pc to the word index of its first emitted insn,
     // and collect branch slots to patch once all targets are known.
     std::vector<size_t> ir_word(fn.insts.size() + 1, 0);
@@ -1030,13 +1064,38 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
             case IR_RET:
                 a64_load_slot(e, s1);                       // x0 = result
                 e.emit(a64::str_u(0, A64_CTX, a64ResultOff)); // ctx->result
-                a64_epilogue(e);
+                a64_epilogue(e, is_entry);
                 break;
             case IR_RET_VOID:
                 e.emit(a64::movz(0, 0, 0));
                 e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
-                a64_epilogue(e);
+                a64_epilogue(e, is_entry);
                 break;
+            case IR_CALL: {
+                const uint32_t callee = static_cast<uint32_t>(in.imm);
+                if (callee >= m.functions.size()) return nullptr;
+                a64_inline_call(e, frame_stride(m), callee,
+                                error_fixups, call_patches);
+                // x0 still holds the callee's return value across the
+                // epilogue (ldp restores x19/x20/x29/x30, never x0).
+                a64_store_slot(e, d);
+                break;
+            }
+            case IR_SPILL: case IR_RELOAD: {
+                // Frame slots live at [x20 + imm*8]; x20 holds frame_base
+                // (set in prologue). x86 uses r12 for the same purpose.
+                // Unsigned-offset LDR/STR has imm12 scaled by 8 (max 32760).
+                if (in.imm < 0 || in.imm > 4095) return nullptr;
+                const int32_t off = static_cast<int32_t>(in.imm * 8);
+                if (in.opcode == IR_SPILL) {
+                    a64_load_slot(e, s1);                   // x0 = src slot
+                    e.emit(a64::str_u(0, A64_FRAME, off));  // frame[imm] = x0
+                } else {
+                    e.emit(a64::ldr_u(0, A64_FRAME, off));  // x0 = frame[imm]
+                    a64_store_slot(e, d);                   // dst slot = x0
+                }
+                break;
+            }
             case IR_ICMP: {
                 // JMS cmp_flag: 0== 1!= 2< 3<= 4> 5>=  -> A64 cond
                 static const uint8_t kCond[6] = { 0, 1, 11, 13, 12, 10 };
@@ -1086,7 +1145,7 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
     ir_word[fn.insts.size()] = e.here();
     e.emit(a64::movz(0, 0, 0));
     e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
-    a64_epilogue(e);
+    a64_epilogue(e, is_entry);
     for (const auto& fx : branch_fixups) {
         const size_t target = (fx.target_pc >= 0 &&
                                static_cast<size_t>(fx.target_pc) <= fn.insts.size())
@@ -1095,15 +1154,19 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
         if (fx.is_b) e.patch_branch(fx.slot, target, a64::B_IMM);
         else e.patch_cbz(fx.slot, target);
     }
-    // Cold error block: service returned non-zero -> ctx->error = code,
-    // result 0, then the same epilogue. All cbnz fixups land here.
+    // Cold error block: service returned non-zero OR CALL depth exceeded ->
+    // ctx->error = code, result 0, then the same epilogue. All cbnz/b.gt
+    // fixups land here.
     {
         const size_t err = e.here();
-        // w0 still holds the service status; store its low 32 bits to error.
+        // Code 2 = service reported an error (code 1 is reserved for step
+        // limit); runtime_result() consults service_self->last_error for the
+        // precise message. Matches x86 emit_error_return(e, 2).
+        e.emit(a64::movz(0, 2, 0, false));                    // w0 = 2
         e.emit(a64::str_u(0, A64_CTX, a64ErrorOff, false));   // str w0,[x19+error]
         e.emit(a64::movz(0, 0, 0));
         e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
-        a64_epilogue(e);
+        a64_epilogue(e, is_entry);
         for (size_t at : error_fixups) e.patch_cbz(at, err);
     }
 
@@ -1112,6 +1175,7 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
     nf->code = e.bytes();
     nf->frame_slots = std::max<uint32_t>(fn.spill_count, 1);
     nf->frame_size = nf->frame_slots * SLOT_BYTES;
+    nf->call_patches = std::move(call_patches);
     nf->hash = native_code_hash(nf->code);
     return nf;
 }
@@ -2726,7 +2790,8 @@ static int64_t runtime_result(JmsContext* ctx) {
 // needed; frame layers live in a caller-provided contiguous area.
 int64_t Executor::execute_program(const std::vector<const NativeFunction*>& funcs,
                                   uint32_t entry_index, JmsContext* ctx,
-                                  void* frame_base, uint32_t /*frame_stride*/) {
+                                  void* frame_base, uint32_t /*frame_stride*/,
+                                  bool aarch64) {
     if (!ctx || entry_index >= funcs.size() || !funcs[entry_index]) return 0;
     std::vector<uint32_t> offsets(funcs.size(), 0);
     std::vector<uint8_t> code;
@@ -2742,9 +2807,17 @@ int64_t Executor::execute_program(const std::vector<const NativeFunction*>& func
             const size_t at = offsets[i] + cp.first;
             if (at + 4 > code.size())
                 throw JmsError("inline CALL patch outside the code page");
-            const int64_t rel = static_cast<int64_t>(offsets[cp.second]) -
-                                static_cast<int64_t>(at + 4);
-            const uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(rel));
+            uint32_t u = 0;
+            if (aarch64) {
+                // AArch64 BL imm26 is word-relative from the BL's own address.
+                const int64_t words = (static_cast<int64_t>(offsets[cp.second]) -
+                                       static_cast<int64_t>(at)) / 4;
+                u = a64::bl_imm(static_cast<int32_t>(words));
+            } else {
+                const int64_t rel = static_cast<int64_t>(offsets[cp.second]) -
+                                    static_cast<int64_t>(at + 4);
+                u = static_cast<uint32_t>(static_cast<int32_t>(rel));
+            }
             for (int k = 0; k < 4; ++k)
                 code[at + k] = static_cast<uint8_t>((u >> (8 * k)) & 0xFF);
         }

@@ -65,6 +65,9 @@ jobs:
           # P2 phase 4: while-loop control flow, expected result 55.
           ./build/jms build tests/bench/arm64_loop.jms build/arm64_loop.msrt >/dev/null
           python3 tests/bench/arm64_emu_check.py ./build/jms build/arm64_loop.msrt 55
+          # P2 phase 5: inline BL CALL + frame SPILL/RELOAD + depth guard.
+          ./build/jms build examples/core_calls.jms build/core_calls.msrt >/dev/null
+          python3 tests/bench/arm64_call_emu_check.py ./build/jms build/core_calls.msrt 120
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |
@@ -157,6 +160,17 @@ jobs:
           N3=$(grep 'result =' nat3.txt || true)
           test "$T3" = "$N3"
           echo "$N3" | grep -q 'result = 55'
+          # P2 phase 5: inline BL CALL + frame SPILL/RELOAD on real ARM64.
+          JMS_ARM64_EMITTER=1 ./build/jms native build/core_calls.msrt --platform=arm64 | tee native_call.txt
+          grep -q 'inline_calls=3' native_call.txt
+          ./build/jms run build/core_calls.msrt --platform=arm64 --engine=template > tpl4.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/core_calls.msrt --platform=arm64 --engine=native > nat4.txt 2>&1 || true
+          echo "--- call template ---"; cat tpl4.txt
+          echo "--- call native ---"; cat nat4.txt
+          T4=$(grep 'result =' tpl4.txt || true)
+          N4=$(grep 'result =' nat4.txt || true)
+          test "$T4" = "$N4"
+          echo "$N4" | grep -q 'result = 120'
 
   macos-arm64:
     name: macOS arm64 - template stub + explicit emitter refusal
@@ -234,6 +248,17 @@ jobs:
           N3=$(grep 'result =' nat3.txt || true)
           test "$T3" = "$N3"
           echo "$N3" | grep -q 'result = 55'
+          # P2 phase 5: inline BL CALL + frame SPILL/RELOAD on Apple Silicon.
+          JMS_ARM64_EMITTER=1 ./build/jms native build/core_calls.msrt | tee native_call.txt
+          grep -q 'inline_calls=3' native_call.txt
+          ./build/jms run build/core_calls.msrt --engine=template > tpl4.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/core_calls.msrt --engine=native > nat4.txt 2>&1 || true
+          echo "--- call template ---"; cat tpl4.txt
+          echo "--- call native ---"; cat nat4.txt
+          T4=$(grep 'result =' tpl4.txt || true)
+          N4=$(grep 'result =' nat4.txt || true)
+          test "$T4" = "$N4"
+          echo "$N4" | grep -q 'result = 120'
 
   windows-msvc:
     name: Windows - MSVC 2026 CMake path

@@ -1009,12 +1009,22 @@ int cmd_run(int argc, char** argv) {
 int cmd_native(int argc, char** argv) {
     if (argc < 3) return usage(false);
     std::string platform_name;
-    if (argc > 3 && std::string(argv[3]).rfind("--platform=", 0) == 0) {
-        platform_name = std::string(argv[3]).substr(11);
-        if (!platform_name_known(platform_name)) {
-            std::cerr << "unknown platform: " << platform_name
-                      << " (win64, sysv, arm64, riscv)\n";
-            return 1;
+    // `--entry-index=N` makes `native` emit the exact execution program:
+    // only that function gets the C++ ABI prologue; inline CALL targets get
+    // the callee prologue. Without it, legacy behavior (all entry prologues)
+    // is kept for INV-1 hash comparison.
+    int entry_index = -1;
+    for (int a = 3; a < argc; ++a) {
+        const std::string arg = argv[a];
+        if (arg.rfind("--platform=", 0) == 0) {
+            platform_name = arg.substr(11);
+            if (!platform_name_known(platform_name)) {
+                std::cerr << "unknown platform: " << platform_name
+                          << " (win64, sysv, arm64, riscv)\n";
+                return 1;
+            }
+        } else if (arg.rfind("--entry-index=", 0) == 0) {
+            entry_index = std::atoi(arg.c_str() + 14);
         }
     }
     if (platform_name.empty()) {
@@ -1027,7 +1037,8 @@ int cmd_native(int argc, char** argv) {
     const auto& prog = jer.program();
     size_t inline_calls = 0;
     for (uint32_t i = 0; i < prog.functions.size(); ++i) {
-        NativeFunction* nf = jer.translate(i);
+        NativeFunction* nf = jer.translate(i, entry_index < 0 ||
+                                           static_cast<int>(i) == entry_index);
         const FunctionState& st = jer.states()[i];
         std::cout << "func[" << i << "] " << prog.functions[i].name
                   << "  track=" << (nf ? "TRANSLATED" : "UNRESOLVED")
@@ -1090,6 +1101,10 @@ static bool aarch64_encoder_selftest() {
         { b_imm(1),          0x14000001u, "b +1word" },
         { bl_imm(2),         0x94000002u, "bl +2words" },
         { b_cond(0, 4),      0x54000080u, "b.eq +4words" },
+        { b_cond(12, 0),     0x5400000Cu, "b.gt +0" },
+        { cmp_reg(20, 0),    0xEB00029Fu, "cmp x20,x0" },
+        { str_u(0, 20, 16),  0xF9000A80u, "str x0,[x20,#16]" },
+        { ldr_u(0, 20, 24),  0xF9400E80u, "ldr x0,[x20,#24]" },
         { RET,               0xD65F03C0u, "ret" },
         { NOP,               0xD503201Fu, "nop" },
     };
@@ -1108,6 +1123,15 @@ static bool aarch64_encoder_selftest() {
     code.patch_branch(at, 3, B_IMM);
     if (code.w[at] != 0x14000003u) {
         std::cerr << "selftest failed: AArch64 branch patch\n";
+        return false;
+    }
+    // B.cond shares the imm19 field with CBNZ, so patch_cbz also repairs the
+    // CALL depth guard's b.gt without destroying its condition code.
+    Code c3;
+    c3.emit(b_cond(12, 0));
+    c3.patch_cbz(0, 5);
+    if (c3.w[0] != 0x540000ACu) {
+        std::cerr << "selftest failed: AArch64 b.gt patch\n";
         return false;
     }
     // Little-endian flatten: RET -> C0 03 5F D6.

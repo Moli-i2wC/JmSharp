@@ -3390,7 +3390,8 @@ RunResult JER::execute(RunOptions opt) {
         ctx.load_desc.stack_base = comps_->stack_area.empty()
             ? nullptr : comps_->stack_area.data();
         r.value = Executor::execute_program(program, entry, &ctx,
-                                            frame.get(), stride);
+                                            frame.get(), stride,
+                                            platform_.aarch64);
         r.steps = ctx.steps + service.steps_consumed();
         r.engine_used = "native";
         r.native_hash = program[entry] ? program[entry]->hash : 0;

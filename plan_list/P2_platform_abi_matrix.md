@@ -127,7 +127,32 @@
   Linux x64 emu + 两台 ARM64 真机 native==template 步骤。
 - UMP revision r32→r33（AArch64 发射字节变化）。
 
+## ARM64 阶段 5（2026-12-24，内联 BL CALL + 帧 SPILL/RELOAD）
+- `translate_arm64` 白名单加入 `IR_SPILL`/`IR_RELOAD`（`[x20 + imm*8]`，
+  imm12 上界 4095）与 `IR_CALL`（内联 `BL`，不再走 service stub）。
+- `a64_prologue`/`a64_epilogue` 按 `is_entry` 区分：仅 C++ 入口从 x0/x1 装载
+  x19=ctx / x20=frame_base 并保存 x19/x20；内联 CALL 目标只保存 x29/x30（LR），
+  继承调用者的 x19/x20，避免破坏活跃上下文。
+- `a64_inline_call` 与 x86 保持同构：比较 `x20` 与
+  `ctx->load_desc.frame_limit`（单次读，无 RMW 链），`b.gt` 跳冷错误块；
+  `x20 += stride` → `BL` → `x20 -= stride`；返回值直接由 x0 落到目的槽，
+  省掉一次 `ctx->result` 内存回读。
+- 冷错误块统一写 `error=2`（1 保留给步数上限），与 x86 语义一致，保证
+  `runtime_result()` 取 `last_error` 的精确报错文本而非误报步数超限。
+- `Executor::execute_program` 增加 `aarch64` 参数：按 word 相对编码 patch
+  `BL imm26`（x86 仍 patch rel32）。`JER::run` 传入 `platform_.aarch64`。
+- `cli/main.cpp` 的 `native` 命令新增 `--entry-index=N`（可选），用于导出与
+  实际执行程序一致的 prologue 布局；不传时维持旧行为以兼容 INV-1 哈希对比。
+- selftest 增加 `b.gt`/`cmp x20`/`str|ldr [x20,#imm]`/`patch_cbz` 断言（全经
+  capstone 解码核对）。
+- 新增 `tests/bench/arm64_call_emu_check.py`：Unicorn 直接执行 `core_calls`
+  的三函数合并代码页（BL patch + 深度守卫 + SPILL/RELOAD），得 `result=120`、
+  `error=0`、深度守卫触发 `error=2`、capstone 无异常、无 service `blr`；
+  已接入 `run_tests.py` guard 与 Linux x64 CI。两台 ARM64 真机 CI 增加
+  `core_calls` native==template=120 与 `inline_calls=3` 检查。
+- UMP revision r33→r34（AArch64 发射字节变化，x86-64 字节不变）。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B、arith 提速与 ARM64 阶段 1/2/3 全部完成并经
-真机验证；阶段 4（本地控制流）本地 Unicorn 已验证、待推送后云端真机确认。
-CALL/DISPATCH 与 RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证、云端 A/B 与 ARM64 阶段 1/2/3/4/5 全部完成；阶段 5
+本地 Unicorn 已验证 result=120 + 深度守卫，待推送后云端两台 ARM64 真机确认。
+DISPATCH 与 RISC-V emitter 仍是后续大工程。
