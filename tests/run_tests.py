@@ -2146,6 +2146,8 @@ def run_arm64_emu_check():
         ("tests/bench/arm64_service.jms", "arm64_service_emu_check.py", "arm64_service.msrt", None),
         # Phase 4: while-loop control flow (ICMP + BRANCH_FALSE + JUMP).
         ("tests/bench/arm64_loop.jms", "arm64_emu_check.py", "arm64_loop.msrt", "55"),
+        # Phase 5b: folded ADD/SUB/ICMP constants beyond imm12 (>4095).
+        ("tests/bench/arm64_imm.jms", "arm64_emu_check.py", "arm64_imm.msrt", "1000"),
     ]
     n = 0
     for src, script, img, expected in checks:
@@ -2163,7 +2165,7 @@ def run_arm64_emu_check():
             raise AssertionError("arm64 emu check failed: %s\n%s%s"
                                  % (script, r.stdout, r.stderr[-300:]))
         n += 1
-    print("  %-24s OK  (inline + service-call + loop, Unicorn)" % "arm64 emu")
+    print("  %-24s OK  (inline + service-call + loop + imm12, Unicorn)" % "arm64 emu")
     return n
 
 
@@ -2189,6 +2191,34 @@ def run_arm64_call_emu_check():
                              % (r.stdout, r.stderr[-300:]))
     print("  %-24s OK  (inline BL CALL + SPILL/RELOAD + depth guard, Unicorn)"
           % "arm64 call emu")
+    return 1
+
+
+def run_arm64_arith_emu_check():
+    """P2 phase 6: ARM64 inline SDIV/MSUB + bitops vs service fallback."""
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "arm64 arith emu")
+        return 0
+    cases = [("tests/bench/arm64_arith.jms", "arm64_arith.msrt", "1030"),
+             ("tests/bench/arm64_bitops.msa", "arm64_bitops.msrt", "70")]
+    for src, img, expected in cases:
+        b = invoke(["build", str(ROOT / src), str(BUILD / img)], expect_ok=False)
+        if b.returncode != 0:
+            raise AssertionError("arm64 arith emu build failed: %s\n%s"
+                                 % (src, b.stderr[-200:]))
+        r = subprocess.run(
+            [sys.executable,
+             str(ROOT / "tests" / "bench" / "arm64_arith_emu_check.py"),
+             str(BIN), str(BUILD / img), expected],
+            capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AssertionError("arm64 arith emu check failed: %s\n%s%s"
+                                 % (src, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline SDIV/MSUB + bitops + service fallback, Unicorn)"
+          % "arm64 arith emu")
     return 1
 
 
@@ -2331,7 +2361,8 @@ def main():
                + run_cold_access_check()
                + run_disk_flash_check()
                + run_arm64_emu_check()
-               + run_arm64_call_emu_check())
+               + run_arm64_call_emu_check()
+               + run_arm64_arith_emu_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

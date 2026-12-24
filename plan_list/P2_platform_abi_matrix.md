@@ -152,7 +152,30 @@
   `core_calls` native==template=120 与 `inline_calls=3` 检查。
 - UMP revision r33→r34（AArch64 发射字节变化，x86-64 字节不变）。
 
+## ARM64 阶段 6（2026-12-24，imm12 修复 + 内联除法/位运算）
+- **P0 正确性问题修复**：`ADDI`/`SUBI`/`CMPI` 只接受无符号 12 位立即数，
+  原先对 >4095 的折叠常量静默截断。现在超出范围（或负数）时用
+  `a64_mov64` 把常量装入 x1，再走 `addreg`/`subreg`/`cmp_reg`。
+  `IR_ADD`/`IR_SUB`/`IR_ICMP` 全部覆盖；`frame_stride(m)` 也加 4095 上界保护。
+- 新增 AArch64 编码器 `SDIV`/`MSUB`/`AND`/`ORR`/`EOR`/`ORN`，全部经 capstone
+  解码核对并加入 `selftest` 断言。
+- `IR_DIV`/`IR_MOD` 常量除数（c != 0 且 c != -1）内联为 `SDIV`（MOD 再接
+  `MSUB`），对全部 64 位被除数精确匹配 C++ 截断语义，且无需零/溢出检查；
+  寄存器除数仍走 service 慢路径保留两条错误检查。
+- `IR_AND`/`IR_OR`/`IR_XOR`/`IR_NEG`/`IR_NOT` 全部内联，消除这些指令的
+  service 往返。
+- 新增本地 Unicorn 用例 `arm64_imm.jms`（6000/7000/10000 折叠常量，
+  result=1000）、`arm64_arith.jms`（SDIV/MSUB + 大立即数 + 变量除数
+  service 回退，result=1030）、`arm64_bitops.msa`（AND/OR/XOR/NEG/NOT，
+  result=70），接入 `run_tests.py` guard、Linux x64 CI 与两台 ARM64 真机 CI。
+- UMP revision r34→r35（AArch64 发射字节变化，x86-64 字节不变）。
+
+## 云端验证（6708804，阶段 5）
+- Linux x64 / Linux ARM64 / Windows MSVC 三套 CI 全 success；Linux ARM64 真机
+  `core_calls` native==template=120、`inline_calls=3`、深度守卫全部通过。
+- macOS arm64 job 因 runner 排队超时被取消（基础设施原因，非代码失败）。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B 与 ARM64 阶段 1/2/3/4/5 全部完成；阶段 5
-本地 Unicorn 已验证 result=120 + 深度守卫，待推送后云端两台 ARM64 真机确认。
+矩阵清单、回退验证、云端 A/B 与 ARM64 阶段 1/2/3/4/5 全部完成并经真机验证；
+阶段 6 本地 Unicorn 已验证，待推送后云端真机确认。
 DISPATCH 与 RISC-V emitter 仍是后续大工程。

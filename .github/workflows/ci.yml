@@ -68,6 +68,14 @@ jobs:
           # P2 phase 5: inline BL CALL + frame SPILL/RELOAD + depth guard.
           ./build/jms build examples/core_calls.jms build/core_calls.msrt >/dev/null
           python3 tests/bench/arm64_call_emu_check.py ./build/jms build/core_calls.msrt 120
+          # imm12 boundary: folded constants > 4095 must not be truncated.
+          ./build/jms build tests/bench/arm64_imm.jms build/arm64_imm.msrt >/dev/null
+          python3 tests/bench/arm64_emu_check.py ./build/jms build/arm64_imm.msrt 1000
+          # P2 phase 6: inline SDIV/MSUB + bitops vs service fallback.
+          ./build/jms build tests/bench/arm64_arith.jms build/arm64_arith.msrt >/dev/null
+          python3 tests/bench/arm64_arith_emu_check.py ./build/jms build/arm64_arith.msrt 1030
+          ./build/jms build tests/bench/arm64_bitops.msa build/arm64_bitops.msrt >/dev/null
+          python3 tests/bench/arm64_arith_emu_check.py ./build/jms build/arm64_bitops.msrt 70
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |
@@ -171,6 +179,29 @@ jobs:
           N4=$(grep 'result =' nat4.txt || true)
           test "$T4" = "$N4"
           echo "$N4" | grep -q 'result = 120'
+          # imm12 boundary (>4095 folded constants).
+          ./build/jms build tests/bench/arm64_imm.jms build/arm64_imm.msrt >/dev/null
+          ./build/jms run build/arm64_imm.msrt --platform=arm64 --engine=template > tpl5.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_imm.msrt --platform=arm64 --engine=native > nat5.txt 2>&1 || true
+          T5=$(grep 'result =' tpl5.txt || true)
+          N5=$(grep 'result =' nat5.txt || true)
+          test "$T5" = "$N5"
+          echo "$N5" | grep -q 'result = 1000'
+          # P2 phase 6: inline SDIV/MSUB + bitops on real ARM64.
+          ./build/jms build tests/bench/arm64_arith.jms build/arm64_arith.msrt >/dev/null
+          ./build/jms run build/arm64_arith.msrt --platform=arm64 --engine=template > tpl6.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_arith.msrt --platform=arm64 --engine=native > nat6.txt 2>&1 || true
+          T6=$(grep 'result =' tpl6.txt || true)
+          N6=$(grep 'result =' nat6.txt || true)
+          test "$T6" = "$N6"
+          echo "$N6" | grep -q 'result = 1030'
+          ./build/jms build tests/bench/arm64_bitops.msa build/arm64_bitops.msrt >/dev/null
+          ./build/jms run build/arm64_bitops.msrt --platform=arm64 --engine=template > tpl7.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_bitops.msrt --platform=arm64 --engine=native > nat7.txt 2>&1 || true
+          T7=$(grep 'result =' tpl7.txt || true)
+          N7=$(grep 'result =' nat7.txt || true)
+          test "$T7" = "$N7"
+          echo "$N7" | grep -q 'result = 70'
 
   macos-arm64:
     name: macOS arm64 - template stub + explicit emitter refusal
@@ -259,6 +290,29 @@ jobs:
           N4=$(grep 'result =' nat4.txt || true)
           test "$T4" = "$N4"
           echo "$N4" | grep -q 'result = 120'
+          # imm12 boundary (>4095 folded constants).
+          ./build/jms build tests/bench/arm64_imm.jms build/arm64_imm.msrt >/dev/null
+          ./build/jms run build/arm64_imm.msrt --engine=template > tpl5.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_imm.msrt --engine=native > nat5.txt 2>&1 || true
+          T5=$(grep 'result =' tpl5.txt || true)
+          N5=$(grep 'result =' nat5.txt || true)
+          test "$T5" = "$N5"
+          echo "$N5" | grep -q 'result = 1000'
+          # P2 phase 6: inline SDIV/MSUB + bitops on Apple Silicon.
+          ./build/jms build tests/bench/arm64_arith.jms build/arm64_arith.msrt >/dev/null
+          ./build/jms run build/arm64_arith.msrt --engine=template > tpl6.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_arith.msrt --engine=native > nat6.txt 2>&1 || true
+          T6=$(grep 'result =' tpl6.txt || true)
+          N6=$(grep 'result =' nat6.txt || true)
+          test "$T6" = "$N6"
+          echo "$N6" | grep -q 'result = 1030'
+          ./build/jms build tests/bench/arm64_bitops.msa build/arm64_bitops.msrt >/dev/null
+          ./build/jms run build/arm64_bitops.msrt --engine=template > tpl7.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_bitops.msrt --engine=native > nat7.txt 2>&1 || true
+          T7=$(grep 'result =' tpl7.txt || true)
+          N7=$(grep 'result =' nat7.txt || true)
+          test "$T7" = "$N7"
+          echo "$N7" | grep -q 'result = 70'
 
   windows-msvc:
     name: Windows - MSVC 2026 CMake path

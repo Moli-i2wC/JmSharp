@@ -1,13 +1,14 @@
 // EXPECT 95
-// P2 phase 3: ARM64 service-call path. DIV/MOD are not emitted inline on the
-// AArch64 backend; they go through the fixed service site (AAPCS64 x0..x3 +
-// blr service_step). Frame-resident slots need no sync around the call.
-// 10+32=42; 47/7=6; 47%7=5; 42+6*8+5=95.
+// P2 phase 3/6: ARM64 service-call path. Variable-divisor DIV/MOD still go
+// through the fixed service site (AAPCS64 x0..x3 + blr service_step), while
+// constant divisors are now inline SDIV/MSUB. Frame-resident slots need no
+// sync around the call. 10+32=42; 47/7=6; 47%7=5; 42+6*8+5=95.
 int main() {
     int a = 10;
     int b = 32;
     int sum = a + b;
-    int q = 47 / 7;
-    int r = 47 % 7;
+    int div = 7;
+    int q = 47 / div;
+    int r = 47 % div;
     return sum + q * 8 + r;
 }

@@ -143,7 +143,9 @@ public:
     //      (CBZ/CBNZ + B with PC-relative patch). x86 bytes unchanged.
     // r34: ARM64 phase 5 — inline BL CALL (frame-layer switch + depth guard)
     //      and frame SPILL/RELOAD. x86 bytes unchanged.
-    static const char* revision() { return "r34"; }
+    // r35: ARM64 phase 6 — inline constant DIV/MOD (SDIV/MSUB), AND/OR/XOR/
+    //      NEG/NOT, and imm12-safe ADD/SUB/ICMP. x86 bytes unchanged.
+    static const char* revision() { return "r35"; }
     const PlatformDesc& platform() const { return p_; }
 private:
     // 3.4: two static emission strategies chosen only by PlatformDesc, never

@@ -1,0 +1,12 @@
+// EXPECT 1000
+// ARM64 imm12 boundary: folded ADD/SUB/ICMP constants > 4095 must be
+// materialised with MOVZ/MOVK instead of silently truncated by ADDI/SUBI/CMPI.
+int main() {
+    int x = 10000;
+    x = x - 6000;
+    x = x + 7000;
+    if (x > 10000) {
+        return x - 10000;
+    }
+    return 0;
+}

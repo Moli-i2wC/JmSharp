@@ -34,6 +34,12 @@ inline constexpr uint32_t SUBREG_W = 0x4B000000u;
 inline constexpr uint32_t SUBREG_X = 0xCB000000u;
 inline constexpr uint32_t MADD_W = 0x1B000000u;
 inline constexpr uint32_t MADD_X = 0x9B000000u;
+inline constexpr uint32_t MSUB_X = 0x9B008000u;  // Rd = Ra - Rn*Rm
+inline constexpr uint32_t SDIV_X = 0x9AC00C00u;  // signed 64-bit divide
+inline constexpr uint32_t ANDREG_X = 0x8A000000u;
+inline constexpr uint32_t ORRREG_X = 0xAA000000u;
+inline constexpr uint32_t EORREG_X = 0xCA000000u;
+inline constexpr uint32_t ORNREG_X = 0xAA200000u; // ORN Rn=ZR => MVN
 // NOTE: verified with capstone. Unsigned-offset STR/LDR are 0xF9/0xFD...
 // (0xF8... is the PRE-INDEX family and silently writes back the base!).
 inline constexpr uint32_t LDR_U_W = 0xB9400000u;  // unsigned offset, scale 4
@@ -87,6 +93,31 @@ inline uint32_t subreg(uint8_t rd, uint8_t rn, uint8_t rm, bool x = true) {
 inline uint32_t mul(uint8_t rd, uint8_t rn, uint8_t rm, bool x = true) {
     return (x ? MADD_X : MADD_W) | (uint32_t(rm & 31) << 16) |
            (31u << 10) | (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+// Rd = Ra - Rn * RM (MSUB; with Ra=Rd gives the remainder after SDIV).
+inline uint32_t msub(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+    return MSUB_X | (uint32_t(rm & 31) << 16) | (uint32_t(ra & 31) << 10) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t sdiv(uint8_t rd, uint8_t rn, uint8_t rm) {
+    return SDIV_X | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t andreg(uint8_t rd, uint8_t rn, uint8_t rm) {
+    return ANDREG_X | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t orrreg(uint8_t rd, uint8_t rn, uint8_t rm) {
+    return ORRREG_X | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t eorreg(uint8_t rd, uint8_t rn, uint8_t rm) {
+    return EORREG_X | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t ornreg(uint8_t rd, uint8_t rn, uint8_t rm) {
+    return ORNREG_X | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
 }
 inline uint32_t ldr_u(uint8_t rt, uint8_t rn, uint32_t byte_off, bool x = true) {
     const uint32_t scale = x ? 8 : 4;

@@ -42,11 +42,11 @@ if not code_hex:
 code = bytes.fromhex(code_hex)
 
 md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
-BASE, STACK, CTX = 0x100000, 0x200000, 0x10FC00
+BASE, STACK, CTX, FRAME = 0x100000, 0x200000, 0x10FC00, 0x300000
 kRegOff = 112
 mu = Uc(UC_ARCH_ARM64, UC_MODE_LITTLE_ENDIAN)
-mu.mem_map(BASE, 0x10000); mu.mem_map(STACK, 0x10000)
-mu.mem_write(BASE, code); mu.mem_write(CTX, bytes(1024))
+mu.mem_map(BASE, 0x10000); mu.mem_map(STACK, 0x10000); mu.mem_map(FRAME, 0x10000)
+mu.mem_write(BASE, code); mu.mem_write(CTX, bytes(1024)); mu.mem_write(FRAME, bytes(4096))
 # Initialize NativeContext's service fields so the emitted `ldr x0,[x19,#32]`
 # and `ldr x4,[x19,#40]` load non-zero, identifiable values.
 SELF_VAL = 0x12340000
@@ -54,7 +54,7 @@ STEP_VAL = 0x12345000
 mu.mem_write(CTX + 32, struct.pack("<Q", SELF_VAL))
 mu.mem_write(CTX + 40, struct.pack("<Q", STEP_VAL))
 mu.reg_write(UC_ARM64_REG_X0, CTX)
-mu.reg_write(UC_ARM64_REG_X1, 0)
+mu.reg_write(UC_ARM64_REG_X1, FRAME)
 mu.reg_write(UC_ARM64_REG_SP, STACK + 0x8000)
 mu.reg_write(UC_ARM64_REG_LR, BASE + 0x1000)
 
@@ -70,12 +70,15 @@ def hook(uc, addr, size, ud):
     w2 = uc.reg_read(UC_ARM64_REG_X2) & 0xFFFFFFFF  # pc
     x3 = uc.reg_read(UC_ARM64_REG_X3)   # slots pointer
     x4 = uc.reg_read(UC_ARM64_REG_X4)   # service_step pointer
-    # Simulate the service: slots[2]=r9, slots[0]=r0 (dividend held in r0
-    # before the call for this program); DIV/MOD by 7.
+    # Simulate the service for variable-divisor DIV/MOD: read both operands
+    # from slots (IR: pc5 DIV d=r5 a=r0 b=r6; pc7 MOD d=r0 a=r0 b=r6).
     dividend = struct.unpack("<q", bytes(uc.mem_read(x3 + 0, 8)))[0]
-    # IR: pc4 DIV d=r6 a=r0; pc6 MOD d=r5 a=r0 (divisor 7).
-    if w2 == 4:    val, dst = dividend // 7, 6
-    elif w2 == 6:  val, dst = dividend % 7, 5
+    divisor = struct.unpack("<q", bytes(uc.mem_read(x3 + 6 * 8, 8)))[0]
+    q = abs(dividend) // abs(divisor)
+    if (dividend < 0) ^ (divisor < 0):
+        q = -q
+    if w2 == 5:    val, dst = q, 5
+    elif w2 == 7:  val, dst = dividend - q * divisor, 0
     else:          val, dst = 0, 0
     uc.mem_write(x3 + dst * 8, struct.pack("<q", val))
     uc.reg_write(UC_ARM64_REG_X0, 0)                  # w0 = status 0

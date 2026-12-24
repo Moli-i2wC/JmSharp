@@ -997,6 +997,7 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
             case IR_ADD: case IR_SUB: case IR_MUL: case IR_RET: case IR_RET_VOID:
             case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
             case IR_ICMP: case IR_SPILL: case IR_RELOAD: case IR_CALL:
+            case IR_AND: case IR_OR: case IR_XOR: case IR_NEG: case IR_NOT:
                 return true;
             default: return false;
         }
@@ -1012,8 +1013,10 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
         if (!inline_op(in.opcode) && !needs_service(in.opcode))
             return nullptr;   // control flow / unsupported -- template handles it
     }
-    // Service calls encode func_index and pc as 16-bit MOVZ immediates.
+    // Service calls encode func_index and pc as 16-bit MOVZ immediates;
+    // inline CALL advances x20 by a 12-bit stride; slots are frame-resident.
     if (func_index > 0xFFFF || fn.insts.size() > 0xFFFF) return nullptr;
+    if (frame_stride(m) > 4095) return nullptr;
 
     a64::Code e;
     a64_prologue(e, is_entry);
@@ -1045,12 +1048,18 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
             case IR_ADD: case IR_SUB: case IR_MUL: {
                 a64_load_slot(e, s1);                       // x0 = src1
                 if (in.flags) {                             // folded constant
-                    const uint16_t imm = static_cast<uint16_t>(in.imm);
-                    if (in.opcode == IR_ADD) e.emit(a64::addi(0, 0, imm));
-                    else if (in.opcode == IR_SUB) e.emit(a64::subi(0, 0, imm));
-                    else {                                  // MUL by constant
+                    // ADDI/SUBI take an unsigned 12-bit immediate; anything
+                    // larger (or negative) must be materialised in x1.
+                    if ((in.opcode == IR_ADD || in.opcode == IR_SUB) &&
+                        in.imm >= 0 && in.imm <= 4095) {
+                        const uint16_t imm = static_cast<uint16_t>(in.imm);
+                        if (in.opcode == IR_ADD) e.emit(a64::addi(0, 0, imm));
+                        else e.emit(a64::subi(0, 0, imm));
+                    } else {
                         a64_mov64(e, 1, static_cast<uint64_t>(in.imm));
-                        e.emit(a64::mul(0, 0, 1));           // 64-bit multiply
+                        if (in.opcode == IR_ADD) e.emit(a64::addreg(0, 0, 1));
+                        else if (in.opcode == IR_SUB) e.emit(a64::subreg(0, 0, 1));
+                        else e.emit(a64::mul(0, 0, 1));     // 64-bit multiply
                     }
                 } else {
                     a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1); // x1 = src2
@@ -1061,6 +1070,45 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
                 a64_store_slot(e, d);
                 break;
             }
+            case IR_DIV: case IR_MOD: {
+                // Constant divisor c != 0, c != -1 cannot divide by zero or
+                // overflow INT64_MIN/-1, so SDIV (and MSUB for MOD) is exact
+                // over the whole 64-bit domain. Register divisors still take
+                // the service slow path for the two error checks.
+                if (in.flags && in.imm != 0 && in.imm != -1) {
+                    a64_load_slot(e, s1);                   // x0 = dividend
+                    a64_mov64(e, 1, static_cast<uint64_t>(in.imm)); // x1 = c
+                    e.emit(a64::sdiv(2, 0, 1));             // x2 = a / c
+                    if (in.opcode == IR_DIV)
+                        e.emit(a64::addreg(0, 2, 31));      // x0 = x2 + 0
+                    else
+                        e.emit(a64::msub(0, 2, 1, 0));      // x0 = a - q*c
+                    a64_store_slot(e, d);
+                    break;
+                }
+                error_fixups.push_back(a64_service_call(e, func_index, pc));
+                break;
+            }
+            case IR_AND: case IR_OR: case IR_XOR: {
+                a64_load_slot(e, s1);                       // x0 = src1
+                if (in.flags) a64_mov64(e, 1, static_cast<uint64_t>(in.imm));
+                else a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1);
+                if (in.opcode == IR_AND)      e.emit(a64::andreg(0, 0, 1));
+                else if (in.opcode == IR_OR)  e.emit(a64::orrreg(0, 0, 1));
+                else                          e.emit(a64::eorreg(0, 0, 1));
+                a64_store_slot(e, d);
+                break;
+            }
+            case IR_NEG:
+                a64_load_slot(e, s1);
+                e.emit(a64::subreg(0, 31, 0));              // neg x0,x0
+                a64_store_slot(e, d);
+                break;
+            case IR_NOT:
+                a64_load_slot(e, s1);
+                e.emit(a64::ornreg(0, 31, 0));              // mvn x0,x0
+                a64_store_slot(e, d);
+                break;
             case IR_RET:
                 a64_load_slot(e, s1);                       // x0 = result
                 e.emit(a64::str_u(0, A64_CTX, a64ResultOff)); // ctx->result
@@ -1103,8 +1151,14 @@ std::unique_ptr<NativeFunction> Translator::translate_arm64(const LoadedMsrt& m,
                 const uint8_t cond = rel < 6 ? kCond[rel] : 0;
                 a64_load_slot(e, s1);                       // x0 = lhs
                 if (in.flags & 0x08) {
-                    // cmp x0, #imm (single CMP immediate, then CSET)
-                    e.emit(a64::cmpi(0, static_cast<uint16_t>(in.imm)));
+                    // CMP immediate accepts unsigned imm12 only; larger or
+                    // negative constants must go through a register.
+                    if (in.imm >= 0 && in.imm <= 4095) {
+                        e.emit(a64::cmpi(0, static_cast<uint16_t>(in.imm)));
+                    } else {
+                        a64_mov64(e, 1, static_cast<uint64_t>(in.imm));
+                        e.emit(a64::cmp_reg(0, 1));
+                    }
                 } else {
                     a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1);
                     e.emit(a64::cmp_reg(0, 1));

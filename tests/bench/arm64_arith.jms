@@ -1,0 +1,11 @@
+// ARM64 phase 6: inline constant DIV/MOD (SDIV/MSUB), imm12-boundary ADD,
+// plus a variable-divisor DIV that must still take the service stub.
+int main() {
+    int a = 95;
+    int q = a / 7;
+    int r = a % 7;
+    int b = a + 7000;
+    int div = 7;
+    int q2 = b / div;
+    return q + r + q2;
+}
