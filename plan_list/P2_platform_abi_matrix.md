@@ -175,7 +175,11 @@
   `core_calls` native==template=120、`inline_calls=3`、深度守卫全部通过。
 - macOS arm64 job 因 runner 排队超时被取消（基础设施原因，非代码失败）。
 
+## 云端验证（501b3e8，阶段 6）
+- 4/4 success：Linux x64、Linux ARM64、macOS ARM64、Windows MSVC 全绿。
+- 两台 ARM64 真机 native==template 通过 min=42 / service=95 / loop=55 /
+  core_calls=120 / imm=1000 / arith=1030 / bitops=70；Unicorn 本地检查同步通过。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B 与 ARM64 阶段 1/2/3/4/5 全部完成并经真机验证；
-阶段 6 本地 Unicorn 已验证，待推送后云端真机确认。
+矩阵清单、回退验证、云端 A/B 与 ARM64 阶段 1/2/3/4/5/6 全部完成并经真机验证。
 DISPATCH 与 RISC-V emitter 仍是后续大工程。
