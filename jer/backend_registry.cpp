@@ -173,8 +173,13 @@ const JmsBackendVTable* backend_load(const std::string& path, bool front) {
     auto fn = reinterpret_cast<JmsBackendEntryFn>(sym);
 #else
     void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) throw JmsError("backend load failed: " + path +
-                           (dlerror() ? std::string(": ") + dlerror() : ""));
+    if (!h) {
+        // dlerror() must be consumed exactly once: the second call returns
+        // NULL, and adding NULL to std::string segfaults on glibc/libstdc++.
+        const char* derr = dlerror();
+        throw JmsError("backend load failed: " + path +
+                       (derr ? std::string(": ") + derr : ""));
+    }
     auto fn = reinterpret_cast<JmsBackendEntryFn>(
         dlsym(h, "jms_backend_entry"));
 #endif
