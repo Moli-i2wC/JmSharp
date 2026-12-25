@@ -47,7 +47,18 @@ jobs:
             jer/backends/backend_riscv.cpp jer/archive.cpp jer/disasm.cpp cli/main.cpp \
             $LIBS -ldl -o build/jms
       - name: Full regression (default platform = SysV on Linux)
-        run: python3 tests/run_tests.py --bin build/jms
+        run: |
+          set +e
+          python3 tests/run_tests.py --bin build/jms 2>&1 | tee build/reg.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # Surface the failing guard in a public check annotation: job logs
+            # need repo auth, annotations do not, and a bare exit code hides
+            # which assertion failed.
+            msg=$(tail -n 12 build/reg.log | tr '\n' '|' | sed 's/%/%25/g; s/\r//g')
+            echo "::error title=Regression failed::$msg"
+          fi
+          exit "$rc"
       - name: "In-process benchmark (soft: wall clock varies on shared runners)"
         # --soft: timing drift warns; a missing binary or crash still fails.
         run: python3 tests/bench.py --bin build/jms --check --soft
