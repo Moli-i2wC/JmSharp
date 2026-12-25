@@ -116,6 +116,9 @@ jobs:
           python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_bitops.msrt 70
           ./build/jms build tests/bench/riscv64_service.jms build/riscv64_service.msrt >/dev/null
           python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_service.msrt --service
+          # P2 phase 12: inline JAL CALL + frame-layer SPILL/RELOAD + depth guard.
+          ./build/jms build examples/core_calls.jms build/core_calls.msrt >/dev/null
+          python3 tests/bench/riscv64_call_emu_check.py ./build/jms build/core_calls.msrt 120
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |

@@ -26,6 +26,8 @@ constexpr int32_t kResultOff = static_cast<int32_t>(offsetof(NativeContext, resu
 constexpr int32_t kErrorOff = static_cast<int32_t>(offsetof(NativeContext, error));
 constexpr int32_t kSelfOff = static_cast<int32_t>(offsetof(NativeContext, service_self));
 constexpr int32_t kStepOff = static_cast<int32_t>(offsetof(NativeContext, service_step));
+constexpr int32_t kFrameLimitOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc.frame_limit));
 
 size_t slot_off(uint8_t slot) {
     return static_cast<size_t>(kRegOff + slot * 8);
@@ -37,14 +39,19 @@ struct RvFix {
     bool is_j;
 };
 
-Code rv_prologue() {
+// Only the C++ entry receives (ctx, frame_base) in a0/a1. Inline CALL
+// targets inherit s0/s1 from their caller, so reloading them would destroy
+// the live frame layer. They still save ra/s0/s1 because CALL clobbers RA.
+Code rv_prologue(bool is_entry) {
     Code e;
     e.emit(rv64::addi(RV_SP, RV_SP, -32));
     e.emit(rv64::sd(RV_RA, RV_SP, 24));
     e.emit(rv64::sd(RV_S0, RV_SP, 16));
     e.emit(rv64::sd(RV_S1, RV_SP, 8));
-    e.emit(rv64::addi(RV_S0, RV_A0, 0));
-    e.emit(rv64::addi(RV_S1, RV_A1, 0));
+    if (is_entry) {
+        e.emit(rv64::addi(RV_S0, RV_A0, 0));
+        e.emit(rv64::addi(RV_S1, RV_A1, 0));
+    }
     return e;
 }
 
@@ -54,6 +61,32 @@ void rv_epilogue(Code& e) {
     e.emit(rv64::ld(RV_RA, RV_SP, 24));
     e.emit(rv64::addi(RV_SP, RV_SP, 32));
     e.emit(rv64::ret());
+}
+
+// Inline CALL: s1 is the current frame layer base. Check it against
+// ctx->load_desc.frame_limit (matching x86/ARM64), advance by one stride,
+// jal ra to the callee (patched by execute_program across the code page),
+// then restore s1. a0 carries the callee's return value back to the caller.
+size_t rv_inline_call(Code& e, uint32_t stride, uint32_t callee,
+                      std::vector<size_t>& error_fixups,
+                      std::vector<std::pair<size_t, uint32_t>>& call_patches) {
+    e.emit(rv64::ld(RV_T0, RV_S0, kFrameLimitOff));
+    const size_t depth_fix = e.here();
+    e.emit(rv64::bgt(RV_S1, RV_T0, 0));              // s1 > frame_limit -> error
+    error_fixups.push_back(depth_fix);
+    e.emit(rv64::addi(RV_S1, RV_S1, static_cast<int32_t>(stride)));
+    const size_t jal_word = e.here();
+    e.emit(rv64::jal(RV_RA, 0));                     // patched by Executor
+    call_patches.push_back({jal_word * 4, callee});  // byte offset in code
+    e.emit(rv64::addi(RV_S1, RV_S1, -static_cast<int32_t>(stride)));
+    return jal_word;
+}
+
+uint32_t frame_stride(const LoadedMsrt& m) {
+    uint32_t stride = 8;
+    for (const auto& f : m.functions)
+        stride = std::max(stride, std::max<uint32_t>(f.spill_count, 1u) * 8u);
+    return (stride + 7u) & ~7u;
 }
 
 void rv_load_slot(Code& e, uint8_t slot, uint8_t rd = RV_T0) {
@@ -87,7 +120,7 @@ bool rv_supports_opcode(uint8_t op) {
         case IR_AND: case IR_OR: case IR_XOR: case IR_NEG: case IR_NOT:
         case IR_ICMP: case IR_SPILL: case IR_RELOAD:
         case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
-        case IR_RET: case IR_RET_VOID:
+        case IR_CALL: case IR_RET: case IR_RET_VOID:
             return true;
         default:
             return false;
@@ -95,13 +128,15 @@ bool rv_supports_opcode(uint8_t op) {
 }
 
 std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
-                                             uint32_t func_index) {
+                                             uint32_t func_index,
+                                             bool is_entry) {
     if (func_index >= m.functions.size()) return nullptr;
     const LoadedFunction& fn = m.functions[func_index];
-    Code e = rv_prologue();
+    Code e = rv_prologue(is_entry);
     std::vector<size_t> ir_word(fn.insts.size() + 1, 0);
     std::vector<RvFix> branch_fixups;
     std::vector<size_t> error_fixups;
+    std::vector<std::pair<size_t, uint32_t>> call_patches;
 
     for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
         const IRInst& in = fn.insts[pc];
@@ -216,12 +251,24 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
                 branch_fixups.push_back({at, in.imm, false});
                 break;
             }
+            case IR_CALL: {
+                const uint32_t callee = static_cast<uint32_t>(in.imm);
+                if (callee >= m.functions.size()) return nullptr;
+                rv_inline_call(e, frame_stride(m), callee,
+                               error_fixups, call_patches);
+                // a0 holds the callee return value across the epilogue
+                // (rv_epilogue restores s0/s1/ra/sp, never a0).
+                e.emit(rv64::sd(RV_A0, RV_S0,
+                                static_cast<int32_t>(slot_off(d))));
+                break;
+            }
             case IR_RET:
-                rv_load_slot(e, s1);
-                e.emit(rv64::sd(RV_T0, RV_S0, kResultOff));
+                rv_load_slot(e, s1, RV_A0);
+                e.emit(rv64::sd(RV_A0, RV_S0, kResultOff));
                 rv_epilogue(e);
                 break;
             case IR_RET_VOID:
+                e.emit(rv64::addi(RV_A0, RV_ZERO, 0));
                 e.emit(rv64::sd(RV_ZERO, RV_S0, kResultOff));
                 rv_epilogue(e);
                 break;
@@ -255,6 +302,7 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
     nf->code = e.bytes();
     nf->frame_slots = std::max<uint32_t>(fn.spill_count, 1);
     nf->frame_size = nf->frame_slots * backend_support::SLOT_BYTES;
+    nf->call_patches = std::move(call_patches);
     nf->hash = native_code_hash(nf->code);
     return nf;
 }
@@ -269,10 +317,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT;
     std::memcpy(info.platform_id, "RV64", 4);
     std::memcpy(info.platform_fp, riscv_desc().platform_fp.data(), 16);
-    info.translator_rev = 1;
+    info.translator_rev = 2;
     info.name = "riscv64/LP64D";
     info.subset_name = "RV64I/M deterministic subset";
-    info.revision = "r1";
+    info.revision = "r2";
     return info;
 }
 const JmsBackendInfo kInfo = make_info();
@@ -291,8 +339,9 @@ int supports(uint8_t op) { return rv_supports_opcode(op) ? 1 : 0; }
 int needs_service(uint8_t op) {
     return backend_support::service_opcode(op) ? 1 : 0;
 }
-int translate(const void* msrt, uint32_t fn, int, JmsNativeCode* out) {
-    auto nf = rv_translate(*static_cast<const LoadedMsrt*>(msrt), fn);
+int translate(const void* msrt, uint32_t fn, int is_entry, JmsNativeCode* out) {
+    auto nf = rv_translate(*static_cast<const LoadedMsrt*>(msrt), fn,
+                           is_entry != 0);
     if (!nf) return 1;
     if (!nf->code.empty()) {
         out->code = static_cast<uint8_t*>(std::malloc(nf->code.size()));
@@ -303,6 +352,16 @@ int translate(const void* msrt, uint32_t fn, int, JmsNativeCode* out) {
     out->frame_size = nf->frame_size;
     out->frame_slots = nf->frame_slots;
     out->hash = nf->hash;
+    if (!nf->call_patches.empty()) {
+        out->patches = static_cast<JmsCallPatch*>(
+            std::malloc(nf->call_patches.size() * sizeof(JmsCallPatch)));
+        if (!out->patches) { std::free(out->code); out->code = nullptr; return 2; }
+        for (size_t i = 0; i < nf->call_patches.size(); ++i) {
+            out->patches[i].at = static_cast<uint32_t>(nf->call_patches[i].first);
+            out->patches[i].callee = nf->call_patches[i].second;
+        }
+        out->patch_count = static_cast<uint32_t>(nf->call_patches.size());
+    }
     return 0;
 }
 void free_code(JmsNativeCode* c) {
@@ -316,15 +375,55 @@ int64_t execute(const JmsNativeCode* fn, void* ctx, void* frame_base) {
     return backend_support::execute_rwx(fn->code, fn->code_size, 0,
                                         ctx, frame_base, g_host);
 }
+// JAL rd=ra is PC-relative (±1 MiB); patch each call site to the callee's
+// offset inside the concatenated code page.
 int64_t execute_program(const JmsNativeCode* const* fns, uint32_t count,
                         uint32_t entry_index, void* ctx, void* frame_base,
                         uint32_t) {
     if (!ctx || entry_index >= count || !fns[entry_index]) return 0;
-    return execute(fns[entry_index], ctx, frame_base);
+    std::vector<uint32_t> offsets(count, 0);
+    std::vector<uint8_t> code;
+    for (uint32_t i = 0; i < count; ++i) {
+        offsets[i] = static_cast<uint32_t>(code.size());
+        if (fns[i]) code.insert(code.end(), fns[i]->code,
+                                fns[i]->code + fns[i]->code_size);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!fns[i]) continue;
+        for (uint32_t k = 0; k < fns[i]->patch_count; ++k) {
+            const JmsCallPatch& cp = fns[i]->patches[k];
+            if (cp.callee >= count || !fns[cp.callee]) {
+                if (g_host) g_host->error(g_host->host_ctx,
+                                          "inline CALL target has no translated code");
+                return 0;
+            }
+            const size_t at = offsets[i] + cp.at;
+            if (at + 4 > code.size()) {
+                if (g_host) g_host->error(g_host->host_ctx,
+                                          "inline CALL patch outside the code page");
+                return 0;
+            }
+            const int64_t rel = static_cast<int64_t>(offsets[cp.callee]) -
+                               static_cast<int64_t>(at);
+            if (!rv64::jal_fits(rel)) {
+                if (g_host) g_host->error(g_host->host_ctx,
+                                          "inline CALL target out of JAL range");
+                return 0;
+            }
+            const uint32_t u = rv64::jal(RV_RA, static_cast<int32_t>(rel));
+            for (int b = 0; b < 4; ++b)
+                code[at + b] = static_cast<uint8_t>((u >> (8 * b)) & 0xFF);
+        }
+    }
+    return backend_support::execute_rwx(code.data(), code.size(),
+                                        offsets[entry_index], ctx, frame_base,
+                                        g_host);
 }
 int selftest() {
     return rv64::addi(1, 2, 3) == 0x00310093u &&
-           rv64::ret() == 0x00008067u;
+           rv64::ret() == 0x00008067u &&
+           rv64::bgt(9, 8, 16) == rv64::blt(8, 9, 16) &&
+           rv64::bgtu(9, 8, 16) == rv64::bltu(8, 9, 16);
 }
 
 const JmsBackendVTable kVTable = {

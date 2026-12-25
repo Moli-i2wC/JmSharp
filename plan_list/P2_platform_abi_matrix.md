@@ -367,6 +367,21 @@
   RV64 字节 + capstone 校验助记符 + 模拟 LP64D service_step；步数上限守护）。
   接入 `run_riscv64_emu_check`（默认拒绝 + 三套 Unicorn）与 Linux x64 CI。
 
+## RISC-V 阶段 12：内联 JAL CALL（2026-12-26，r2）
+- `jer/backends/riscv64.h` 补 `bgt`/`bltu`/`bgtu` 与 `jal_fits`；
+  `jer/backends/backend_riscv.cpp`：
+  - `rv_prologue(is_entry)` 区分入口与非入口：仅入口从 `a0/a1` 装载
+    `s0=ctx`、`s1=frame_base`，内联 CALL 目标继承调用者的层基址。
+  - `IR_CALL` 内联：以 `s1` 与 `ctx->load_desc.frame_limit` 比较做深度守卫，
+    `s1 += stride` 后 `jal ra, <patched>`，返回 `s1 -= stride`；`a0` 传递
+    返回值并写入调用者槽位。与 x86/ARM64 保持同一深度守卫语义。
+  - `translate()` 输出 `JmsCallPatch`；`execute_program()` 把同程序所有函数
+    拼成单一代码页并修补 `jal` PC 相对偏移（±1 MiB 范围检查）。
+  - `translator_rev` r1→r2。
+- 新增 `tests/bench/riscv64_call_emu_check.py`（capstone + Unicorn 执行
+  `core_calls.msrt`：3 个 JAL 补丁、递归 `fact(5)=120`、深度守卫 error=2），
+  接入 `run_riscv64_call_emu_check`（120 guards）与 Linux x64 CI。
+
 ## Linux SysV CI 显式插件崩溃修复（2026-12-26）
 - 现象：三平台 CI 中 Linux x64 SysV 回归在 `backend ABI v1` 守护失败，
   新诊断注解显示 `jms backends` 在 `JMS_BACKEND_PLUGIN` 指向不存在的
@@ -384,5 +399,5 @@
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
 布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
-RISC-V 阶段 11 最小发射器已闭环；`IR_DISPATCH` 内联与 RISC-V 后续阶段
-（内联 CALL/DIV/MOD/内存/表跳转）仍是后续大工程。
+RISC-V 阶段 11/12 最小发射器与内联 CALL 已闭环；`IR_DISPATCH` 内联与
+RISC-V 后续阶段（内联 DIV/MOD/内存/表跳转）仍是后续大工程。

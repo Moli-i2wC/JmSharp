@@ -2554,6 +2554,31 @@ def run_riscv64_emu_check():
     return 1
 
 
+def run_riscv64_call_emu_check():
+    """RISC-V phase 12: inline JAL CALL + frame SPILL/RELOAD + depth guard."""
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "riscv64 call emu")
+        return 0
+    src = ROOT / "examples" / "core_calls.jms"
+    out = BUILD / "core_calls.msrt"
+    b = invoke(["build", str(src), str(out)], expect_ok=False)
+    if b.returncode != 0:
+        raise AssertionError("riscv64 call emu build failed: %s" % b.stderr[-200:])
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "bench" / "riscv64_call_emu_check.py"),
+         str(BIN), str(out), "120"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("riscv64 call emu check failed: %s%s"
+                             % (r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline JAL CALL + SPILL/RELOAD + depth guard, Unicorn)"
+          % "riscv64 call emu")
+    return 1
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -2784,6 +2809,7 @@ def main():
                + run_arm64_heap_emu_check()
                + run_arm64_div_emu_check()
                + run_riscv64_emu_check()
+               + run_riscv64_call_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

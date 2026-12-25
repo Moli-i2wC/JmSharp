@@ -137,8 +137,20 @@ inline uint32_t blt(uint8_t rs1, uint8_t rs2, int32_t off) {
 inline uint32_t bge(uint8_t rs1, uint8_t rs2, int32_t off) {
     return b(off, rs2, rs1, 5);
 }
+inline uint32_t bltu(uint8_t rs1, uint8_t rs2, int32_t off) {
+    return b(off, rs2, rs1, 6);
+}
+inline uint32_t bgt(uint8_t rs1, uint8_t rs2, int32_t off) {
+    return b(off, rs1, rs2, 4);   // rs1 > rs2 (signed)
+}
+inline uint32_t bgtu(uint8_t rs1, uint8_t rs2, int32_t off) {
+    return b(off, rs1, rs2, 6);   // rs1 > rs2 (unsigned)
+}
 inline uint32_t jal(uint8_t rd, int32_t off) {
     return j(off, rd);
+}
+inline bool jal_fits(int64_t off) {
+    return (off & 1) == 0 && off >= -1048576 && off <= 1048575;
 }
 inline uint32_t jalr(uint8_t rd, uint8_t rs1, int32_t off) {
     return i(off, rs1, 0, rd, OP_JALR);
