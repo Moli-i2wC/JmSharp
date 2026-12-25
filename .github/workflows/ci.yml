@@ -49,7 +49,7 @@ jobs:
       - name: Full regression (default platform = SysV on Linux)
         run: |
           set +e
-          python3 tests/run_tests.py --bin build/jms 2>&1 | tee build/reg.log
+          python3 -u tests/run_tests.py --bin build/jms 2>&1 | tee build/reg.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             # Surface the failing guard in a public check annotation: job logs
