@@ -1,0 +1,15 @@
+// ARM64 phase 10: inline dynamic-divisor DIV/MOD (SDIV/MSUB) with
+// zero and INT64_MIN/-1 guards falling back to the service cold arm.
+int main() {
+    int a = -95;
+    int b = 7;
+    int q = a / b;
+    int r = a % b;
+    int c = 1234567;
+    int d = -13;
+    int q2 = c / d;
+    int r2 = c % d;
+    int e = 1000003;
+    int f = 97;
+    return ((q + r + q2 + r2) + (e / f) + (e % f)) % 65536;
+}

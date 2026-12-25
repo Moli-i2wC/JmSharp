@@ -339,6 +339,18 @@
 - UMP revision r38→r39（x86 发射字节变化）。新增 `run_x86_loop_opt_check`
   守护（8 指令结构断言、回退一致、活跃 `t` 时禁止合并的结果校验）。
 
+## ARM64 阶段 10：动态除数内联 SDIV/MSUB（2026-12-26，r40）
+- `jer/backends/backend_arm64.cpp`：`IR_DIV`/`IR_MOD` 在寄存器除数时也走
+  内联 `SDIV`/`MSUB`；两条守卫 `cbz x1` 与 `INT64_MIN / -1` 跳到 service 冷
+  路径，保留解释器精确报错（division/modulo by zero、integer overflow）。
+  `JMS_NO_INLINE_DIV=1` 可回退到纯 service。translator_rev r38→r40。
+- 新增 `tests/bench/arm64_div.jms`（正/负动态除数 DIV/MOD，result=-19099，
+  热路径零 service 调用）、`arm64_div_zero.jms`、`arm64_div_ovf.jms` 与
+  `tests/bench/arm64_div_emu_check.py`（Unicorn 校验正常路径零 service、
+  回退一致、两条守卫各触发一次 service）。
+- `tests/bench/arm64_arith_emu_check.py`：寄存器除数 DIV 现为内联，更新
+  期望为 0 次 service 调用；接入 `run_arm64_div_emu_check` 与三平台 CI。
+
 ## Linux SysV CI 显式插件崩溃修复（2026-12-26）
 - 现象：三平台 CI 中 Linux x64 SysV 回归在 `backend ABI v1` 守护失败，
   新诊断注解显示 `jms backends` 在 `JMS_BACKEND_PLUGIN` 指向不存在的
@@ -353,7 +365,7 @@
   本地 95 examples + 117 guards passed；完整失败诊断可见公开 check 注解。
 
 ## 状态
-矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9、x86 arith
+矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
 布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
 `IR_DISPATCH` 内联与 RISC-V emitter 仍是后续大工程。

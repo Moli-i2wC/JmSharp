@@ -2,9 +2,10 @@
 """Execute ARM64 phase-6 arithmetic in Unicorn, simulating service_step only
 for variable-divisor DIV/MOD.
 
-Checks: inline SDIV/MSUB for constant divisors, inline AND/ORR/EOR/NEG/MVN,
-imm12-boundary MOVZ/MOVK materialisation, and the service-call fallback when
-the divisor is a register (divisor zero / INT64_MIN overflow checks).
+Checks: inline SDIV/MSUB for constant AND register divisors (phase 10),
+inline AND/ORR/EOR/NEG/MVN, imm12-boundary MOVZ/MOVK materialisation.
+The normal path must not call service_step; zero/overflow guards jump to the
+service cold arm, which is checked separately by arm64_div_emu_check.py.
 
 Usage: python3 tests/bench/arm64_arith_emu_check.py <bin> <image.msrt> [expected]
 Requires: pip install capstone unicorn
@@ -64,7 +65,7 @@ for i in ir:
         if i["op"] == "MOD":
             want.add("msub")
     elif i["op"] in ("DIV", "MOD"):
-        expect_service += 1
+        want.add("sdiv")
     elif i["op"] == "AND": want.add("and")
     elif i["op"] == "OR":  want.add("orr")
     elif i["op"] == "XOR": want.add("eor")

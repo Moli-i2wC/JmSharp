@@ -2192,7 +2192,10 @@ def run_arm64_emu_check():
                str(BIN), str(out)]
         if expected is not None:
             cmd.append(expected)
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(
+            cmd, capture_output=True, text=True,
+            env={**os.environ, "JMS_NO_INLINE_DIV": "1"}
+            if script == "arm64_service_emu_check.py" else None)
         if r.returncode != 0:
             raise AssertionError("arm64 emu check failed: %s\n%s%s"
                                  % (script, r.stdout, r.stderr[-300:]))
@@ -2457,6 +2460,50 @@ def run_arm64_heap_emu_check():
     return 1
 
 
+def run_arm64_div_emu_check():
+    """ARM64 phase 10: inline dynamic-divisor DIV/MOD via SDIV/MSUB.
+
+    Normal path must not call service_step; divisor zero and INT64_MIN/-1
+    must take the service cold arm so the exact JMS error is preserved.
+    JMS_NO_INLINE_DIV=1 restores the pure service path with equal results.
+    """
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "arm64 div emu")
+        return 0
+    src = ROOT / "tests" / "bench" / "arm64_div.jms"
+    img = BUILD / "arm64_div.msrt"
+    invoke(["build", str(src), str(img)])
+    t = invoke(["run", str(img), "--engine=template", "--platform=arm64"])
+    m = re.search(r"result = (-?\d+)", t.stdout)
+    if not m:
+        raise AssertionError("arm64 div emu template failed: %s" % t.stdout[-300:])
+    expected = m.group(1)
+    check = ROOT / "tests" / "bench" / "arm64_div_emu_check.py"
+    for extra_env in ({}, {"JMS_NO_INLINE_DIV": "1"}):
+        r = subprocess.run(
+            [sys.executable, str(check), str(BIN), str(img), expected],
+            capture_output=True, text=True, env={**os.environ, **extra_env})
+        if r.returncode != 0:
+            raise AssertionError("arm64 div emu check%s failed: %s%s"
+                                 % (" (no-inline)" if extra_env else "",
+                                    r.stdout, r.stderr[-300:]))
+    for name in ("arm64_div_zero.jms", "arm64_div_ovf.jms"):
+        eimg = BUILD / (pathlib.Path(name).stem + ".msrt")
+        invoke(["build", str(ROOT / "tests" / "bench" / name), str(eimg)])
+        r = subprocess.run(
+            [sys.executable, str(check), str(BIN), str(eimg), "--error"],
+            capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AssertionError("arm64 div guard %s failed: %s%s"
+                                 % (name, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline SDIV/MSUB, zero/overflow cold arm, Unicorn)"
+          % "arm64 div emu")
+    return 1
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -2685,6 +2732,7 @@ def main():
                + run_arm64_table_emu_check()
                + run_arm64_stack_emu_check()
                + run_arm64_heap_emu_check()
+               + run_arm64_div_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

@@ -1,0 +1,6 @@
+// ARM64 phase 10 guard: INT64_MIN / -1 must hit the service cold arm.
+int main() {
+    int a = -9223372036854775807 - 1;
+    int b = -1;
+    return a / b;
+}

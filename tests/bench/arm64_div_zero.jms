@@ -1,0 +1,6 @@
+// ARM64 phase 10 guard: dynamic divisor zero must hit the service cold arm.
+int main() {
+    int a = 95;
+    int b = 0;
+    return a / b;
+}

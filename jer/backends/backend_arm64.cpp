@@ -369,8 +369,7 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
             case IR_DIV: case IR_MOD: {
                 // Constant divisor c != 0, c != -1 cannot divide by zero or
                 // overflow INT64_MIN/-1, so SDIV (and MSUB for MOD) is exact
-                // over the whole 64-bit domain. Register divisors still take
-                // the service slow path for the two error checks.
+                // over the whole 64-bit domain.
                 if (in.flags && in.imm != 0 && in.imm != -1) {
                     a64_load_slot(e, s1);                   // x0 = dividend
                     a64_mov64(e, 1, static_cast<uint64_t>(in.imm)); // x1 = c
@@ -380,6 +379,42 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                     else
                         e.emit(a64::msub(0, 2, 1, 0));      // x0 = a - q*c
                     a64_store_slot(e, d);
+                    break;
+                }
+                // Phase 10: register divisor inline SDIV/MSUB. JMS traps on
+                // b == 0 and on INT64_MIN / -1 (x86 IDIV would #DE), so both
+                // go to the service cold path which preserves the exact
+                // "division/modulo by zero" / "integer overflow ..." message.
+                if (!in.flags && !std::getenv("JMS_NO_INLINE_DIV")) {
+                    a64_load_slot(e, s1, 0);                // x0 = dividend
+                    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1);
+                    std::vector<size_t> cbz_fails, cond_fails;
+                    const size_t zero = e.here();
+                    e.emit(a64::cbz(1, 0));                 // cbz x1, slow
+                    cbz_fails.push_back(zero);
+                    a64_mov64(e, 2, 0x8000000000000000ULL); // x2 = INT64_MIN
+                    e.emit(a64::cmp_reg(0, 2));
+                    const size_t not_min = e.here();
+                    e.emit(a64::b_cond(1, 0));              // b.ne hot
+                    a64_mov64(e, 3, ~0ULL);                 // x3 = -1
+                    e.emit(a64::cmp_reg(1, 3));
+                    const size_t ovf = e.here();
+                    e.emit(a64::b_cond(0, 0));              // b.eq slow
+                    cond_fails.push_back(ovf);
+                    e.patch_bcond(not_min, e.here());
+                    e.emit(a64::sdiv(2, 0, 1));             // x2 = a / b
+                    if (in.opcode == IR_DIV)
+                        e.emit(a64::addreg(0, 2, 31));      // x0 = x2
+                    else
+                        e.emit(a64::msub(0, 2, 1, 0));      // x0 = a - q*b
+                    a64_store_slot(e, d);
+                    e.emit(a64::b_imm(0));                  // skip cold arm
+                    const size_t skip = e.here() - 1;
+                    const size_t slow = e.here();
+                    error_fixups.push_back(a64_service_call(e, func_index, pc));
+                    e.patch_branch(skip, e.here(), a64::B_IMM);
+                    for (size_t ws : cbz_fails) e.patch_cbz(ws, slow);
+                    for (size_t ws : cond_fails) e.patch_bcond(ws, slow);
                     break;
                 }
                 error_fixups.push_back(a64_service_call(e, func_index, pc));
@@ -706,10 +741,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT | JBF_AARCH64;
     std::memcpy(info.platform_id, "A64_", 4);
     std::memcpy(info.platform_fp, arm64_desc().platform_fp.data(), 16);
-    info.translator_rev = 38;
+    info.translator_rev = 40;
     info.name = "arm64/AAPCS64";
     info.subset_name = "AArch64 deterministic subset";
-    info.revision = "r38";
+    info.revision = "r40";
     return info;
 }
 

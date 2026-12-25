@@ -102,6 +102,13 @@ jobs:
           python3 tests/bench/arm64_heap_emu_check.py ./build/jms build/arm64_heap.msrt 40
           ./build/jms build tests/bench/arm64_heap_oob.jms build/arm64_heap_oob.msrt >/dev/null
           python3 tests/bench/arm64_heap_emu_check.py ./build/jms build/arm64_heap_oob.msrt --oob
+          # P2 phase 10: inline dynamic-divisor SDIV/MSUB + zero/overflow guards.
+          ./build/jms build tests/bench/arm64_div.jms build/arm64_div.msrt >/dev/null
+          python3 tests/bench/arm64_div_emu_check.py ./build/jms build/arm64_div.msrt -19099
+          ./build/jms build tests/bench/arm64_div_zero.jms build/arm64_div_zero.msrt >/dev/null
+          python3 tests/bench/arm64_div_emu_check.py ./build/jms build/arm64_div_zero.msrt --error
+          ./build/jms build tests/bench/arm64_div_ovf.jms build/arm64_div_ovf.msrt >/dev/null
+          python3 tests/bench/arm64_div_emu_check.py ./build/jms build/arm64_div_ovf.msrt --error
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |
@@ -261,6 +268,20 @@ jobs:
           ./build/jms build tests/bench/arm64_heap_oob.jms build/arm64_heap_oob.msrt >/dev/null
           JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_heap_oob.msrt --platform=arm64 --engine=native > oob11.txt 2>&1 || true
           grep -q 'LOAD out of bounds' oob11.txt
+          # P2 phase 10: inline dynamic-divisor SDIV/MSUB + precise error guards.
+          ./build/jms build tests/bench/arm64_div.jms build/arm64_div.msrt >/dev/null
+          ./build/jms run build/arm64_div.msrt --platform=arm64 --engine=template > tpl12.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_div.msrt --platform=arm64 --engine=native > nat12.txt 2>&1 || true
+          T12=$(grep 'result =' tpl12.txt || true)
+          N12=$(grep 'result =' nat12.txt || true)
+          test "$T12" = "$N12"
+          echo "$N12" | grep -q 'result = -19099'
+          ./build/jms build tests/bench/arm64_div_zero.jms build/arm64_div_zero.msrt >/dev/null
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_div_zero.msrt --platform=arm64 --engine=native > div0.txt 2>&1 || true
+          grep -q 'division by zero' div0.txt
+          ./build/jms build tests/bench/arm64_div_ovf.jms build/arm64_div_ovf.msrt >/dev/null
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_div_ovf.msrt --platform=arm64 --engine=native > divo.txt 2>&1 || true
+          grep -q 'integer overflow in division' divo.txt
 
   macos-arm64:
     name: macOS arm64 - template stub + explicit emitter refusal
