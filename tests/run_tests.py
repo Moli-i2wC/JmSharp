@@ -2526,12 +2526,15 @@ def run_backend_plugin_abi_check():
     if not ref_hash or ref_hash != dyn_hash or "inline_calls=3" not in dyn:
         raise AssertionError("dynamic plugin translation mismatch: %s vs %s"
                              % (ref_hash, dyn_hash))
+    missing_name = ("no_such_backend_plugin.dll" if sys.platform == "win32"
+                    else "no_such_backend_plugin.so")
     missing = invoke(["backends"], expect_ok=False,
-                     env={"JMS_BACKEND_PLUGIN":
-                          str(BUILD / "no_such_backend_plugin.dll")})
+                     env={"JMS_BACKEND_PLUGIN": str(BUILD / missing_name)})
     if "backend load failed" not in missing.stderr:
-        raise AssertionError("explicit plugin failure was not reported: %s"
-                             % missing.stderr[-300:])
+        raise AssertionError(
+            "explicit plugin failure was not reported: rc=%d out=%r err=%r"
+            % (missing.returncode, missing.stdout[-200:],
+               missing.stderr[-300:]))
     print("  %-24s OK  (ABI v1 / IR v6 + layout tags, refusal, DSO e2e)"
           % "backend ABI v1")
     return 1
