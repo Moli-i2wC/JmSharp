@@ -234,7 +234,26 @@
   同工具链 MSVC DSO 通过 `JMS_BACKEND_PLUGIN` 完成 ARM64 翻译，哈希与静态
   后端一致。未跑远程。
 
+## ARM64 阶段 7（2026-12-25，内联稠密跳转表）
+- 新增 AArch64 编码器 `ADR`（PC 相对 ±1 MiB 字节偏移）、`ADD (shifted register)`、
+  `BR`（寄存器间接跳转），全部经 capstone 解码核对并写入 `a64_encoder_selftest`。
+- `IR_TABLE_ADD` / `IR_TABLE_JUMP` 由 service 慢路径升级为**代码页内联字面量池**：
+  在指令流中紧跟 `ADR x4` + `B skip` 嵌入 64 位增量表，用
+  `ADD x3,x4,x0,lsl#3` + `LDR x2,[x3]` 取表项，再分别做
+  `LDR dst + ADD + STR`（TABLE_ADD）或 `ADD x2,x4,x2` + `BR x2`（TABLE_JUMP）。
+  单次无符号比较覆盖负索引与越界默认臂（TABLE_ADD 用 `b.hi`，
+  TABLE_JUMP 用 `b.hs`）；无运行时重定位、无绝对地址、无 service 往返，
+  与 x86 的 RIP 相对跳转表同构但采用 AArch64 更友好的 PC 相对池。
+- 修正条件分支 patch 分类：新增 `is_cond` 走 `patch_bcond`（保留 cond 位），
+  避免把 `b.hi`/`b.hs` 误当无条件 `B` 覆盖——首次 Unicorn 测试即以
+  `result=55 vs 23261` 抓出该缺陷。
+- 新增 `tests/bench/arm64_table.jms`（同时触发 TABLE_ADD 与 TABLE_JUMP，
+  i=0..8 覆盖越界默认臂）与 `tests/bench/arm64_table_emu_check.py`（Unicorn
+  result=23261、error=0、零 `blr`、capstone skipdata 反汇编），接入
+  `run_tests.py` guard、Linux x64 CI 与两台 ARM64 真机 CI 的 native==template。
+- UMP revision r35→r36（AArch64 发射字节变化，x86-64 字节与哈希不变）。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6、JER 后端插件化
-（ABI v1）与三重布局指纹闭环全部完成（本地）；DISPATCH 与 RISC-V emitter
-仍是后续大工程。
+矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7、JER 后端插件化
+（ABI v1）与三重布局指纹闭环全部完成（本地）；`IR_DISPATCH` 内联与
+RISC-V emitter 仍是后续大工程。

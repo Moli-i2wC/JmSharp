@@ -78,6 +78,9 @@ jobs:
           python3 tests/bench/arm64_arith_emu_check.py ./build/jms build/arm64_arith.msrt 1030
           ./build/jms build tests/bench/arm64_bitops.msa build/arm64_bitops.msrt >/dev/null
           python3 tests/bench/arm64_arith_emu_check.py ./build/jms build/arm64_bitops.msrt 70
+          # P2 phase 7: inline TABLE_ADD + TABLE_JUMP literal pools (no blr).
+          ./build/jms build tests/bench/arm64_table.jms build/arm64_table.msrt >/dev/null
+          python3 tests/bench/arm64_table_emu_check.py ./build/jms build/arm64_table.msrt 23261
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |
@@ -206,6 +209,13 @@ jobs:
           N7=$(grep 'result =' nat7.txt || true)
           test "$T7" = "$N7"
           echo "$N7" | grep -q 'result = 70'
+          ./build/jms build tests/bench/arm64_table.jms build/arm64_table.msrt >/dev/null
+          ./build/jms run build/arm64_table.msrt --platform=arm64 --engine=template > tpl8.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_table.msrt --platform=arm64 --engine=native > nat8.txt 2>&1 || true
+          T8=$(grep 'result =' tpl8.txt || true)
+          N8=$(grep 'result =' nat8.txt || true)
+          test "$T8" = "$N8"
+          echo "$N8" | grep -q 'result = 23261'
 
   macos-arm64:
     name: macOS arm64 - template stub + explicit emitter refusal
@@ -319,6 +329,13 @@ jobs:
           N7=$(grep 'result =' nat7.txt || true)
           test "$T7" = "$N7"
           echo "$N7" | grep -q 'result = 70'
+          ./build/jms build tests/bench/arm64_table.jms build/arm64_table.msrt >/dev/null
+          ./build/jms run build/arm64_table.msrt --engine=template > tpl8.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_table.msrt --engine=native > nat8.txt 2>&1 || true
+          T8=$(grep 'result =' tpl8.txt || true)
+          N8=$(grep 'result =' nat8.txt || true)
+          test "$T8" = "$N8"
+          echo "$N8" | grep -q 'result = 23261'
 
   windows-msvc:
     name: Windows - MSVC 2026 CMake path

@@ -56,6 +56,8 @@ inline constexpr uint32_t LDP_POST = 0xA8C10000u; // load pair, post-index
 inline constexpr uint32_t STP_U = 0xA9000000u;    // store pair, unsigned offset
 inline constexpr uint32_t LDP_U = 0xA9400000u;    // load pair, unsigned offset (0xA8C0... is post-index)
 inline constexpr uint32_t BLR = 0xD63F0000u;      // branch with link to reg
+inline constexpr uint32_t BR = 0xD61F0000u;       // branch to reg (indirect jump)
+inline constexpr uint32_t ADR_X = 0x10000000u;    // PC-relative address, 64-bit
 inline constexpr uint32_t CBNZ_W = 0x35000000u;   // cbnz Wt (32-bit)
 inline constexpr uint32_t CBNZ_X = 0xB5000000u;   // cbnz Xt (64-bit)
 
@@ -157,6 +159,22 @@ inline uint32_t ldp_u(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t byte_off,
            (uint32_t(rt2 & 31) << 10) | (uint32_t(rn & 31) << 5) | (rt1 & 31);
 }
 inline uint32_t blr(uint8_t rn) { return BLR | (uint32_t(rn & 31) << 5); }
+inline uint32_t br(uint8_t rn) { return BR | (uint32_t(rn & 31) << 5); }
+// ADR Xd, #imm: signed 21-bit BYTE offset from PC (range +-1 MiB).
+// Used by inline dense dispatch tables to locate their own code-page literal
+// pool without any runtime relocation or absolute address.
+inline uint32_t adr(uint8_t rd, int32_t byte_off) {
+    const uint32_t u = static_cast<uint32_t>(byte_off) & 0x1FFFFFu;
+    return ADR_X | ((u & 3u) << 29) | (((u >> 2) & 0x7FFFFu) << 5) | (rd & 31);
+}
+inline bool adr_fits(int64_t byte_off) {
+    return byte_off >= -(1LL << 20) && byte_off < (1LL << 20);
+}
+// ADD Xd, Xn, Xm, LSL #shift (shift 0..3 for 64-bit table indexing).
+inline uint32_t addshift(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t shift = 3) {
+    return ADDREG_X | (uint32_t(rm & 31) << 16) | (uint32_t(shift & 63) << 10) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
 // cbnz Rt, +words (64-bit when x=true).
 inline uint32_t cbnz(uint8_t rt, int32_t words, bool x = true) {
     return (x ? CBNZ_X : CBNZ_W) |

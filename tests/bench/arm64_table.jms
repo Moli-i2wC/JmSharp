@@ -1,0 +1,28 @@
+// ARM64 phase 7: inline dense dispatch literal pools.
+// The first switch lowers to branchless TABLE_ADD (constant acc deltas);
+// the second keeps TABLE_JUMP (non-constant arms). i runs 0..8 so both
+// in-range entries and the out-of-range default arm are exercised.
+int main() {
+    int acc = 1;
+    int i = 0;
+    while (i < 9) {
+        if (i == 0) { acc = acc + 1; }
+        else if (i == 1) { acc = acc + 3; }
+        else if (i == 2) { acc = acc + 5; }
+        else if (i == 3) { acc = acc + 7; }
+        else if (i == 4) { acc = acc - 1; }
+        else if (i == 5) { acc = acc - 3; }
+        else if (i == 6) { acc = acc - 9; }
+        else { acc = acc - 5; }
+
+        if (i == 0) { acc = acc * 2; }
+        else if (i == 1) { acc = acc * 3; }
+        else if (i == 2) { acc = acc * 4; }
+        else if (i == 3) { acc = acc * 5; }
+        else if (i == 4) { acc = acc * 6; }
+        else if (i == 5) { acc = acc * 7; }
+        else { acc = acc + 11; }
+        i = i + 1;
+    }
+    return acc % 65536;
+}

@@ -112,6 +112,29 @@ void a64_store_slot(a64::Code& e, uint8_t i) {
     e.emit(a64::str_u(0, A64_CTX, kRegOff + i * 8));
 }
 
+uint32_t rd32(const std::vector<uint8_t>& d, size_t off) {
+    if (off + 4 > d.size()) return 0;
+    return static_cast<uint32_t>(d[off]) |
+           (static_cast<uint32_t>(d[off + 1]) << 8) |
+           (static_cast<uint32_t>(d[off + 2]) << 16) |
+           (static_cast<uint32_t>(d[off + 3]) << 24);
+}
+int64_t rd64(const std::vector<uint8_t>& d, size_t off) {
+    if (off + 8 > d.size()) return 0;
+    uint64_t v = 0;
+    for (int b = 0; b < 8; ++b)
+        v |= static_cast<uint64_t>(d[off + static_cast<size_t>(b)]) << (8 * b);
+    return static_cast<int64_t>(v);
+}
+void emit_u64(a64::Code& e, uint64_t v) {
+    e.emit(static_cast<uint32_t>(v));
+    e.emit(static_cast<uint32_t>(v >> 32));
+}
+void write_u64(a64::Code& e, size_t word, uint64_t v) {
+    e.w[word] = static_cast<uint32_t>(v);
+    e.w[word + 1] = static_cast<uint32_t>(v >> 32);
+}
+
 } // namespace
 
 std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
@@ -121,7 +144,8 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
     // Whitelist: ALU ops emitted inline, plus any op whose effect lives in
     // the service layer (pool / logic stack / DIV / MOD / LOAD / STORE ...).
     // Phase 4 added local control flow; phase 5 adds inline BL CALL and frame
-    // SPILL/RELOAD. DISPATCH still uses the service call.
+    // SPILL/RELOAD; phase 6 adds SDIV/MSUB/bitops; phase 7 adds code-page
+    // literal pools for TABLE_ADD / TABLE_JUMP. DISPATCH still uses service.
     auto inline_op = [](uint8_t op) {
         switch (op) {
             case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
@@ -129,6 +153,7 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
             case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
             case IR_ICMP: case IR_SPILL: case IR_RELOAD: case IR_CALL:
             case IR_AND: case IR_OR: case IR_XOR: case IR_NEG: case IR_NOT:
+            case IR_TABLE_ADD: case IR_TABLE_JUMP:
                 return true;
             default: return false;
         }
@@ -156,8 +181,16 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
     // Phase 4: map each IR pc to the word index of its first emitted insn,
     // and collect branch slots to patch once all targets are known.
     std::vector<size_t> ir_word(fn.insts.size() + 1, 0);
-    struct A64BranchFix { size_t slot; int64_t target_pc; bool is_b; };
+    struct A64BranchFix { size_t slot; int64_t target_pc; bool is_b; bool is_cond; };
     std::vector<A64BranchFix> branch_fixups;
+    // Inline literal pools for dense dispatch: each entry is a byte delta
+    // from `table_word` to the first emitted word of the target IR index.
+    struct A64TableFix {
+        size_t table_word;
+        std::vector<uint32_t> targets;   // IR index per entry
+    };
+    std::vector<A64TableFix> table_fixups;
+    std::vector<std::pair<size_t, size_t>> adr_fixups; // ADR word -> table word
     for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
         ir_word[pc] = e.here();
         const IRInst& in = fn.insts[pc];
@@ -298,10 +331,92 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                 a64_store_slot(e, d);
                 break;
             }
+            case IR_TABLE_ADD: {
+                // Branchless dense dispatch: dst += deltas[idx], with any
+                // index outside [0,count] selecting the default delta at
+                // entry `count`. The delta table is emitted as a PC-relative
+                // literal pool right in the instruction stream (ADR x4), so
+                // no service round-trip or absolute relocation is needed.
+                const int64_t toff = in.imm;
+                if (toff < 0 || static_cast<size_t>(toff) + 8 > m.data.size())
+                    return nullptr;
+                const uint32_t count = rd32(m.data, static_cast<size_t>(toff));
+                const uint64_t need = 8ull + (static_cast<uint64_t>(count) + 1) * 8ull;
+                if (static_cast<uint64_t>(toff) + need > m.data.size())
+                    return nullptr;
+                std::vector<int64_t> deltas;
+                deltas.reserve(count + 1);
+                for (uint64_t k = 0; k <= count; ++k)
+                    deltas.push_back(rd64(m.data, static_cast<size_t>(toff) + 8 + k * 8));
+                a64_load_slot(e, s1);                       // x0 = idx
+                if (count <= 4095) e.emit(a64::cmpi(0, count));
+                else { a64_mov64(e, 1, count); e.emit(a64::cmp_reg(0, 1)); }
+                e.emit(a64::b_cond(8, 0));                  // b.hi default_idx
+                const size_t hi_slot = e.here() - 1;
+                e.emit(a64::b_imm(0));                      // b select_done
+                const size_t done_slot = e.here() - 1;
+                const size_t def_idx = e.here();
+                a64_mov64(e, 0, count);                     // x0 = count
+                e.patch_branch(done_slot, e.here(), a64::B_IMM);
+                e.patch_bcond(hi_slot, def_idx);   // keep b.hi condition
+                const size_t adr_w = e.here();
+                e.emit(a64::adr(4, 0));
+                const size_t skip = e.branch(&a64::b_imm);
+                const size_t table_word = e.here();
+                for (int64_t dv : deltas) emit_u64(e, static_cast<uint64_t>(dv));
+                e.patch_branch(skip, e.here(), a64::B_IMM);
+                adr_fixups.push_back({adr_w, table_word});
+                e.emit(a64::addshift(3, 4, 0, 3));          // x3 = table + idx*8
+                e.emit(a64::ldr_u(2, 3, 0));                // x2 = delta
+                a64_load_slot(e, d, 0);                     // x0 = dst
+                e.emit(a64::addreg(0, 0, 2));
+                a64_store_slot(e, d);
+                break;
+            }
+            case IR_TABLE_JUMP: {
+                // Dense dispatch as an AArch64 indirect branch: one unsigned
+                // bounds check (negative indices wrap to >= count), then
+                // ADR + LDR(byte delta) + ADD + BR. No C++ service call, no
+                // per-function relocation -- just a code-page literal pool.
+                const int64_t toff = in.imm;
+                if (toff < 0 || static_cast<size_t>(toff) + 8 > m.data.size())
+                    return nullptr;
+                const uint32_t count = rd32(m.data, static_cast<size_t>(toff));
+                const uint32_t deflt = rd32(m.data, static_cast<size_t>(toff) + 4);
+                if (static_cast<uint64_t>(toff) + 8ull +
+                    static_cast<uint64_t>(count) * 4ull > m.data.size())
+                    return nullptr;
+                if (deflt >= fn.insts.size()) return nullptr;
+                std::vector<uint32_t> targets;
+                targets.reserve(count);
+                for (uint32_t k = 0; k < count; ++k) {
+                    const uint32_t t = rd32(m.data, static_cast<size_t>(toff) + 8 + k * 4);
+                    if (t >= fn.insts.size()) return nullptr;
+                    targets.push_back(t);
+                }
+                a64_load_slot(e, s1);                       // x0 = idx
+                if (count <= 4095) e.emit(a64::cmpi(0, count));
+                else { a64_mov64(e, 1, count); e.emit(a64::cmp_reg(0, 1)); }
+                e.emit(a64::b_cond(2, 0));                  // b.hs default
+                branch_fixups.push_back({e.here() - 1, deflt, false, true});
+                const size_t adr_w = e.here();
+                e.emit(a64::adr(4, 0));
+                const size_t skip = e.branch(&a64::b_imm);
+                const size_t table_word = e.here();
+                for (uint32_t k = 0; k < count; ++k) emit_u64(e, 0);
+                e.patch_branch(skip, e.here(), a64::B_IMM);
+                adr_fixups.push_back({adr_w, table_word});
+                table_fixups.push_back({table_word, std::move(targets)});
+                e.emit(a64::addshift(3, 4, 0, 3));          // x3 = table + idx*8
+                e.emit(a64::ldr_u(2, 3, 0));                // x2 = byte delta
+                e.emit(a64::addreg(2, 4, 2));               // x2 = table + delta
+                e.emit(a64::br(2));                         // br x2
+                break;
+            }
             case IR_JUMP: {
                 const size_t slot = e.here();
                 e.emit(a64::b_imm(0));              // patched below
-                branch_fixups.push_back({slot, in.imm, true});
+                branch_fixups.push_back({slot, in.imm, true, false});
                 break;
             }
             case IR_BRANCH_TRUE: case IR_BRANCH_FALSE: {
@@ -313,7 +428,7 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                 // CBZ/CBNZ operate on Wt when x=false; the bool is a byte
                 // widened to 64-bit, low 32 bits are enough for 0/1.
                 e.emit(nz ? a64::cbnz(0, 0, false) : a64::cbz(0, 0, false));
-                branch_fixups.push_back({slot, in.imm, false});
+                branch_fixups.push_back({slot, in.imm, false, false});
                 break;
             }
             default: {
@@ -336,9 +451,25 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                                static_cast<size_t>(fx.target_pc) <= fn.insts.size())
                             ? ir_word[static_cast<size_t>(fx.target_pc)]
                             : ir_word[fn.insts.size()];
-        if (fx.is_b) e.patch_branch(fx.slot, target, a64::B_IMM);
+        if (fx.is_cond) e.patch_bcond(fx.slot, target);
+        else if (fx.is_b) e.patch_branch(fx.slot, target, a64::B_IMM);
         else e.patch_cbz(fx.slot, target);
     }
+    // Patch PC-relative literal pools once every IR target word is known.
+    for (const auto& adr : adr_fixups) {
+        const int64_t bytes = (static_cast<int64_t>(adr.second) -
+                               static_cast<int64_t>(adr.first)) * 4;
+        if (!a64::adr_fits(bytes)) return nullptr;   // service fallback
+        e.w[adr.first] = a64::adr(4, static_cast<int32_t>(bytes));
+    }
+    for (const A64TableFix& tf : table_fixups) {
+        for (size_t k = 0; k < tf.targets.size(); ++k) {
+            const int64_t bytes = (static_cast<int64_t>(ir_word[tf.targets[k]]) -
+                                   static_cast<int64_t>(tf.table_word)) * 4;
+            write_u64(e, tf.table_word + 2 * k, static_cast<uint64_t>(bytes));
+        }
+    }
+
     // Cold error block: service returned non-zero OR CALL depth exceeded ->
     // ctx->error = code, result 0, then the same epilogue. All cbnz/b.gt
     // fixups land here.
@@ -380,10 +511,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT | JBF_AARCH64;
     std::memcpy(info.platform_id, "A64_", 4);
     std::memcpy(info.platform_fp, arm64_desc().platform_fp.data(), 16);
-    info.translator_rev = 35;
+    info.translator_rev = 36;
     info.name = "arm64/AAPCS64";
     info.subset_name = "AArch64 deterministic subset";
-    info.revision = "r35";
+    info.revision = "r36";
     return info;
 }
 
@@ -408,6 +539,7 @@ int supports(uint8_t op) {
         case IR_RET: case IR_RET_VOID:
         case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
         case IR_ICMP: case IR_SPILL: case IR_RELOAD: case IR_CALL:
+        case IR_TABLE_ADD: case IR_TABLE_JUMP:
             return 1;
         default:
             return backend_support::service_opcode(op) ? 1 : 0;
@@ -514,6 +646,10 @@ bool a64_encoder_selftest() {
         { a64::stp_u(29, 30, 31, 16), 0xA9017BFDu, "stp x29,x30,[sp,#16]" },
         { a64::ldp_u(29, 30, 31, 16), 0xA9417BFDu, "ldp x29,x30,[sp,#16]" },
         { a64::blr(4),            0xD63F0080u, "blr x4" },
+        { a64::br(2),             0xD61F0040u, "br x2" },
+        { a64::adr(4, 0x1000),    0x10008004u, "adr x4,#0x1000" },
+        { a64::adr(4, -4),        0x10FFFFE4u, "adr x4,#-4" },
+        { a64::addshift(3, 4, 0, 3), 0x8B000C83u, "add x3,x4,x0,lsl#3" },
         { a64::cbnz(0, 4, false), 0x35000080u, "cbnz w0,+4" },
         { a64::cbnz(0, 4),        0xB5000080u, "cbnz x0,+4" },
         { a64::b_imm(1),          0x14000001u, "b +1word" },
