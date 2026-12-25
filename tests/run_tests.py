@@ -1343,11 +1343,40 @@ def run_div32_check():
         outs.append(json.loads(r.stdout)["result"])
     if outs[0] != outs[1]:
         raise AssertionError("div32 engines disagree: %r" % outs)
-    # The 32-bit magic uses imul r64,r64,imm32 -- no IDIV on the hot path.
+    # The bounded non-negative path is the 2-instruction unsigned magic
+    # (imul r64,r64,imm32 + shr r64,32): no sign churn, no IDIV.
     d = invoke(["disasm", str(img)], env=dict(os.environ)).stdout
-    if "imul rax, rax," not in d and "imul rax, rdx" not in d:
-        raise AssertionError("magic multiply missing from native listing")
-    print("  %-24s OK  (result %d, magic multiply present)" % ("div32", outs[0]))
+    if not re.search(r"imul r\w+, r\w+, 0x(24924925|55555556)", d):
+        raise AssertionError("2-instruction unsigned magic missing:\n%s" % d[:500])
+    if re.search(r"\bidiv\b", d):
+        raise AssertionError("IDIV leaked into the bounded constant-divisor path")
+    for m in re.findall(r"DIV[^\n]*f=(\d+)", invoke(["dump", str(img)]).stdout):
+        f = int(m)
+        if not (f & 0x40 and f & 0x80):
+            raise AssertionError("bounded DIV lost nonneg/bound flags: f=%d" % f)
+    # Non-zero start inside the proven bound: unsound widening or a wrong
+    # exponent would diverge from the template engine here.
+    rng = BUILD / "_div32_range.jms"
+    rng.write_text("int main(){int i=1234567;int a=0;while(i<2000000){"
+                   "a=a+(i/7)+(i/3);i=i+1;}return a%65536;}\n", encoding="utf-8")
+    rngimg = BUILD / "_div32_range.msrt"
+    invoke(["-build", str(rng), str(rngimg)])
+    routs = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(rngimg), "--engine=" + eng, "--iters=1",
+                    "--max-steps=100000000", "--json"])
+        routs.append(json.loads(r.stdout)["result"])
+    if routs[0] != routs[1]:
+        raise AssertionError("bounded DIV range engines disagree: %r" % routs)
+    # Fallback switch must still produce the same result (bypass UMP: the
+    # cache key does not include these env switches).
+    r = invoke(["bench", str(img), "--engine=native", "--iters=1",
+                "--max-steps=100000000", "--json"],
+               env={"JMS_NO_DIV32": "1", "JMS_NO_UMP": "1"})
+    if json.loads(r.stdout)["result"] != outs[0]:
+        raise AssertionError("JMS_NO_DIV32 fallback disagrees with u2 magic")
+    print("  %-24s OK  (result %d, 2-insn u2 magic, bound range %d)"
+          % ("div32", outs[0], routs[0]))
 
     # Guard: range analysis must not mark a dividend non-negative when it can
     # be negative. The unsigned div32 path (flags 0x40) would then be wrong.
@@ -2308,6 +2337,56 @@ def run_arm64_stack_emu_check():
     return 1
 
 
+def run_arm64_heap_emu_check():
+    """ARM64 phase 9: inline heap LOAD/STORE via ctx->load_desc + Block layout.
+
+    Mirrors the x86 inline LOAD/STORE checks: static and dynamic offsets must
+    execute through the emitted guards (no service round-trip) and the OOB
+    index must still hit the service fallback.
+    """
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "arm64 heap emu")
+        return 0
+    src = ROOT / "tests" / "bench" / "arm64_heap.jms"
+    img = BUILD / "arm64_heap.msrt"
+    b = invoke(["build", str(src), str(img)], expect_ok=False)
+    if b.returncode != 0:
+        raise AssertionError("arm64 heap emu build failed: %s\n%s"
+                             % (src, b.stderr[-200:]))
+    d = invoke(["dump", str(img)]).stdout
+    if "LOAD" not in d or "STORE" not in d:
+        raise AssertionError("arm64 heap emu needs heap LOAD/STORE")
+    t = invoke(["run", str(img), "--engine=template", "--platform=arm64"])
+    m = re.search(r"result = (-?\d+)", t.stdout)
+    if not m:
+        raise AssertionError("arm64 heap emu template failed: %s" % t.stdout[-300:])
+    r = subprocess.run(
+        [sys.executable,
+         str(ROOT / "tests" / "bench" / "arm64_heap_emu_check.py"),
+         str(BIN), str(img), m.group(1)],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("arm64 heap emu check failed: %s\n%s%s"
+                             % (src, r.stdout, r.stderr[-300:]))
+    oob = ROOT / "tests" / "bench" / "arm64_heap_oob.jms"
+    oobimg = BUILD / "arm64_heap_oob.msrt"
+    invoke(["build", str(oob), str(oobimg)])
+    r = subprocess.run(
+        [sys.executable,
+         str(ROOT / "tests" / "bench" / "arm64_heap_emu_check.py"),
+         str(BIN), str(oobimg), "--oob"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("arm64 heap oob emu check failed: %s\n%s%s"
+                             % (oob, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline heap LOAD/STORE static+dyn, OOB fallback, Unicorn)"
+          % "arm64 heap emu")
+    return 1
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -2531,6 +2610,7 @@ def main():
                + run_arm64_arith_emu_check()
                + run_arm64_table_emu_check()
                + run_arm64_stack_emu_check()
+               + run_arm64_heap_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

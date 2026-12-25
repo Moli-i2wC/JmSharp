@@ -1,0 +1,25 @@
+x86 div32 two-instruction unsigned magic (r38) — local A/B, 2026-12-25
+=====================================================================
+Machine: Windows, shared host with background load (wall-clock p50 swings
+widely; treat only the direction / min values as evidence). The clean
+remote numbers remain the GitHub Linux runner series.
+
+Method: tests/bench/arith.jms, `jms bench --engine=native --iters=15
+--warmup=3 --json`, 6 alternating pairs, UMP cache removed before every
+sample (env switches are not part of the cache key). OLD = JMS_NO_DIV32_U2=1
+(6-instruction signed div32 chain + mov rdx,rax), NEW = default
+(imul r,r,imm32 + shr r,32, result directly in dst GPR).
+
+OLD p50_us: 8622, 7655, 8070, 6938, 5955, 8345
+OLD min_us: 6245, 6432, 6606, 6322, 5100, 6222
+NEW p50_us: 4615, 9833, 11258, 4210, 4801, 4278
+NEW min_us: 4140, 5188, 4630, 3493, 4122, 3546
+
+Median of min_us: 6277 -> 4081  (~1.54x local)
+Result: 55021 in both engines (template == native); inner loop 15 -> 11
+instructions, DIV critical path ~7 -> 5 cycles.
+
+Expected on a clean runner: arith was 82.7% (median 83.8%) of the C -O2
+baseline at r30 with the 6-instruction chain; the 2-instruction form is
+shorter than GCC's own 7-instruction signed division sequence for `long`.
+Remote verification is intentionally deferred (user asked not to run CI yet).

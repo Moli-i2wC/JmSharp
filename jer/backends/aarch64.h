@@ -47,6 +47,8 @@ inline constexpr uint32_t ASRV_X = 0x9AC02800u;   // variable ASR
 // NOTE: verified with capstone. Unsigned-offset STR/LDR are 0xF9/0xFD...
 // (0xF8... is the PRE-INDEX family and silently writes back the base!).
 inline constexpr uint32_t LDR_U_W = 0xB9400000u;  // unsigned offset, scale 4
+inline constexpr uint32_t LDRB_U_W = 0x39400000u; // unsigned byte, scale 1
+inline constexpr uint32_t CMP_REG_W = 0x6B000000u;// SUBS WZR,Wn,Wm
 inline constexpr uint32_t LDR_U_X = 0xF9400000u;  // unsigned offset, scale 8
 inline constexpr uint32_t STR_U_W = 0xB9000000u;
 inline constexpr uint32_t STR_U_X = 0xF9000000u;
@@ -155,6 +157,14 @@ inline uint32_t str_u(uint8_t rt, uint8_t rn, uint32_t byte_off, bool x = true) 
     const uint32_t imm12 = (byte_off / scale) & 0xFFF;
     return (x ? STR_U_X : STR_U_W) | (imm12 << 10) |
            (uint32_t(rn & 31) << 5) | (rt & 31);
+}
+inline uint32_t ldrb_u(uint8_t rt, uint8_t rn, uint32_t byte_off) {
+    return LDRB_U_W | ((byte_off & 0xFFF) << 10) |
+           (uint32_t(rn & 31) << 5) | (rt & 31);
+}
+inline uint32_t cmp_reg_w(uint8_t rn, uint8_t rm) {
+    return CMP_REG_W | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | 31;
 }
 // word-relative branch offsets (each AArch64 instruction = 1 word = 4 bytes)
 inline uint32_t b_imm(int32_t words) {

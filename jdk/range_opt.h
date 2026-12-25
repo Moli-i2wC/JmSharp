@@ -1,15 +1,18 @@
 #pragma once
 // Compile-time range analysis (v2 "simulated runtime"): a narrow, sound
-// forward analysis that proves selected integer slots are non-negative.
-// When a MOD by a Mersenne constant has a proven non-negative dividend, the
-// native backend can drop the signed-input handling (sar/xor/sub) from the
-// Mersenne fold, shortening the dependency chain.
+// forward interval analysis over the IR CFG. It proves both non-negativity
+// and an upper bound for selected integer slots, meeting at joins and
+// narrowing on ICMP-conditioned branch edges.
 //
-// Sound by construction: only MOV_IMM(>=0), positive-constant MUL/ADD/SHL,
-// and MOD by a positive Mersenne constant propagate "non-negative". Any
-// other definition of a slot clears the fact. Fixed-point iteration handles
-// loop back-edges. A wrong "non-negative" would only ever cost correctness,
-// so the analysis is deliberately conservative.
+// Flag encoding (only for folded positive-constant DIV/MOD):
+//   0x40            dividend provably >= 0 (unsigned MOD/MAGIC fast paths)
+//   0x80 + bits1..5 for DIV: 0 <= dividend < 2^e, e = 8 + ((flags >> 1) & 31)
+//
+// Sound by construction: only MOV_IMM, MOV_REG, positive-constant ADD/SUB/
+// MUL/SHL, checked DIV/MOD and ICMP branch constraints narrow an interval.
+// Any other definition of a slot resets it to unconstrained. Fixed-point
+// iteration handles loop back-edges; a false bound costs correctness, so the
+// analysis stays deliberately conservative.
 #include <cstdint>
 #include <vector>
 

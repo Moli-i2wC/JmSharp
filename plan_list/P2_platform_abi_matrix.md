@@ -270,7 +270,55 @@
   真机 CI 的 native==template。
 - UMP revision r36→r37（AArch64 发射字节变化，x86-64 字节与哈希不变）。
 
+## x86 arith 上限（2026-12-25，r38，二指令无符号 magic 除法）
+- **范围分析升级为 CFG 区间分析**：`jdk/range_opt.cpp` 从"仅非负位集"
+  改为每个 slot 的 `[lo, hi]` 区间格。`ICMP + BRANCH_TRUE/FALSE` 配对在
+  两条出边上分别施加/取反比较约束（`== != < <= > >=`）；循环回边用
+  ICMP 常量及 ±1 作为**阈值 widening** 一步跳到边界，避免每次迭代只推进 1。
+  IR_DIV 的 flags 新增：`0x80`（上界有效）+ bits1..5 编码 `e`（8..31，
+  表示 `0 <= x < 2^e`）；`JMS_NO_RANGE_OPT` 仍可整体关闭。
+- **二指令无符号 magic**：`jer/backends/backend_x64.cpp` 新增
+  `div32_u2_magic(d, e)`：取最小 `sh >= 32` 使 `M = ceil(2^sh/d) <= 2^31-1`
+  且对全部 `x in [0, 2^e)` 有 `(x*M)>>sh == x/d`（由 `err = M*d - 2^sh` 的
+  余数条件严格判定，不是抽样）。发射 `imul d, src, imm32` + `shr d, sh`
+  三操作数形式，结果直接落在 dst 物理寄存器；无符号处理、无 IDIV 冷块、
+  无 rax/rdx 干扰。arith 内循环 `i/7`：7 条（6 指令 + `mov rdx,rax`）→ 3 条，
+  整循环 15 → 11 条，除法关键路径约 7 → 5 周期。
+- 本地交替 A/B（`JMS_NO_DIV32_U2=1` 隔离，每轮清 UMP，高负载机器仅作方向参考）：
+  arith `min_us` 中位数 6245 → 3493 / 5188 → 3493（约 1.4x）；结果 55021
+  与模板引擎一致。
+- 修复区间分析对空 IR 函数（`n == 0`）访问 `in[0]` 的越界崩溃
+  （`lang_hooks.jms` 暴露）。
+- 新增/强化回归：`run_div32_check` 断言无 `idiv`、存在
+  `imul r, r, 0x24924925|0x55555556`、DIV flags 同时带 `0x40|0x80`、
+  非零起点区间 `_div32_range.jms`（i=1234567..1999999）双引擎一致、
+  `JMS_NO_DIV32` 回退一致。
+- UMP revision r37→r38（x86 发射字节变化；`core_calls` 字节数仍为
+  527/331/512，ARM64 为 240/132/228）。
+
+## ARM64 阶段 9（2026-12-25，内联堆 LOAD/STORE）
+- 新增经 capstone 核对并写入自检的 `LDRB (unsigned offset)` 与
+  `CMP Wn, Wm` 编码器；补齐 32 位 `CMP imm`（`cmpi(..., x=false)`）使用。
+- `backend_arm64.cpp` 内联 `IR_LOAD` / `IR_STORE`（与 x86 的
+  `emit_inline_load/store` 同构）：handle 低 32 位 → `(idx-1)*sizeof(Block)`
+  → `Block*`；`ldrb w3, [x2, #9]` 检查 `state == RAM`（FLASH 降级走 service）；
+  `ldr w3, [x2, #32]` 做 32 位无符号边界检查（静态 `off+8` / 动态
+  `low32(off)+8`，`b.lo` / `b.hi`）；`ldr x5, [x2]` 取 data 后按静态 imm12
+  或 64 位动态偏移访问。任一检查失败跳转到固定 service 桩（保留精确报错），
+  正常路径用 `b` 跳过它；带写撤销日志的 `try` 函数（`has_wundo`）中 STORE
+  保持 service。`JMS_NO_INLINE_LOAD` / `JMS_NO_INLINE_STORE` 可回退。
+- 新增 `tests/bench/arm64_heap.jms`（静态 `a[0]/a[3]` + 循环 `a[k]` + 动态
+  `a[i]`，result=40）、`arm64_heap_oob.jms`（越界读走 service）与
+  `tests/bench/arm64_heap_emu_check.py`（Unicorn 构造 `load_desc.blocks_base`
+  与 `Block` 数组，正常路径仅 POOL_ALLOC 走 `blr` 且 data=[0,10,20,30]；
+  `--oob` 验证 LOAD pc 进入 service 并报 error=2）。接入 `run_tests.py`
+  guard、Linux x64 CI 的 Unicorn 段与两台 ARM64 真机 CI 的
+  native==template=40 + OOB 报错文本检查。
+- 修复内联实现中两处 Unicorn 抓出的真实缺陷：LOAD/STORE 未把 `src1`
+  (handle) 载入 x0；LOAD 未把结果写回 dst slot。
+- UMP revision r37→r38（与 x86 同步；`core_calls` 字节数不变）。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8、JER 后端插件化
-（ABI v1）与三重布局指纹闭环全部完成（本地）；`IR_DISPATCH` 内联与
-RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9、x86 arith
+二指令除法、JER 后端插件化（ABI v1）与三重布局指纹闭环全部完成（本地）；
+`IR_DISPATCH` 内联与 RISC-V emitter 仍是后续大工程。

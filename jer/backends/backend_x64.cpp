@@ -780,6 +780,34 @@ static const Div32Magic* div32_magic(int64_t c) {
     return nullptr;
 }
 
+// Unsigned 2-instruction magic for a dividend proven to be in [0, 2^e).
+// Range analysis encodes the bound in DIV's flags (0x80 + exponent). Pick the
+// smallest sh >= 32 with M = ceil(2^sh / d) <= 0x7FFFFFFF (so `imul r64,r64,
+// imm32` sees a positive sign-extended immediate) such that
+//   floor(x * M / 2^sh) == floor(x / d)   for ALL x in [0, 2^e - 1].
+// Derivation: x = q*d + r (0<=r<d), err = M*d - 2^sh gives
+//   x*M = q*2^sh + q*err + r*M,
+// so the quotient is exact iff q*err + (d-1)*M < 2^sh at the largest q.
+// Unlike the 6-instruction signed div32 chain this has only imul + shr on
+// the critical path and can write straight into the destination GPR.
+static bool div32_u2_magic(int64_t d, int exp, uint64_t* out_m, int* out_sh) {
+    if (d <= 1 || d >= (1LL << 31) || exp < 8 || exp > 31) return false;
+    const uint64_t B = (1ULL << exp) - 1;
+    const uint64_t ud = static_cast<uint64_t>(d);
+    for (int sh = 32; sh <= 62; ++sh) {
+        const uint64_t two = 1ULL << sh;
+        const uint64_t m = (two + ud - 1) / ud;
+        if (m == 0 || m > 0x7FFFFFFFULL) continue;
+        const uint64_t err = m * ud - two;
+        if (err == 0) { *out_m = m; *out_sh = sh; return true; }
+        const uint64_t bias = (ud - 1) * err;
+        if (bias >= two) continue;
+        const uint64_t qmax = (two - bias - 1) / (ud * err);
+        if (B / ud <= qmax) { *out_m = m; *out_sh = sh; return true; }
+    }
+    return false;
+}
+
 // `x / c` (c > 1, not a power of two): multiply-high plus shift, valid for
 // |x| < 2^31. The emitted guard falls back to IDIV outside that range, so the
 // full 64-bit domain stays correct.
@@ -1761,6 +1789,38 @@ static std::unique_ptr<NativeFunction> x64_translate_gpr(const LoadedMsrt& m,
             // The slow path re-enters this instruction's 3.3 service stub,
             // which raises the same errors the interpreter does.
             case IR_DIV: case IR_MOD: {
+                // ---- bounded non-negative constant DIV: 2 instructions ----
+                // When range analysis proved `0 <= x < 2^e`, imul+shr replaces
+                // the 6-instruction signed magic chain. The result is written
+                // directly into the destination physical GPR (no rax/rdx
+                // clobber, no IDIV cold blocks, no ctx round-trip).
+                if (in.opcode == IR_DIV && (in.flags & 0x80) &&
+                    !std::getenv("JMS_NO_DIV32") &&
+                    !std::getenv("JMS_NO_DIV32_U2")) {
+                    const int exp = 8 + ((in.flags >> 1) & 0x1F);
+                    uint64_t m = 0;
+                    int sh = 0;
+                    if (div32_u2_magic(in.imm, exp, &m, &sh)) {
+                        const uint8_t d = gpr_dest(pd(), in.dst);
+                        const uint8_t s = gpr_operand(e, pd(), in.src1, GPR_TMP1);
+                        // Three-operand imul r64, r/m64, imm32 reads src1
+                        // directly into dst: no copy, no rax/rdx clobber.
+                        e.b(static_cast<uint8_t>(0x48 |
+                                                 ((d & 8) ? 0x04 : 0) |
+                                                 ((s & 8) ? 0x01 : 0)));
+                        e.b(0x69);
+                        e.b(static_cast<uint8_t>(0xC0 | ((d & 7) << 3) | (s & 7)));
+                        e.i32(static_cast<int32_t>(m));
+                        // shr r64, imm8 (REX.W + B when d >= 8)
+                        e.b(static_cast<uint8_t>(0x48 | ((d & 8) ? 0x01 : 0)));
+                        e.b(0xC1);
+                        e.b(static_cast<uint8_t>(0xE8 | (d & 7)));
+                        e.b(static_cast<uint8_t>(sh));
+                        if (map_register(in.dst, pd()).kind != MapKind::GPR)
+                            gpr_store(e, pd(), in.dst, d);
+                        break;
+                    }
+                }
                 // ---- power-of-two divisor: pure ALU, no IDIV --------------
                 // `x % 8` compiled to cqo+idiv (20-40 cycles); GCC emits four
                 // ALU instructions for the same result, including the
@@ -2367,10 +2427,10 @@ JmsBackendInfo make_info(const PlatformDesc& p, const char* id,
     info.flags = flags;
     std::memcpy(info.platform_id, id, std::strlen(id));
     std::memcpy(info.platform_fp, p.platform_fp.data(), 16);
-    info.translator_rev = 35;
+    info.translator_rev = 38;
     info.name = name;
     info.subset_name = "x86-64 full deterministic subset";
-    info.revision = "r35";
+    info.revision = "r38";
     return info;
 }
 

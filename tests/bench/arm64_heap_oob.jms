@@ -1,0 +1,7 @@
+// ARM64 phase 9 negative path: out-of-bounds heap LOAD must fall through to
+// the fixed service call site and report the exact error, not crash.
+int main() {
+    valt a = alloc(1);
+    int i = 100;
+    return a[i];
+}

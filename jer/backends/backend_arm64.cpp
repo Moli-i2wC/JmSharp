@@ -23,6 +23,15 @@ constexpr int32_t a64SelfOff   = static_cast<int32_t>(offsetof(NativeContext, se
 constexpr int32_t a64StepOff   = static_cast<int32_t>(offsetof(NativeContext, service_step));
 constexpr int32_t a64StackBaseOff =
     static_cast<int32_t>(offsetof(NativeContext, load_desc.stack_base));
+constexpr int32_t a64LDBaseOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc.blocks_base));
+constexpr int32_t a64BSizeOff =
+    static_cast<int32_t>(offsetof(MemoryPool::Block, size));
+constexpr int32_t a64BDataOff =
+    static_cast<int32_t>(offsetof(MemoryPool::Block, data));
+constexpr int32_t a64BStateOff =
+    static_cast<int32_t>(offsetof(MemoryPool::Block, state));
+constexpr uint64_t a64BlockStride = sizeof(MemoryPool::Block);
 
 // x19 = ctx (callee-saved), x20 = frame base (kept for ABI parity),
 // x0/x1/x2/x3 = service args / scratch. AAPCS64 requires 16-byte SP
@@ -151,6 +160,101 @@ bool a64_stack_addr(a64::Code& e, const IRInst& in) {
     return false;
 }
 
+// ---- Inline heap LOAD / STORE (phase 9) -----------------------------------
+// Mirrors x86's emit_inline_load/emit_inline_store using the same
+// ctx.load_desc + MemoryPool::Block layout (both covered by the triple
+// compile-time layout fingerprints). Any failed check jumps to the fixed
+// service call site, which reports the exact error and transparently reloads
+// FLASH blocks. Scratch: x0=handle/result, x1=dynamic off, x2=Block*,
+// x3=size/state/stride, x4=index/need, x5=data, x6=STORE value.
+bool a64_heap_desc_ok() {
+    return a64LDBaseOff >= 0 && a64LDBaseOff <= 32760 && (a64LDBaseOff % 8) == 0 &&
+           a64BDataOff  >= 0 && a64BDataOff  <= 32760 && (a64BDataOff  % 8) == 0 &&
+           a64BSizeOff  >= 0 && a64BSizeOff  <= 4095  && (a64BSizeOff  % 4) == 0 &&
+           a64BStateOff >= 0 && a64BStateOff <= 4095;
+}
+
+void a64_heap_block(a64::Code& e, std::vector<size_t>& fails) {
+    e.emit(a64::addreg(4, 0, 31, false));            // w4 = low32(handle)
+    e.emit(a64::cmpi(4, 0, false));                  // cmp w4, #0
+    const size_t zero = e.here();
+    e.emit(a64::b_cond(0, 0));                       // b.eq slow
+    fails.push_back(zero);
+    e.emit(a64::subi(4, 4, 1));                      // x4 = idx - 1
+    a64_mov64(e, 3, a64BlockStride);                 // x3 = sizeof(Block)
+    e.emit(a64::mul(4, 4, 3));                       // x4 = (idx-1)*stride
+    e.emit(a64::ldr_u(2, A64_CTX, a64LDBaseOff));    // x2 = blocks_base
+    e.emit(a64::addreg(2, 2, 4));                    // x2 = Block*
+    e.emit(a64::ldrb_u(3, 2, a64BStateOff));         // w3 = state
+    e.emit(a64::cmpi(3, 0, false));                  // cmp w3, #0 (RAM)
+    const size_t cold = e.here();
+    e.emit(a64::b_cond(1, 0));                       // b.ne slow
+    fails.push_back(cold);
+}
+
+void a64_heap_bounds(a64::Code& e, const IRInst& in,
+                     std::vector<size_t>& fails) {
+    e.emit(a64::ldr_u(3, 2, a64BSizeOff, false));    // w3 = Block.size
+    if (in.imm < 0) {
+        e.emit(a64::addreg(4, 1, 31, false));        // w4 = low32(off)
+        e.emit(a64::addi(4, 4, 8, 0, false));        // w4 = off + 8 (32-bit)
+        e.emit(a64::cmp_reg_w(4, 3));                // cmp w4, w3
+        const size_t at = e.here();
+        e.emit(a64::b_cond(8, 0));                   // b.hi slow
+        fails.push_back(at);
+    } else {
+        const uint32_t need = static_cast<uint32_t>(in.imm + 8);
+        if (need <= 4095)
+            e.emit(a64::cmpi(3, static_cast<uint16_t>(need), false));
+        else {
+            a64_mov64(e, 4, need);
+            e.emit(a64::cmp_reg_w(3, 4));
+        }
+        const size_t at = e.here();
+        e.emit(a64::b_cond(3, 0));                   // b.lo slow (size < need)
+        fails.push_back(at);
+    }
+    e.emit(a64::ldr_u(5, 2, a64BDataOff));           // x5 = Block.data
+}
+
+bool a64_inline_heap_load(a64::Code& e, const IRInst& in,
+                          std::vector<size_t>& fails) {
+    const bool dyn = (in.imm < 0);
+    if (!dyn && (in.imm > 32760 || (in.imm % 8) != 0)) return false;
+    if (!a64_heap_desc_ok()) return false;
+    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src1)), 0); // x0 = handle
+    if (dyn) a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1);
+    a64_heap_block(e, fails);
+    a64_heap_bounds(e, in, fails);
+    if (dyn) {
+        e.emit(a64::addreg(5, 5, 1));                // x5 += off (64-bit)
+        e.emit(a64::ldr_u(0, 5, 0));
+    } else {
+        e.emit(a64::ldr_u(0, 5, static_cast<uint32_t>(in.imm)));
+    }
+    a64_store_slot(e, static_cast<uint8_t>(reg_index(in.dst)));  // dst = x0
+    return true;
+}
+
+bool a64_inline_heap_store(a64::Code& e, const IRInst& in,
+                           std::vector<size_t>& fails) {
+    const bool dyn = (in.imm < 0);
+    if (!dyn && (in.imm > 32760 || (in.imm % 8) != 0)) return false;
+    if (!a64_heap_desc_ok()) return false;
+    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src1)), 0); // x0 = handle
+    a64_load_slot(e, static_cast<uint8_t>(reg_index(dyn ? in.dst : in.src2)), 6);
+    if (dyn) a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1);
+    a64_heap_block(e, fails);
+    a64_heap_bounds(e, in, fails);
+    if (dyn) {
+        e.emit(a64::addreg(5, 5, 1));
+        e.emit(a64::str_u(6, 5, 0));
+    } else {
+        e.emit(a64::str_u(6, 5, static_cast<uint32_t>(in.imm)));
+    }
+    return true;
+}
+
 } // namespace
 
 std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
@@ -162,7 +266,8 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
     // Phase 4 added local control flow; phase 5 adds inline BL CALL and frame
     // SPILL/RELOAD; phase 6 adds SDIV/MSUB/bitops; phase 7 adds code-page
     // literal pools for TABLE_ADD / TABLE_JUMP; phase 8 adds inline stack
-    // arrays and SHL/SHR. DISPATCH still uses service.
+    // arrays and SHL/SHR; phase 9 adds inline heap LOAD/STORE. DISPATCH still
+    // uses service.
     auto inline_op = [](uint8_t op) {
         switch (op) {
             case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
@@ -192,6 +297,14 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
     // inline CALL advances x20 by a 12-bit stride; slots are frame-resident.
     if (func_index > 0xFFFF || fn.insts.size() > 0xFFFF) return nullptr;
     if (frame_stride(m) > 4095) return nullptr;
+
+    // Inline STORE skips the service handler's write-undo logging; functions
+    // with a write-logging try must keep all STOREs on the service path.
+    bool has_wundo = false;
+    for (const auto& x : fn.insts)
+        if (x.opcode == IR_TRY_BEGIN && (x.flags & 1)) { has_wundo = true; break; }
+    const bool inline_load = !std::getenv("JMS_NO_INLINE_LOAD");
+    const bool inline_store = !has_wundo && !std::getenv("JMS_NO_INLINE_STORE");
 
     a64::Code e;
     a64_prologue(e, is_entry);
@@ -374,6 +487,28 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                     e.patch_branch(skip_slot, e.here(), a64::B_IMM);
                 }
                 a64_store_slot(e, d);
+                break;
+            }
+            case IR_LOAD: case IR_STORE: {
+                const bool can_inline = (in.opcode == IR_LOAD) ? inline_load
+                                                              : inline_store;
+                std::vector<size_t> fails;
+                bool ok = false;
+                if (can_inline) {
+                    ok = (in.opcode == IR_LOAD)
+                       ? a64_inline_heap_load(e, in, fails)
+                       : a64_inline_heap_store(e, in, fails);
+                }
+                if (ok) {
+                    e.emit(a64::b_imm(0));             // skip cold service arm
+                    const size_t skip = e.here() - 1;
+                    const size_t slow = e.here();
+                    error_fixups.push_back(a64_service_call(e, func_index, pc));
+                    e.patch_branch(skip, e.here(), a64::B_IMM);
+                    for (size_t ws : fails) e.patch_bcond(ws, slow);
+                } else {
+                    error_fixups.push_back(a64_service_call(e, func_index, pc));
+                }
                 break;
             }
             case IR_STACK_LOAD: {
@@ -571,10 +706,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT | JBF_AARCH64;
     std::memcpy(info.platform_id, "A64_", 4);
     std::memcpy(info.platform_fp, arm64_desc().platform_fp.data(), 16);
-    info.translator_rev = 37;
+    info.translator_rev = 38;
     info.name = "arm64/AAPCS64";
     info.subset_name = "AArch64 deterministic subset";
-    info.revision = "r37";
+    info.revision = "r38";
     return info;
 }
 
@@ -602,6 +737,7 @@ int supports(uint8_t op) {
         case IR_ICMP: case IR_SPILL: case IR_RELOAD: case IR_CALL:
         case IR_TABLE_ADD: case IR_TABLE_JUMP:
         case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
+        case IR_LOAD: case IR_STORE:
             return 1;
         default:
             return backend_support::service_opcode(op) ? 1 : 0;
@@ -723,6 +859,9 @@ bool a64_encoder_selftest() {
         { a64::b_cond(0, 4),      0x54000080u, "b.eq +4words" },
         { a64::b_cond(12, 0),     0x5400000Cu, "b.gt +0" },
         { a64::cmp_reg(20, 0),    0xEB00029Fu, "cmp x20,x0" },
+        { a64::ldrb_u(3, 2, 16),  0x39404043u, "ldrb w3,[x2,#16]" },
+        { a64::cmp_reg_w(3, 4),   0x6B04007Fu, "cmp w3,w4" },
+        { a64::cmpi(3, 32, false),0x7100807Fu, "cmp w3,#32" },
         { a64::str_u(0, 20, 16),  0xF9000A80u, "str x0,[x20,#16]" },
         { a64::ldr_u(0, 20, 24),  0xF9400E80u, "ldr x0,[x20,#24]" },
         { a64::RET,               0xD65F03C0u, "ret" },

@@ -1,0 +1,12 @@
+// ARM64 phase 9: inline heap LOAD/STORE via ctx->load_desc + Block layout.
+// Exercises static offsets (a[0], a[3]), a loop-driven dynamic offset
+// (a[k] store), and a dynamic load (a[i]); expects 40.
+int main() {
+    valt a = alloc(4);
+    int k = 0;
+    while (k < 4) { a[k] = k * 10; k = k + 1; }
+    int acc = a[0] + a[3];
+    int i = 1;
+    acc = acc + a[i];
+    return acc;
+}
