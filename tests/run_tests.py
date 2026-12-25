@@ -2337,6 +2337,76 @@ def run_arm64_stack_emu_check():
     return 1
 
 
+def run_x86_loop_opt_check():
+    """x86 loop inversion + accumulator destination coalescing.
+
+    The while back edge is re-tested at the bottom (`cmp; jl body`) so the
+    unconditional `jmp` disappears; the accumulator pair
+    `t = a + i*3; a = t - i/7` (the inline DIV sits between them) writes `a`
+    directly, dropping the `mov` copy. Inner loop: 11 -> 8 instructions.
+    """
+    src = BUILD / "_loopopt.jms"
+    src.write_text("int main(){int i=0;int a=0;while(i<200000){"
+                   "a=a+i*3-(i/7);i=i+1;}return a%65536;}\n", encoding="utf-8")
+    img = BUILD / "_loopopt.msrt"
+    invoke(["-build", str(src), str(img)])
+    outs = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(img), "--engine=" + eng, "--iters=1",
+                    "--max-steps=100000000", "--json"])
+        outs.append(json.loads(r.stdout)["result"])
+    if outs[0] != outs[1]:
+        raise AssertionError("loopopt engines disagree: %r" % outs)
+    d = invoke(["disasm", str(img)], env={"JMS_NO_UMP": "1"}).stdout
+    if re.search(r"\bjmp\b", d):
+        raise AssertionError("loop back-edge jmp survived rotation:\n%s" % d)
+    m = re.search(r"^\s*([0-9a-f]+)\s+(?:[0-9a-f]{2}\s+)+\s*jl\s+0x([0-9a-f]+)",
+                  d, re.M)
+    if not m:
+        raise AssertionError("rotated `jl body` not found:\n%s" % d)
+    jl_addr, body = int(m.group(1), 16), int(m.group(2), 16)
+    insns = []
+    for ln in d.splitlines():
+        mm = re.match(r"^\s*([0-9a-f]+)\s", ln)
+        if mm and body <= int(mm.group(1), 16) <= jl_addr:
+            insns.append(ln)
+    if len(insns) != 8:
+        raise AssertionError("inner loop is %d instructions, want 8:\n%s"
+                             % (len(insns), "\n".join(insns)))
+    # Reversed shapes must keep working (UMP bypass: env is not in its key).
+    for flag in ("JMS_NO_LOOP_ROTATE", "JMS_NO_ALU_COALESCE"):
+        r = invoke(["bench", str(img), "--engine=native", "--iters=1",
+                    "--max-steps=100000000", "--json"],
+                   env={flag: "1", "JMS_NO_UMP": "1"})
+        if json.loads(r.stdout)["result"] != outs[0]:
+            raise AssertionError("%s=1 disagrees with optimized result" % flag)
+    # Liveness guard: `t` read after the accumulator update must block the
+    # coalescing (an earlier write would clobber the kept value).
+    keep = BUILD / "_loopopt_keep.jms"
+    keep.write_text(
+        "int main(){int i=0;int a=10;int k=0;while(i<200){"
+        "int t=a+i*3;a=t-3;k=k+t;i=i+1;}return (a*100+k)%65536;}\n",
+        encoding="utf-8")
+    kimg = BUILD / "_loopopt_keep.msrt"
+    invoke(["-build", str(keep), str(kimg)])
+    kouts = []
+    for eng in ("template", "native"):
+        r = invoke(["bench", str(kimg), "--engine=" + eng, "--iters=1",
+                    "--max-steps=100000000", "--json"])
+        kouts.append(json.loads(r.stdout)["result"])
+    a, k = 10, 0
+    for i in range(200):
+        t = a + i * 3
+        a = t - 3
+        k += t
+    want = (a * 100 + k) % 65536
+    if kouts != [want, want]:
+        raise AssertionError("live-t guard wrong: %r want %r" % (kouts, want))
+    print("  %-24s OK  (8-insn rotated loop, no mov copy, live-t guard)"
+          % "x86 loop opts")
+    return 1
+
+
 def run_arm64_heap_emu_check():
     """ARM64 phase 9: inline heap LOAD/STORE via ctx->load_desc + Block layout.
 
@@ -2600,6 +2670,7 @@ def main():
                + run_mod_magic_check()
                + run_call_spill_fold_check()
                + run_div32_check()
+               + run_x86_loop_opt_check()
                + run_inline_load_check()
                + run_inline_store_check()
                + run_stack_array_check()

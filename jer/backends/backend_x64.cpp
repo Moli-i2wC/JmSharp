@@ -1369,6 +1369,102 @@ static std::unique_ptr<NativeFunction> x64_translate_gpr(const LoadedMsrt& m,
              x.opcode == IR_BRANCH_FALSE) &&
             x.imm >= 0 && static_cast<size_t>(x.imm) < fn.insts.size())
             jump_target[static_cast<size_t>(x.imm)] = 1;
+    // ---- ALU destination coalescing ---------------------------------------
+    // `t = a OP b; d = t OP2 c` with d == a and t dead after OP2 is the
+    // accumulator-update idiom (`acc = (acc + x) - y`). The two-operand x86
+    // ALU form needs a copy when dst != src1, so the pair used to emit
+    // `lea t,[a+b]; mov d,t; sub d,c`. Re-targeting the first op at d turns
+    // that into `lea d,[d+b]; sub d,c`: one instruction fewer on the loop's
+    // dependency chain. Every condition below is conservative -- non-GPR
+    // slots, live results, jump landings and aliased operands keep the
+    // original shape.
+    std::vector<IRInst> ir = fn.insts;
+    if (!std::getenv("JMS_NO_ALU_COALESCE")) {
+        auto alu_pure = [](uint8_t op) {
+            switch (op) {
+                case IR_ADD: case IR_SUB: case IR_MUL:
+                case IR_AND: case IR_OR:  case IR_XOR: return true;
+                default: return false;
+            }
+        };
+        auto is_gpr = [&](uint8_t slot) {
+            return map_register(slot, pd()).kind == MapKind::GPR;
+        };
+        // Instructions that NEVER touch ctx slots, never call the service
+        // handler and never branch. They may sit between the two ALU ops
+        // being coalesced (e.g. the inline magic DIV in
+        // `acc = (acc + i*3) - (i/7)`), as long as they do not read or write
+        // the accumulator slots themselves.
+        auto safe_between = [&](const IRInst& x) {
+            switch (x.opcode) {
+                case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
+                case IR_ADD: case IR_SUB: case IR_MUL:
+                case IR_AND: case IR_OR:  case IR_XOR:
+                case IR_NEG: case IR_NOT:
+                    return true;
+                case IR_SHL: case IR_SHR:
+                    return x.flags != 0;               // constant shift only
+                case IR_DIV: {                         // inline u2 magic only
+                    if ((x.flags & 0x80) == 0 ||
+                        std::getenv("JMS_NO_DIV32") ||
+                        std::getenv("JMS_NO_DIV32_U2"))
+                        return false;
+                    const int exp = 8 + ((x.flags >> 1) & 0x1F);
+                    uint64_t m = 0; int sh = 0;
+                    return div32_u2_magic(x.imm, exp, &m, &sh);
+                }
+                default:
+                    return false;
+            }
+        };
+        for (size_t i = 0; i + 1 < ir.size(); ++i) {
+            IRInst& A = ir[i];
+            if (!alu_pure(A.opcode)) continue;
+            const uint8_t t = reg_index(A.dst);
+            const uint8_t d = reg_index(A.src1);
+            if (t == d) continue;                          // already in place
+            if (!is_gpr(A.dst) || !is_gpr(A.src1)) continue;
+            if (!rhs_is_imm(A) &&
+                (A.src2 == A.dst || !is_gpr(A.src2))) continue;
+            // Find the first later instruction that touches t or d; it must
+            // be a pure ALU op reading t and writing d (the accumulator
+            // chain). Anything in between must be self-contained inline code
+            // that leaves both slots alone, and nothing may jump into that
+            // range.
+            const uint16_t clash = static_cast<uint16_t>(slot_bit(A.dst) |
+                                                         slot_bit(A.src1));
+            size_t j = i + 1;
+            bool ok = false;
+            for (; j < ir.size(); ++j) {
+                const IRInst& X = ir[j];
+                const SlotUse e = slot_effects(X);
+                if (e.use == kAllSlots || e.def == kAllSlots) break;
+                if (e.use & clash) {
+                    // First read of t/d: must be B reading t into d.
+                    if (!alu_pure(X.opcode)) break;
+                    if (X.src1 != A.dst || X.dst != A.src1) break;
+                    if (!rhs_is_imm(X) &&
+                        (X.src2 == X.dst || X.src2 == A.dst ||
+                         !is_gpr(X.src2))) break;
+                    if (!is_gpr(X.dst)) break;
+                    if ((live_out[j] & slot_bit(A.dst)) != 0) break;
+                    if (jump_target[j]) break;
+                    ok = true;
+                    break;
+                }
+                if (e.def & clash) break;      // d or t overwritten first
+                if (jump_target[j]) break;     // landing inside the range
+                if (!safe_between(X)) break;
+            }
+            if (!ok) continue;
+            // Rewrite: A writes straight into the accumulator slot, the
+            // intervening code is proven not to touch it, and B reads it
+            // back from the same physical register (no copy).
+            A.dst = ir[j].dst;
+            ir[j].src1 = ir[j].dst;
+            i = j;                             // no overlapping pairs
+        }
+    }
     uint32_t skip_pc = UINT32_MAX;      // consumed by the fused compare
     std::vector<uint32_t> ir_offsets(fn.insts.size(), 0);
     std::vector<Fixup> fixups;
@@ -1382,8 +1478,8 @@ static std::unique_ptr<NativeFunction> x64_translate_gpr(const LoadedMsrt& m,
     std::vector<size_t> error_fixups;
     std::vector<std::pair<size_t, uint32_t>> call_patches;
 
-    for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
-        const IRInst& in = fn.insts[pc];
+    for (uint32_t pc = 0; pc < ir.size(); ++pc) {
+        const IRInst& in = ir[pc];
         ir_offsets[pc] = static_cast<uint32_t>(e.here());
         if (pc == skip_pc) continue;    // emitted by the fused compare
 
@@ -1639,17 +1735,68 @@ static std::unique_ptr<NativeFunction> x64_translate_gpr(const LoadedMsrt& m,
                 }
                 break;
             }
-            case IR_JUMP:
+            case IR_JUMP: {
                 // A compile-time-proved loop (flags bit0, see codegen's
                 // bounded_loop) cannot run forever, so its back edge needs no
                 // step accounting -- four instructions removed from EVERY
                 // iteration. BRANCH_* never carries the bit, so it is unaffected.
                 if (!(in.flags & 1) && in.imm <= static_cast<int64_t>(pc))
                     emit_step_guard(e, limit_fixups);
+                // ---- loop inversion (rotate the while back edge) ----------
+                // When `JUMP T` closes a loop whose head fuses to
+                // `cmp; jcc exit` and the exit block sits right after the
+                // jump, re-test the condition here and branch back into the
+                // body. The back edge becomes a single taken conditional
+                // branch that falls through to the exit block; the
+                // unconditional `jmp` disappears from every iteration.
+                if (!std::getenv("JMS_NO_LOOP_ROTATE") && in.imm >= 0 &&
+                    static_cast<size_t>(in.imm) + 2 < pc) {
+                    const size_t T = static_cast<size_t>(in.imm);
+                    const IRInst& ci = ir[T];
+                    const IRInst& cb = ir[T + 1];
+                    const uint8_t rel = ci.flags & 0x07;
+                    // Same guards the head's ICMP+BRANCH fusion requires:
+                    // the branch is the only consumer, not a landing site,
+                    // and the bool is dead afterwards (so keeping the branch
+                    // decision in flags, without materialising the bool, is
+                    // exactly what the head already does).
+                    if (ci.opcode == IR_ICMP && rel < 6 &&
+                        (cb.opcode == IR_BRANCH_TRUE ||
+                         cb.opcode == IR_BRANCH_FALSE) &&
+                        cb.src1 == ci.dst &&
+                        cb.imm == static_cast<int64_t>(pc + 1) &&
+                        !jump_target[T + 1] &&
+                        live_out.size() > T + 1 &&
+                        (live_out[T + 1] & slot_bit(ci.dst)) == 0) {
+                        static const uint8_t kSetccR[6] =
+                            {0x94, 0x95, 0x9C, 0x9E, 0x9F, 0x9D};
+                        const uint8_t a = gpr_operand(e, pd(), ci.src1, GPR_TMP1);
+                        if (ci.flags & 0x08) {          // cmp r/m64, imm32
+                            e.b(static_cast<uint8_t>(0x48 | ((a & 8) ? 0x01 : 0)));
+                            e.b(0x81);
+                            e.b(static_cast<uint8_t>(0xF8 | (a & 7)));
+                            e.i32(static_cast<int32_t>(ci.imm));
+                        } else {
+                            const uint8_t b = gpr_operand(e, pd(), ci.src2, GPR_TMP2);
+                            gpr_cmp_reg(e, a, b);
+                        }
+                        uint8_t cc = kSetccR[rel];
+                        // BRANCH_FALSE exits when the relation is false, so
+                        // the back edge continues on true; BRANCH_TRUE is the
+                        // mirror image. The non-continue case falls through
+                        // to pc+1, which IS the exit block.
+                        if (cb.opcode == IR_BRANCH_TRUE) cc ^= 1;
+                        e.seq({0x0F, static_cast<uint8_t>(cc - 0x10)});
+                        fixups.push_back({e.here(), static_cast<uint32_t>(T + 2)});
+                        e.i32(0);
+                        break;
+                    }
+                }
                 e.b(0xE9);
                 fixups.push_back({e.here(), static_cast<uint32_t>(in.imm)});
                 e.i32(0);
                 break;
+            }
             case IR_BRANCH_TRUE: case IR_BRANCH_FALSE: {
                 // A compile-time-proved loop (flags bit0, see codegen's
                 // bounded_loop) cannot run forever, so its back edge needs no
@@ -1693,10 +1840,10 @@ static std::unique_ptr<NativeFunction> x64_translate_gpr(const LoadedMsrt& m,
                 // afterwards, and the branch is not a landing site (a jump into
                 // it would otherwise skip the branch).
                 const IRInst* nx = nullptr;
-                if (pc + 1 < fn.insts.size() && !jump_target[pc + 1] &&
+                if (pc + 1 < ir.size() && !jump_target[pc + 1] &&
                     live_out.size() > pc + 1 &&
                     (live_out[pc + 1] & slot_bit(in.dst)) == 0) {
-                    const IRInst& cand = fn.insts[pc + 1];
+                    const IRInst& cand = ir[pc + 1];
                     if ((cand.opcode == IR_BRANCH_TRUE ||
                          cand.opcode == IR_BRANCH_FALSE) &&
                         cand.src1 == in.dst)
@@ -2427,10 +2574,10 @@ JmsBackendInfo make_info(const PlatformDesc& p, const char* id,
     info.flags = flags;
     std::memcpy(info.platform_id, id, std::strlen(id));
     std::memcpy(info.platform_fp, p.platform_fp.data(), 16);
-    info.translator_rev = 38;
+    info.translator_rev = 39;
     info.name = name;
     info.subset_name = "x86-64 full deterministic subset";
-    info.revision = "r38";
+    info.revision = "r39";
     return info;
 }
 

@@ -318,7 +318,28 @@
   (handle) 载入 x0；LOAD 未把结果写回 dst slot。
 - UMP revision r37→r38（与 x86 同步；`core_calls` 字节数不变）。
 
+## x86 内循环收尾（2026-12-26，r39：循环反转 + 累加器合并）
+- **循环反转**：`IR_JUMP` 回边若指向「`ICMP` + 融合 `BRANCH_FALSE/TRUE exit`」
+  且出口块紧跟在 JUMP 之后，则在回边处重发比较并条件跳回循环体
+  （`cmp r15,0x1e8480; jl 0x79`），无条件 `jmp` 从每次迭代中消失，不满足
+  条件时直接落到出口块。沿用头部融合全部护栏（bool 非落点、死值）。
+  `JMS_NO_LOOP_ROTATE` 可回退。
+- **累加器目的寄存器合并**：`t = a OP b; d = t OP2 c`（`d == a`、`t` 在
+  `OP2` 后死）改写为 `d = d OP b; d = d OP2 c`，两次运算直落同一物理寄存器，
+  2 操作数 x86 形式的 `mov` 拷贝消失。扫描允许跨过自包含内联指令
+  （如 arith 中夹在 ADD/SUB 之间的二指令 u2 magic DIV，要求其不触碰两个
+  槽且不产生 service/sync），并拒绝落点、活值与寄存器混叠。
+  `JMS_NO_ALU_COALESCE` 可回退。
+- arith 内循环 11 → 8 条指令：`imul/lea/imul/shr/sub/lea/cmp/jl`；依赖链
+  `lea r14,[r14+rax] + sub r14,rdx` 即 2 周期递推，为「两次累加」的下限。
+  本地四维对比最好一轮 arith 100.8%（中位 140.2%，机器噪声大），
+  result 55021 双引擎一致。
+- 修复/加固：无（纯新增发射规则，原有字节仅 arith 类循环变化；
+  `core_calls` 527/331/512 与 ARM64 240/132/228 字节不变）。
+- UMP revision r38→r39（x86 发射字节变化）。新增 `run_x86_loop_opt_check`
+  守护（8 指令结构断言、回退一致、活跃 `t` 时禁止合并的结果校验）。
+
 ## 状态
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9、x86 arith
-二指令除法、JER 后端插件化（ABI v1）与三重布局指纹闭环全部完成（本地）；
-`IR_DISPATCH` 内联与 RISC-V emitter 仍是后续大工程。
+二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
+布局指纹闭环全部完成；`IR_DISPATCH` 内联与 RISC-V emitter 仍是后续大工程。

@@ -1,0 +1,45 @@
+x86 inner-loop final pass (2026-12-26, UMP r39)
+================================================
+Changes (jer/backends/backend_x64.cpp)
+  * loop inversion: back-edge JUMP to a head that fuses to `cmp; jcc exit`
+    with the exit block immediately after the jump becomes `cmp; jcc body`
+    and falls through to the exit. Removes one unconditional jmp per
+    iteration. Env off: JMS_NO_LOOP_ROTATE.
+  * accumulator destination coalescing: `t = a OP b; d = t OP2 c` (d == a,
+    t dead after OP2) is rewritten to `d = d OP b; d = d OP2 c`, deleting the
+    2-operand move. Scan may cross self-contained inline ops (the 2-insn u2
+    DIV in arith) as long as they do not touch t/d and emit no service/sync;
+    jump landings, live t and aliased operands keep the original shape.
+    Env off: JMS_NO_ALU_COALESCE.
+
+arith inner loop (tests/bench/arith.jms), before -> after
+  11 insns (r38): imul/lea/imul/shr/mov/sub/lea/cmp/jge/jmp  (plus head cmp)
+   8 insns (r39): imul
+                  lea r14,[r14+rax]
+                  imul rdx,r15,0x24924925
+                  shr  rdx,0x20
+                  sub  r14,rdx
+                  lea  r15,[r15+1]
+                  cmp  r15,0x1e8480
+                  jl   0x79
+  loop-carried chain: lea r14 (1) + sub r14 (1) = 2 cycles per iteration
+  (the lower bound for adding two distinct terms into one accumulator).
+  The `mov` copy is move-eliminated on modern cores, so bench A/B on this
+  shared VM is inside the noise (min ~3.5-3.8 ms either way); the win is
+  structural: -3 instructions, -1 taken branch, -1 dependency level.
+
+four-dimension clean comparison (tests/bench/compare_dims_clean.py --rounds 4)
+  round 1: load 1.23x  arith 104.3%  branch 46.6%  sparse 48.9%  calls 457.3%
+  round 2: load 1.05x  arith 140.2%  branch 44.1%  sparse 23.5%  calls 460.7%
+  round 3: load 1.00x  arith 149.0%  branch 44.0%  sparse 22.8%  calls 409.0%
+  round 4: load 1.03x  arith 100.8%  branch 44.2%  sparse 46.8%  calls 430.2%
+  best arith 100.8% (C 5.588 ms vs JMS 5.541 ms), median 140.2%.
+  (previous remote r30 baseline for arith was 82.7% with the 6-insn signed
+  magic; the 2-insn unsigned magic plus loop shape now reaches parity+.)
+
+Verification
+  * selftest OK; full regression 95 examples + 117 guards passed.
+  * new guard `x86 loop opts`: 8-instruction loop structure assertion,
+    JMS_NO_LOOP_ROTATE / JMS_NO_ALU_COALESCE fallbacks agree, and a live-t
+    mutation test (t read after `a = t - 3`) blocks coalescing (22800).
+  * code size of core_calls unchanged: x86 527/331/512, arm64 240/132/228 B.
