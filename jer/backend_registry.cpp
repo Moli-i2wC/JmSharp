@@ -1,4 +1,6 @@
 #include "jer/backend_registry.h"
+#include "jer/native.h"
+#include "jer/runtime.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -30,7 +32,9 @@ void host_error(void* /*host_ctx*/, const char* message) {
 
 const JmsBackendHost& host_api() {
     static const JmsBackendHost h = {
-        JMS_BACKEND_ABI_VERSION, JMS_IR_PROTOCOL_VERSION, &host_error, nullptr
+        JMS_BACKEND_ABI_VERSION, JMS_IR_PROTOCOL_VERSION,
+        JMS_IR_LAYOUT_TAG, JMS_IMAGE_LAYOUT_TAG, JMS_CONTEXT_LAYOUT_TAG,
+        &host_error, nullptr
     };
     return h;
 }
@@ -71,34 +75,36 @@ void force_link_backends() {
 #endif
 }
 
-// Optional runtime plugin discovery: if no statically linked backend matches
-// the requested platform, load one from JMS_BACKEND_PLUGIN or from the
-// directory named by JMS_BACKEND_DIR. Version mismatches are refused by the
-// plugin entry point and simply yield no match.
+// Optional runtime plugin discovery. An explicit JMS_BACKEND_PLUGIN takes
+// priority over statically linked backends and fails loudly if the library is
+// missing or refuses the ABI/IR/layout handshake; JMS_BACKEND_DIR is a
+// best-effort scan for additional platform plugins.
 void try_load_dynamic_plugins() {
     static bool tried = false;
     if (tried) return;
     tried = true;
-    std::vector<std::string> candidates;
     if (const char* one = std::getenv("JMS_BACKEND_PLUGIN")) {
-        if (*one) candidates.push_back(one);
-    }
-    if (const char* dir = std::getenv("JMS_BACKEND_DIR")) {
-        if (*dir) {
-            const char* names[] = {"jms_backend_x64", "jms_backend_arm64",
-                                   "jms_backend_riscv"};
-            for (const char* n : names) {
-#ifdef _WIN32
-                candidates.push_back(std::string(dir) + "\\" + n + ".dll");
-#elif defined(__APPLE__)
-                candidates.push_back(std::string(dir) + "/lib" + n + ".dylib");
-#else
-                candidates.push_back(std::string(dir) + "/lib" + n + ".so");
-#endif
-            }
+        if (*one) {
+            const JmsBackendVTable* vt = backend_load(one, true);
+            if (!vt)
+                throw JmsError("JMS_BACKEND_PLUGIN version handshake refused: " +
+                               std::string(one));
+            return;
         }
     }
-    for (const auto& path : candidates) {
+    const char* dir = std::getenv("JMS_BACKEND_DIR");
+    if (!dir || !*dir) return;
+    const char* names[] = {"jms_backend_x64", "jms_backend_arm64",
+                           "jms_backend_riscv"};
+    for (const char* n : names) {
+        std::string path;
+#ifdef _WIN32
+        path = std::string(dir) + "\\" + n + ".dll";
+#elif defined(__APPLE__)
+        path = std::string(dir) + "/lib" + n + ".dylib";
+#else
+        path = std::string(dir) + "/lib" + n + ".so";
+#endif
         try {
             (void)backend_load(path);
         } catch (const JmsError&) {
@@ -109,7 +115,7 @@ void try_load_dynamic_plugins() {
 
 } // namespace
 
-void backend_register(const JmsBackendVTable* vt) {
+void backend_register(const JmsBackendVTable* vt, bool front) {
     if (!vtable_complete(vt))
         throw JmsError("backend ABI v1: incomplete vtable");
     const JmsBackendInfo* info = vt->info();
@@ -134,16 +140,13 @@ void backend_register(const JmsBackendVTable* vt) {
         if (!c) break;
         pid += c;
     }
-    registry().push_back({vt, pid});
+    Entry entry{vt, pid};
+    if (front) registry().insert(registry().begin(), entry);
+    else registry().push_back(entry);
 }
 
 const JmsBackendVTable* backend_for_platform(const PlatformDesc& p) {
     force_link_backends();
-    for (const auto& e : registry()) {
-        const JmsBackendInfo* info = e.vt->info();
-        if (std::memcmp(info->platform_fp, p.platform_fp.data(), 16) == 0)
-            return e.vt;
-    }
     try_load_dynamic_plugins();
     for (const auto& e : registry()) {
         const JmsBackendInfo* info = e.vt->info();
@@ -155,12 +158,13 @@ const JmsBackendVTable* backend_for_platform(const PlatformDesc& p) {
 
 std::vector<const JmsBackendInfo*> registered_backends() {
     force_link_backends();
+    try_load_dynamic_plugins();
     std::vector<const JmsBackendInfo*> out;
     for (const auto& e : registry()) out.push_back(e.vt->info());
     return out;
 }
 
-const JmsBackendVTable* backend_load(const std::string& path) {
+const JmsBackendVTable* backend_load(const std::string& path, bool front) {
 #ifdef _WIN32
     HMODULE h = LoadLibraryA(path.c_str());
     if (!h) throw JmsError("backend load failed: " + path);
@@ -178,12 +182,13 @@ const JmsBackendVTable* backend_load(const std::string& path) {
     const JmsBackendVTable* vt = fn(JMS_BACKEND_ABI_VERSION,
                                     JMS_IR_PROTOCOL_VERSION);
     if (!vt) return nullptr;   // explicit version refusal, not a load error
-    backend_register(vt);
+    backend_register(vt, front);
     return vt;
 }
 
 bool backend_selftest_all() {
     force_link_backends();
+    try_load_dynamic_plugins();
     const auto& r = registry();
     if (r.empty()) return false;
     for (const auto& e : r)

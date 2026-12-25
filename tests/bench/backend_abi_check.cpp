@@ -2,6 +2,8 @@
 // Builds WITHOUT any backend plugin linked: registry.cpp's link anchors are
 // compiled out, so this exercises pure version handshake and strict refusal.
 #include "jer/backend_registry.h"
+#include "jer/native.h"
+#include "jer/runtime.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +25,10 @@ static JmsBackendInfo g_info{};
 static int init_ok(const JmsBackendHost* h) {
     ++g_init_calls;
     return (h && h->abi_version == JMS_BACKEND_ABI_VERSION &&
-            h->ir_protocol_version == JMS_IR_PROTOCOL_VERSION) ? 1 : 0;
+            h->ir_protocol_version == JMS_IR_PROTOCOL_VERSION &&
+            h->ir_layout_tag == JMS_IR_LAYOUT_TAG &&
+            h->image_layout_tag == JMS_IMAGE_LAYOUT_TAG &&
+            h->context_layout_tag == JMS_CONTEXT_LAYOUT_TAG) ? 1 : 0;
 }
 static const JmsBackendInfo* info() { return &g_info; }
 static int yes(uint8_t) { return 1; }
@@ -132,7 +137,27 @@ int main(int argc, char** argv) {
     if (backend_for_platform(p) != &vt) return 9;
     if (!backend_selftest_all()) return 10;
 
+    // Layout-fingerprint refusal: silent struct drift must break the handshake
+    // even when the manual version constants still match.
+    JmsBackendHost probe{};
+    probe.abi_version = JMS_BACKEND_ABI_VERSION;
+    probe.ir_protocol_version = JMS_IR_PROTOCOL_VERSION;
+    probe.ir_layout_tag = JMS_IR_LAYOUT_TAG;
+    probe.image_layout_tag = JMS_IMAGE_LAYOUT_TAG;
+    probe.context_layout_tag = JMS_CONTEXT_LAYOUT_TAG;
+    if (!vt.init(&probe)) return 11;
+    probe.ir_layout_tag ^= 1;
+    if (vt.init(&probe)) return 12;
+    probe.ir_layout_tag = JMS_IR_LAYOUT_TAG;
+    probe.image_layout_tag ^= 1;
+    if (vt.init(&probe)) return 13;
+    probe.image_layout_tag = JMS_IMAGE_LAYOUT_TAG;
+    probe.context_layout_tag ^= 1;
+    if (vt.init(&probe)) return 14;
+
     std::cout << "backend ABI v1 / IR protocol v" << JMS_IR_PROTOCOL_VERSION
-              << " handshake OK\n";
+              << " / layout tags " << std::hex << JMS_IR_LAYOUT_TAG << ":"
+              << JMS_IMAGE_LAYOUT_TAG << ":" << JMS_CONTEXT_LAYOUT_TAG
+              << std::dec << " handshake OK\n";
     return 0;
 }

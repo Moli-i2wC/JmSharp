@@ -634,4 +634,22 @@ private:
     std::vector<std::string>       hooks_decision_;
 };
 
+// Compile-time fingerprint of the in-memory image view passed to backend
+// plugins as the opaque `msrt` pointer. LoadedMsrt / LoadedFunction contain STL
+// containers whose layout is not guaranteed across C++ standard library
+// implementations even when the POD IR protocol matches. Including their sizes
+// in the handshake lets a plugin refuse a host with an incompatible STL layout
+// instead of silently reading garbage.
+constexpr uint64_t jms_image_layout_tag() {
+    uint64_t h = 14695981039346656037ull;
+    h = jms_layout_mix(h, sizeof(LoadedMsrt));
+    h = jms_layout_mix(h, sizeof(LoadedFunction));
+    h = jms_layout_mix(h, sizeof(Scope));
+    h = jms_layout_mix(h, sizeof(std::vector<IRInst>));
+    h = jms_layout_mix(h, sizeof(std::vector<Scope>));
+    h = jms_layout_mix(h, sizeof(std::string));
+    return h;
+}
+constexpr uint64_t JMS_IMAGE_LAYOUT_TAG = jms_image_layout_tag();
+
 } // namespace jms

@@ -1,4 +1,6 @@
 #include "jer/backend_registry.h"
+#include "jer/native.h"
+#include "jer/runtime.h"
 #include "jer/backends/rwx.h"
 
 #include <cstring>
@@ -27,7 +29,10 @@ const JmsBackendInfo kInfo = make_info();
 
 int backend_init(const JmsBackendHost* host) {
     if (!host || host->abi_version != JMS_BACKEND_ABI_VERSION ||
-        host->ir_protocol_version != JMS_IR_PROTOCOL_VERSION) return 0;
+        host->ir_protocol_version != JMS_IR_PROTOCOL_VERSION ||
+        host->ir_layout_tag != JMS_IR_LAYOUT_TAG ||
+        host->image_layout_tag != JMS_IMAGE_LAYOUT_TAG ||
+        host->context_layout_tag != JMS_CONTEXT_LAYOUT_TAG) return 0;
     g_host = host;
     return 1;
 }

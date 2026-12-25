@@ -74,9 +74,18 @@ struct JmsBackendInfo {
 // a C++ exception cross `execute` / `execute_program`; it reports failures
 // through `error(host_ctx, message)` and returns 0.
 typedef void (*JmsBackendErrorFn)(void* host_ctx, const char* message);
+// The three layout tags are compile-time fingerprints of the C++ structures
+// behind the opaque `msrt` and `ctx` pointers: the on-disk IR PODs, the in-memory
+// image view (including STL container sizes), and the machine-code-visible
+// context. The plugin MUST refuse init() if any differs from its own compiled-in
+// tag: that catches silent struct/STL-layout drift even when the manual version
+// constants were not bumped.
 struct JmsBackendHost {
     uint32_t abi_version = JMS_BACKEND_ABI_VERSION;
     uint32_t ir_protocol_version = JMS_IR_PROTOCOL_VERSION;
+    uint64_t ir_layout_tag = JMS_IR_LAYOUT_TAG;
+    uint64_t image_layout_tag = 0;    // filled by JER core from JMS_IMAGE_LAYOUT_TAG
+    uint64_t context_layout_tag = 0;  // filled by JER core from JMS_CONTEXT_LAYOUT_TAG
     JmsBackendErrorFn error = nullptr;
     void* host_ctx = nullptr;
 };

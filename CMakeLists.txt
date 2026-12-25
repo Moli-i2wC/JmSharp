@@ -29,6 +29,7 @@ add_library(jms_jdk STATIC
     jdk/lexer.cpp
     jdk/parser.cpp
     jdk/codegen.cpp
+    jdk/superalloc.cpp
     jdk/recur_opt.cpp
     jdk/stack_array.cpp
     jdk/range_opt.cpp
@@ -128,15 +129,27 @@ if(JMS_BACKEND_RISCV)
     list(APPEND JMS_BACKEND_LIBS jms_backend_riscv)
 endif()
 
+# Optional loadable DSO plugins for JMS_BACKEND_PLUGIN / JMS_BACKEND_DIR.
+# A DSO is built with the SAME toolchain as the host so its STL/image layout
+# fingerprint matches; cross-STL mixing is refused by the handshake.
+option(JMS_BACKEND_DSO "Build loadable DSO backend plugins" OFF)
+if(JMS_BACKEND_DSO)
+    # Independent of the static JMS_BACKEND_* switches: a single-platform JER
+    # can statically link only x64 and load ARM64 on demand from a DSO.
+    add_library(jms_backend_arm64_dso SHARED
+        jer/backends/backend_arm64.cpp jer/backends/rwx.cpp)
+    target_compile_definitions(jms_backend_arm64_dso PRIVATE JMS_BACKEND_DSO)
+    target_link_libraries(jms_backend_arm64_dso PRIVATE jms_backend_api)
+    set_target_properties(jms_backend_arm64_dso PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()
+
 # Minimal JER: read-only loader + interpreting runtime + libffi-driven bridge.
 # JER core links NO compiler (jdk) code; only the frozen IR protocol in
 # common/ and the registered backend plugins.
 add_library(jms_jer STATIC jer/runtime.cpp jer/ffi.cpp jer/native.cpp
     jer/backend_registry.cpp jer/filesys.cpp jer/archive.cpp jer/disasm.cpp)
-add_library(jms_superalloc STATIC jdk/superalloc.cpp)
-# superalloc.cpp includes "jdk/superalloc.h" (project-root-relative), so it
-# needs the same include path as the other targets via jms_core.
-target_link_libraries(jms_superalloc PUBLIC jms_core)
 # i2wC is the vendored compressor behind `.irp` archives; only archive.cpp
 # includes it, so the include path stays PRIVATE.
 target_include_directories(jms_jer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/i2wC)

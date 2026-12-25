@@ -2235,6 +2235,9 @@ def run_backend_plugin_abi_check():
     out = invoke(["backends"]).stdout
     if "ir_protocol=6" not in out or "backend_abi=1" not in out:
         raise AssertionError("backend ABI/protocol constants drifted: %s" % out)
+    if ("ir_layout=" not in out or "image_layout=" not in out or
+            "ctx_layout=" not in out or "active=" not in out):
+        raise AssertionError("backend layout fingerprint missing: %s" % out)
     lines = [l for l in out.splitlines() if l.startswith("  ") and "abi=" in l]
     if len(lines) < 4:
         raise AssertionError("expected >= 4 registered backend plugins: %s" % out)
@@ -2277,7 +2280,27 @@ def run_backend_plugin_abi_check():
     if r.returncode != 0:
         raise AssertionError("dynamic plugin check failed (rc=%d): %s %s"
                              % (r.returncode, r.stdout, r.stderr[-300:]))
-    print("  %-24s OK  (ABI v1 / IR v6 handshake + strict refusal + dlopen)"
+    # End-to-end: load the DSO through JMS_BACKEND_PLUGIN and verify it emits
+    # byte-identical machine code to the statically linked ARM64 backend.
+    arm_env = {"JMS_ARM64_EMITTER": "1", "JMS_NO_UMP": "1"}
+    ref = invoke(["native", "build/core_calls.msrt", "--platform=arm64"],
+                 env=arm_env).stdout
+    dyn_env = dict(arm_env)
+    dyn_env["JMS_BACKEND_PLUGIN"] = str(plugin)
+    dyn = invoke(["native", "build/core_calls.msrt", "--platform=arm64"],
+                 env=dyn_env).stdout
+    ref_hash = [l for l in ref.splitlines() if "code_hash=" in l]
+    dyn_hash = [l for l in dyn.splitlines() if "code_hash=" in l]
+    if not ref_hash or ref_hash != dyn_hash or "inline_calls=3" not in dyn:
+        raise AssertionError("dynamic plugin translation mismatch: %s vs %s"
+                             % (ref_hash, dyn_hash))
+    missing = invoke(["backends"], expect_ok=False,
+                     env={"JMS_BACKEND_PLUGIN":
+                          str(BUILD / "no_such_backend_plugin.dll")})
+    if "backend load failed" not in missing.stderr:
+        raise AssertionError("explicit plugin failure was not reported: %s"
+                             % missing.stderr[-300:])
+    print("  %-24s OK  (ABI v1 / IR v6 + layout tags, refusal, DSO e2e)"
           % "backend ABI v1")
     return 1
 

@@ -475,6 +475,7 @@ struct ChangeDecl {             // implementation extension (FLAG_CHANGE_TABLE)
     uint32_t dispatch_index;
     uint32_t impl_func;
 };
+
 // FfiDeclTable (FLAG_FFI_TABLE): both records are followed by variable-length
 // name bytes; the symbol record also carries its signature text.
 struct MsrtFfiSymRecord {
@@ -490,6 +491,32 @@ struct MsrtFfiFieldRecord {
     uint8_t  type;
     uint8_t  reserved[3];
 };
+
+// Compile-time layout fingerprint of the frozen IR/image protocol. The JER core
+// and every backend plugin compile this from the same header, and
+// JmsBackendHost::ir_layout_tag carries it across the C ABI handshake. Any
+// silent layout drift (IRInst fields/size, header size, on-disk record sizes,
+// slot budget) changes this value and makes backend_init() refuse the plugin
+// even if the manual version constants were not bumped.
+constexpr uint64_t jms_layout_mix(uint64_t h, uint64_t v) {
+    return (h ^ v) * 1099511628211ull;
+}
+constexpr uint64_t jms_ir_layout_tag() {
+    uint64_t h = 14695981039346656037ull;
+    h = jms_layout_mix(h, JMS_IR_PROTOCOL_VERSION);
+    h = jms_layout_mix(h, MSRT_HEADER_SIZE);
+    h = jms_layout_mix(h, sizeof(MsrtHeader));
+    h = jms_layout_mix(h, sizeof(MsrtFunctionRecord));
+    h = jms_layout_mix(h, sizeof(MsrtPlaceholderRecord));
+    h = jms_layout_mix(h, sizeof(ChangeDecl));
+    h = jms_layout_mix(h, sizeof(IRInst));
+    h = jms_layout_mix(h, offsetof(IRInst, imm));
+    h = jms_layout_mix(h, sizeof(MsrtFfiSymRecord));
+    h = jms_layout_mix(h, sizeof(MsrtFfiFieldRecord));
+    h = jms_layout_mix(h, SLOT_COUNT);
+    return h;
+}
+constexpr uint64_t JMS_IR_LAYOUT_TAG = jms_ir_layout_tag();
 // FLAG_STRUCT_TABLE: one record per by-value struct, followed by name bytes
 // and then field_count field records (each followed by its own name bytes).
 struct MsrtFfiStructRecord {

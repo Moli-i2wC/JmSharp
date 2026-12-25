@@ -1168,8 +1168,15 @@ entry
 // Frozen-ABI introspection: proves JER core and every backend plugin were
 // compiled against the same ABI and IR protocol versions.
 int cmd_backends() {
+    const PlatformDesc host = current_platform();
+    const JmsBackendVTable* active = backend_for_platform(host);
     std::cout << "ir_protocol=" << JMS_IR_PROTOCOL_VERSION
               << "  backend_abi=" << JMS_BACKEND_ABI_VERSION
+              << "  ir_layout=" << std::hex << JMS_IR_LAYOUT_TAG << std::dec
+              << "  image_layout=" << std::hex << JMS_IMAGE_LAYOUT_TAG << std::dec
+              << "  ctx_layout=" << std::hex << JMS_CONTEXT_LAYOUT_TAG << std::dec
+              << "  host=" << host.name
+              << "  active=" << (active ? active->info()->platform_id : "none")
               << "  plugins=" << registered_backends().size() << "\n";
     for (const JmsBackendInfo* i : registered_backends()) {
         std::string fp;

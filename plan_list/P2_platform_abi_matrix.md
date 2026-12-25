@@ -208,6 +208,33 @@
 - **零字节变化**：重构前后 `core_calls` 6 个函数代码哈希完全一致
   （x86: 527/331/512 字节，ARM64: 240/132/228 字节），UMP 指纹不变。
 
+## 协议指纹与单平台插件闭环（2026-12-25，本地验证）
+- **三重编译期布局指纹**：`JMS_IR_LAYOUT_TAG`（磁盘 IR POD）、
+  `JMS_IMAGE_LAYOUT_TAG`（`LoadedMsrt` / `LoadedFunction` / STL 容器大小）、
+  `JMS_CONTEXT_LAYOUT_TAG`（机器码硬编码的 `NativeContext` / `LoadDesc` 偏移）
+  由 `common/jms_core.h`、`jer/runtime.h`、`jer/native.h` 在编译期计算，经
+  `JmsBackendHost` 传给插件；三个后端 `backend_init` 逐一校验，任意一项不符
+  即拒绝注册。这样即使有人改了结构体却忘记升手工版本号，也不会静默执行错误
+  偏移或读错宿主内存。
+- **实际拦截案例**：用旧头编译的 ARM64 DSO（`image_layout_tag` 缺省为 0）
+  被已升级的 MSVC 主程序明确拒绝，报 `backend ABI v1: handshake refused by
+  plugin`；用当前头重新编译后（MinGW DSO 与 MSVC DSO 均验证过），握手通过
+  且 `core_calls` 6 个函数哈希与静态后端完全一致。把 STL 容器与镜像结构尺寸
+  纳入指纹，可在未来工具链/STL 布局变化时自动拒绝而非静默错读。
+- **动态插件优先级**：`JMS_BACKEND_PLUGIN` 显式指定的插件插到注册表最前并
+  覆盖静态后端，打开/握手失败立即报错；`JMS_BACKEND_DIR` 保持目录扫描容错。
+  `registered_backends()` / `backend_selftest_all()` 同样触发动态发现。
+- **可观测性**：`jms backends` 输出当前宿主平台、激活后端与三重布局指纹。
+- **CMake 修复**：`jms_jdk` 补入 `jdk/superalloc.cpp`（JER 与 superalloc 解耦
+  后 CMake/MSVC 构建曾链接失败），移除悬空 `jms_superalloc` target；新增
+  `JMS_BACKEND_DSO` 选项构建同工具链可加载 DSO 插件。
+- **本地验证**：`selftest OK`、`95 examples + 113 guards passed`；x86/ARM64
+  代码哈希零变化；`-DJMS_BACKEND_X64=ON -DJMS_BACKEND_ARM64=OFF
+  -DJMS_BACKEND_RISCV=OFF` 单后端 MSVC 构建成功并显式拒绝 ARM64；
+  同工具链 MSVC DSO 通过 `JMS_BACKEND_PLUGIN` 完成 ARM64 翻译，哈希与静态
+  后端一致。未跑远程。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6 与 JER 后端插件化
-（ABI v1）全部完成；DISPATCH 与 RISC-V emitter 仍是后续大工程。
+矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6、JER 后端插件化
+（ABI v1）与三重布局指纹闭环全部完成（本地）；DISPATCH 与 RISC-V emitter
+仍是后续大工程。

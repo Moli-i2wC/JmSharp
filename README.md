@@ -61,7 +61,7 @@ cmake --build build/msvc2026 --config Release
 ctest --test-dir build/msvc2026 -C Release --output-on-failure
 ```
 
-产物为 `build/msvc2026/jms.exe`、`build/msvc2026/ffi_sample.dll`，以及由 CMake 自动拷贝的 `build/msvc2026/libffi-8.dll`。`ctest` 注册了 `e2e` 测试，等价于用该产物执行 `python tests/run_tests.py --bin build/msvc2026/jms.exe`。工程共六个 target：`jms_core`（INTERFACE，共享 IR 定义）、`jms_libffi`（INTERFACE，libffi 头与导入库）、`jms_jdk`、`jms_jer`、`jms`（CLI）、`ffi_sample`（C ABI 动态库）。
+产物为 `build/msvc2026/jms.exe`、`build/msvc2026/ffi_sample.dll`，以及由 CMake 自动拷贝的 `build/msvc2026/libffi-8.dll`。`ctest` 注册了 `e2e` 测试，等价于用该产物执行 `python tests/run_tests.py --bin build/msvc2026/jms.exe`。主要 target：`jms_core`（INTERFACE，共享 IR 定义）、`jms_libffi`（INTERFACE，libffi 头与导入库）、`jms_jdk`、`jms_jer`、`jms_backend_api` / `jms_backend_support` / `jms_backend_x64` / `jms_backend_arm64` / `jms_backend_riscv`（C ABI v1 后端插件，可由 `JMS_BACKEND_*` 开关裁剪，`JMS_BACKEND_DSO=ON` 另出可加载 DSO）、`jms`（CLI）、`ffi_sample`（C ABI 动态库）。JER 与编译器（`jdk/`）完全分离，仅通过 `common/jms_core.h` 的冻结 IR 协议连接；后端与 JER 核心通过 `jer/backend_api.h` 的固定 C ABI + 三重编译期布局指纹握手。
 
 ```bash
 # 基本用法：build 按输入扩展名自动分派 .jms / .msa
@@ -133,7 +133,8 @@ python tests/run_tests.py --bin build/jms.exe
 | `jdk/jms_lang.h`, `jdk/lexer.cpp`, `jdk/parser.cpp`, `jdk/codegen.cpp` | **阶段 2 `.jms` 前端**：词法（含 **10.1 `#useFFI` 指令预处理**）、递归下降 parser + AST、类型检查 + **2.7 C=8 线性扫描分配器** + IR 生成（门面 `compile_jms()`） |
 | `jer/runtime.h/.cpp` | **3.2 OS 只读映射加载器**、`ReadOnlyImage`、占位符回填、`step_once()` 共享执行体（模板桩 / 3.3 服务桩同一份语义）、逻辑栈、六级内存池、4.6 Change 分派槽、**3.1 组件化 `JER` 门面** |
 | `jer/ffi.h/.cpp` | 动态库层、句柄表、侧表、侵入式指针、ABI 无关内核、**桥接注册表**、libffi 调用计划/编组/闭包、**10.4 加载期静态 thunk** |
-| `jer/platform.h`, `jer/native.h/.cpp` | **标准执行框架（第 11 节）**：四份 `PlatformDesc`（x64/Win64、x64/SysV、ARM64、RISC-V）、`map_register` 与 GPR 发射（3.4）、全 opcode `Translator` + 3.3 服务桩（3.3）、RW→RX `Executor`（3.5）、`UmpCache`（3.6）、`ExecutionTrack`（3.7） |
+| `jer/platform.h`, `jer/native.h/.cpp` | **标准执行框架（第 11 节）**：四份 `PlatformDesc`（x64/Win64、x64/SysV、ARM64、RISC-V）、`Translator` / `Executor` / `UmpCache`（3.3/3.5/3.6）薄门面与 `ExecutionTrack`（3.7）；具体指令选择由 `jer/backends/` 插件实现 |
+| `jer/backend_api.h`, `jer/backend_registry.h/.cpp`, `jer/backends/` | **JER 后端插件 ABI v1**：固定版本 C ABI + `JMS_IR_LAYOUT_TAG` / `JMS_IMAGE_LAYOUT_TAG` / `JMS_CONTEXT_LAYOUT_TAG` 三重编译期布局指纹握手；`backend_x64.cpp`（Win64+SysV）、`backend_arm64.cpp`（含 `aarch64.h`）、`backend_riscv.cpp`（显式拒绝）、`rwx.cpp`（W^X 执行） |
 | `native/ffi_sample.cpp` | 导出 `Rect` / `Vec2` / 标量 / 回调 / `cpack` 对象等 C 函数的示例动态库（`extern "C"`） |
 | `third_party/mingw64/` | libffi 3.8.0 头、DLL 与两套导入库 |
 | `docs/` | **实现侧文档**：`STATUS_DELTA.md`（13.1/13.2 状态差异）、`PERFORMANCE_BASELINE.md`（11.4 测量边界）、`JMS_LANGUAGE_SPEC_NOTES.md`（13.4 语言说明）；均不修改白皮书 |

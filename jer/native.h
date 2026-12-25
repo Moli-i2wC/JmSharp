@@ -7,6 +7,7 @@
 #include "jer/platform.h"
 #include "jer/backend_api.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -89,6 +90,40 @@ struct NativeContext {
     int64_t  regs[SLOT_COUNT] = {};
 };
 using JmsContext = NativeContext;
+
+// Compile-time fingerprint of the machine-code-visible context layout. Emitted
+// instructions hardcode these offsets (r13+off on x86-64, x19+off on AArch64),
+// so any change to NativeContext or LoadDesc must change this tag and make the
+// backend handshake fail rather than silently execute against wrong offsets.
+constexpr uint64_t jms_context_layout_tag() {
+    using LD = NativeContext::LoadDesc;
+    uint64_t h = 14695981039346656037ull;
+    h = jms_layout_mix(h, sizeof(NativeContext));
+    h = jms_layout_mix(h, offsetof(NativeContext, regs));
+    h = jms_layout_mix(h, offsetof(NativeContext, result));
+    h = jms_layout_mix(h, offsetof(NativeContext, error));
+    h = jms_layout_mix(h, offsetof(NativeContext, steps));
+    h = jms_layout_mix(h, offsetof(NativeContext, max_steps));
+    h = jms_layout_mix(h, offsetof(NativeContext, frame_depth));
+    h = jms_layout_mix(h, offsetof(NativeContext, service_self));
+    h = jms_layout_mix(h, offsetof(NativeContext, service_step));
+    h = jms_layout_mix(h, offsetof(NativeContext, last_error));
+    h = jms_layout_mix(h, offsetof(NativeContext, load_desc));
+    h = jms_layout_mix(h, offsetof(LD, blocks_base));
+    h = jms_layout_mix(h, offsetof(LD, blocks_size));
+    h = jms_layout_mix(h, offsetof(LD, block_stride));
+    h = jms_layout_mix(h, offsetof(LD, off_data));
+    h = jms_layout_mix(h, offsetof(LD, off_alive));
+    h = jms_layout_mix(h, offsetof(LD, off_state));
+    h = jms_layout_mix(h, offsetof(LD, off_size));
+    h = jms_layout_mix(h, offsetof(LD, enabled));
+    h = jms_layout_mix(h, offsetof(LD, dyn_offset));
+    h = jms_layout_mix(h, offsetof(LD, frame_limit));
+    h = jms_layout_mix(h, offsetof(LD, stack_base));
+    h = jms_layout_mix(h, MAX_FRAME_DEPTH);
+    return h;
+}
+constexpr uint64_t JMS_CONTEXT_LAYOUT_TAG = jms_context_layout_tag();
 
 struct NativeFunction {
     uint32_t             func_index = 0;
