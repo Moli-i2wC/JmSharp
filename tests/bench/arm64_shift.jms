@@ -1,0 +1,21 @@
+// ARM64 phase 8: constant + variable SHL/SHR (negative and >=64 -> 0).
+int main() {
+    int a = -24;
+    int acc = 0;
+    int i = 0;
+    while (i < 4) {
+        int n = i;
+        int big = 64 + i;
+        int neg = 0 - i - 1;
+        acc = acc + (a << n);
+        acc = acc + (a >> n);
+        acc = acc + (a << 3);
+        acc = acc + (a >> 2);
+        acc = acc + (a << big);
+        acc = acc + (a >> big);
+        acc = acc + (a << neg);
+        acc = acc + (a >> neg);
+        i = i + 1;
+    }
+    return acc % 65536;
+}

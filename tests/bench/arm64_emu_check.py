@@ -49,14 +49,16 @@ if anomalies:
     print(json.dumps({"suite": "arm64-emu", "anomalies": anomalies}))
     sys.exit(1)
 
-BASE, STACK, CTX = 0x100000, 0x200000, 0x10FC00
+BASE, STACK, CTX, FRAME = 0x100000, 0x200000, 0x10FC00, 0x300000
 mu = Uc(UC_ARCH_ARM64, UC_MODE_LITTLE_ENDIAN)
 mu.mem_map(BASE, 0x10000)
 mu.mem_map(STACK, 0x10000)
+mu.mem_map(FRAME, 0x10000)
 mu.mem_write(BASE, code)
 mu.mem_write(CTX, bytes(1024))
+mu.mem_write(FRAME, bytes(4096))
 mu.reg_write(UC_ARM64_REG_X0, CTX)         # ctx
-mu.reg_write(UC_ARM64_REG_X1, 0)           # frame_base
+mu.reg_write(UC_ARM64_REG_X1, FRAME)       # frame_base
 mu.reg_write(UC_ARM64_REG_SP, STACK + 0x8000)
 mu.reg_write(UC_ARM64_REG_LR, BASE + 0x1000)
 result = None

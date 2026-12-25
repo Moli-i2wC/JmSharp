@@ -253,7 +253,24 @@
   `run_tests.py` guard、Linux x64 CI 与两台 ARM64 真机 CI 的 native==template。
 - UMP revision r35→r36（AArch64 发射字节变化，x86-64 字节与哈希不变）。
 
+## ARM64 阶段 8（2026-12-25，内联栈数组与移位）
+- 利用 `NativeContext::load_desc.stack_base`（已在三重布局指纹覆盖范围内，
+  无需改结构体）内联 `IR_STACK_LOAD` / `IR_STACK_STORE`，与 x86 同样依赖
+  `stack_array` 编译期有界证明；静态偏移折叠进 `LDR/STR [x3,#imm12]`，
+  动态偏移走 `ADD x3,x3,x0`，超出 imm12 范围时用 `a64_mov64` 装入 x1。
+- 补齐 `IR_SHL` / `IR_SHR` 内联（阶段 7 的栈数组下标 `SHL #3` 暴露了缺口）：
+  新增 capstone 核对的 `LSL/ASR (immediate)`、`LSLV`、`ASRV` 编码器；
+  常量移位直接发射，变量移位先做 `cmp n,#64` + `b.hs zero` 覆盖负值与
+  `>=64` 归零语义，与模板引擎逐位一致。
+- 顺手消除 `IR_STACK_AREA` 的多余 service 往返（编译期提示，改为 NOP）。
+- 新增 `tests/bench/arm64_stack.jms` 与 `tests/bench/arm64_stack_emu_check.py`
+  （Unicorn 验证 result=168、array=[0,3,...,21]、仅 POOL_ALLOC 一次 service），
+  以及 `tests/bench/arm64_shift.jms`（常量 + 变量移位、负/≥64 归零语义，
+  result=-1197）；一并接入 `run_tests.py` guard、Linux x64 CI 与两台 ARM64
+  真机 CI 的 native==template。
+- UMP revision r36→r37（AArch64 发射字节变化，x86-64 字节与哈希不变）。
+
 ## 状态
-矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7、JER 后端插件化
+矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8、JER 后端插件化
 （ABI v1）与三重布局指纹闭环全部完成（本地）；`IR_DISPATCH` 内联与
 RISC-V emitter 仍是后续大工程。

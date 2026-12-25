@@ -40,6 +40,10 @@ inline constexpr uint32_t ANDREG_X = 0x8A000000u;
 inline constexpr uint32_t ORRREG_X = 0xAA000000u;
 inline constexpr uint32_t EORREG_X = 0xCA000000u;
 inline constexpr uint32_t ORNREG_X = 0xAA200000u; // ORN Rn=ZR => MVN
+inline constexpr uint32_t UBFM_X = 0xD3400000u;   // LSL (immediate) alias
+inline constexpr uint32_t SBFM_X = 0x93400000u;   // ASR (immediate) alias
+inline constexpr uint32_t LSLV_X = 0x9AC02000u;   // variable LSL
+inline constexpr uint32_t ASRV_X = 0x9AC02800u;   // variable ASR
 // NOTE: verified with capstone. Unsigned-offset STR/LDR are 0xF9/0xFD...
 // (0xF8... is the PRE-INDEX family and silently writes back the base!).
 inline constexpr uint32_t LDR_U_W = 0xB9400000u;  // unsigned offset, scale 4
@@ -119,6 +123,25 @@ inline uint32_t eorreg(uint8_t rd, uint8_t rn, uint8_t rm) {
 }
 inline uint32_t ornreg(uint8_t rd, uint8_t rn, uint8_t rm) {
     return ORNREG_X | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+// LSL/ASR immediate (sh in 0..63); aliases of UBFM/SBFM verified with capstone.
+inline uint32_t lsl_imm(uint8_t rd, uint8_t rn, uint8_t sh) {
+    const uint32_t immr = (64u - (sh & 63u)) & 63u;
+    const uint32_t imms = 63u - (sh & 63u);
+    return UBFM_X | (immr << 16) | (imms << 10) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t asr_imm(uint8_t rd, uint8_t rn, uint8_t sh) {
+    return SBFM_X | ((uint32_t(sh) & 63u) << 16) | (63u << 10) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t lslv(uint8_t rd, uint8_t rn, uint8_t rm) {
+    return LSLV_X | (uint32_t(rm & 31) << 16) |
+           (uint32_t(rn & 31) << 5) | (rd & 31);
+}
+inline uint32_t asrv(uint8_t rd, uint8_t rn, uint8_t rm) {
+    return ASRV_X | (uint32_t(rm & 31) << 16) |
            (uint32_t(rn & 31) << 5) | (rd & 31);
 }
 inline uint32_t ldr_u(uint8_t rt, uint8_t rn, uint32_t byte_off, bool x = true) {

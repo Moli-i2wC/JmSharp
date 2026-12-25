@@ -1,0 +1,11 @@
+// ARM64 phase 8: inline bounded stack-array LOAD/STORE via
+// ctx->load_desc.stack_base (no service call, no runtime bounds check).
+int main() {
+    valt a = alloc(8);
+    int i = 0;
+    while (i < 8) { a[i] = i * 3; i = i + 1; }
+    int acc = 0;
+    int j = 0;
+    while (j < 16) { int k = j % 8; acc = acc + a[k]; j = j + 1; }
+    return acc;
+}

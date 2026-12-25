@@ -2259,6 +2259,55 @@ def run_arm64_table_emu_check():
     return 1
 
 
+def run_arm64_stack_emu_check():
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "arm64 stack emu")
+        return 0
+    src = ROOT / "tests" / "bench" / "arm64_stack.jms"
+    img = BUILD / "arm64_stack.msrt"
+    b = invoke(["build", str(src), str(img)], expect_ok=False)
+    if b.returncode != 0:
+        raise AssertionError("arm64 stack emu build failed: %s\n%s"
+                             % (src, b.stderr[-200:]))
+    d = invoke(["dump", str(img)]).stdout
+    if "STACK_LOAD" not in d or "STACK_STORE" not in d:
+        raise AssertionError("arm64 stack emu needs STACK_LOAD/STACK_STORE")
+    t = invoke(["run", str(img), "--engine=template", "--platform=arm64"])
+    m = re.search(r"result = (-?\d+)", t.stdout)
+    if not m:
+        raise AssertionError("arm64 stack emu template failed: %s" % t.stdout[-300:])
+    r = subprocess.run(
+        [sys.executable,
+         str(ROOT / "tests" / "bench" / "arm64_stack_emu_check.py"),
+         str(BIN), str(img), m.group(1)],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("arm64 stack emu check failed: %s\n%s%s"
+                             % (src, r.stdout, r.stderr[-300:]))
+    # Variable + constant SHL/SHR must match the template's out-of-range
+    # zeroing semantics (negative and >= 64).
+    sh = ROOT / "tests" / "bench" / "arm64_shift.jms"
+    shimg = BUILD / "arm64_shift.msrt"
+    invoke(["build", str(sh), str(shimg)])
+    st = invoke(["run", str(shimg), "--engine=template", "--platform=arm64"])
+    sm = re.search(r"result = (-?\d+)", st.stdout)
+    if not sm:
+        raise AssertionError("arm64 shift emu template failed: %s" % st.stdout[-300:])
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "bench" / "arm64_emu_check.py"),
+         str(BIN), str(shimg), sm.group(1)],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("arm64 shift emu check failed: %s\n%s%s"
+                             % (sh, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline STACK_LOAD/STORE + SHL/SHR, Unicorn)"
+          % "arm64 stack emu")
+    return 1
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -2481,6 +2530,7 @@ def main():
                + run_arm64_call_emu_check()
                + run_arm64_arith_emu_check()
                + run_arm64_table_emu_check()
+               + run_arm64_stack_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

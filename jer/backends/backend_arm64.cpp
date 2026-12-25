@@ -21,6 +21,8 @@ constexpr int32_t a64ResultOff = static_cast<int32_t>(offsetof(NativeContext, re
 constexpr int32_t a64ErrorOff  = static_cast<int32_t>(offsetof(NativeContext, error));
 constexpr int32_t a64SelfOff   = static_cast<int32_t>(offsetof(NativeContext, service_self));
 constexpr int32_t a64StepOff   = static_cast<int32_t>(offsetof(NativeContext, service_step));
+constexpr int32_t a64StackBaseOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc.stack_base));
 
 // x19 = ctx (callee-saved), x20 = frame base (kept for ABI parity),
 // x0/x1/x2/x3 = service args / scratch. AAPCS64 requires 16-byte SP
@@ -134,6 +136,20 @@ void write_u64(a64::Code& e, size_t word, uint64_t v) {
     e.w[word] = static_cast<uint32_t>(v);
     e.w[word + 1] = static_cast<uint32_t>(v >> 32);
 }
+// Address of a compile-time-proven stack-array element into x3, using
+// ctx->load_desc.stack_base (no layout change). Scratch: x0/x1. Returns
+// true when `in.imm` folded into the LDR/STR imm12 scaled by 8.
+bool a64_stack_addr(a64::Code& e, const IRInst& in) {
+    e.emit(a64::ldr_u(3, A64_CTX, a64StackBaseOff));        // x3 = stack_base
+    if (!(in.flags & 1)) {
+        a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 0);
+        e.emit(a64::addreg(3, 3, 0));                       // x3 += byte offset
+    }
+    if (in.imm >= 0 && in.imm <= 32760 && (in.imm % 8) == 0) return true;
+    a64_mov64(e, 1, static_cast<uint64_t>(in.imm));
+    e.emit(a64::addreg(3, 3, 1));
+    return false;
+}
 
 } // namespace
 
@@ -145,7 +161,8 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
     // the service layer (pool / logic stack / DIV / MOD / LOAD / STORE ...).
     // Phase 4 added local control flow; phase 5 adds inline BL CALL and frame
     // SPILL/RELOAD; phase 6 adds SDIV/MSUB/bitops; phase 7 adds code-page
-    // literal pools for TABLE_ADD / TABLE_JUMP. DISPATCH still uses service.
+    // literal pools for TABLE_ADD / TABLE_JUMP; phase 8 adds inline stack
+    // arrays and SHL/SHR. DISPATCH still uses service.
     auto inline_op = [](uint8_t op) {
         switch (op) {
             case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
@@ -153,7 +170,9 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
             case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
             case IR_ICMP: case IR_SPILL: case IR_RELOAD: case IR_CALL:
             case IR_AND: case IR_OR: case IR_XOR: case IR_NEG: case IR_NOT:
+            case IR_SHL: case IR_SHR:
             case IR_TABLE_ADD: case IR_TABLE_JUMP:
+            case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
                 return true;
             default: return false;
         }
@@ -197,8 +216,8 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
         const uint8_t d = static_cast<uint8_t>(reg_index(in.dst));
         const uint8_t s1 = static_cast<uint8_t>(reg_index(in.src1));
         switch (in.opcode) {
-            case IR_NOP:
-                e.emit(a64::NOP);
+            case IR_NOP: case IR_STACK_AREA:
+                e.emit(a64::NOP);   // compile-time hint, no runtime effect
                 break;
             case IR_MOV_IMM: case IR_MOV_IMM64:
                 a64_mov64(e, 0, static_cast<uint64_t>(in.imm));
@@ -329,6 +348,47 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                 }
                 e.emit(a64::cset(0, cond));                 // w0 = 0/1
                 a64_store_slot(e, d);
+                break;
+            }
+            case IR_SHL: case IR_SHR: {
+                // JMS semantics: shift count < 0 or >= 64 yields 0; otherwise
+                // SHL is logical left and SHR is arithmetic right.
+                const bool shl = (in.opcode == IR_SHL);
+                a64_load_slot(e, s1);                       // x0 = value
+                if (in.flags) {
+                    if (in.imm < 0 || in.imm >= 64)
+                        e.emit(a64::movz(0, 0, 0));
+                    else
+                        e.emit(shl ? a64::lsl_imm(0, 0, static_cast<uint8_t>(in.imm))
+                                   : a64::asr_imm(0, 0, static_cast<uint8_t>(in.imm)));
+                } else {
+                    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1);
+                    e.emit(a64::cmpi(1, 64));
+                    const size_t zero_slot = e.here();
+                    e.emit(a64::b_cond(2, 0));              // b.hs zero
+                    e.emit(shl ? a64::lslv(0, 0, 1) : a64::asrv(0, 0, 1));
+                    e.emit(a64::b_imm(0));                  // skip zero arm
+                    const size_t skip_slot = e.here() - 1;
+                    e.patch_bcond(zero_slot, e.here());     // b.hs -> zero arm
+                    e.emit(a64::movz(0, 0, 0));
+                    e.patch_branch(skip_slot, e.here(), a64::B_IMM);
+                }
+                a64_store_slot(e, d);
+                break;
+            }
+            case IR_STACK_LOAD: {
+                // v2 super-binding: compile-time-proven bounded local array.
+                // Same unchecked indexed access as the x86 emitter; unproven
+                // cases stay on IR_LOAD/STORE with the runtime bounds check.
+                const bool folded = a64_stack_addr(e, in);
+                e.emit(a64::ldr_u(0, 3, folded ? static_cast<uint32_t>(in.imm) : 0));
+                a64_store_slot(e, d);
+                break;
+            }
+            case IR_STACK_STORE: {
+                a64_load_slot(e, d, 2);                     // x2 = value
+                const bool folded = a64_stack_addr(e, in);
+                e.emit(a64::str_u(2, 3, folded ? static_cast<uint32_t>(in.imm) : 0));
                 break;
             }
             case IR_TABLE_ADD: {
@@ -511,10 +571,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT | JBF_AARCH64;
     std::memcpy(info.platform_id, "A64_", 4);
     std::memcpy(info.platform_fp, arm64_desc().platform_fp.data(), 16);
-    info.translator_rev = 36;
+    info.translator_rev = 37;
     info.name = "arm64/AAPCS64";
     info.subset_name = "AArch64 deterministic subset";
-    info.revision = "r36";
+    info.revision = "r37";
     return info;
 }
 
@@ -536,10 +596,12 @@ int supports(uint8_t op) {
         case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
         case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
         case IR_AND: case IR_OR: case IR_XOR: case IR_NEG: case IR_NOT:
+        case IR_SHL: case IR_SHR:
         case IR_RET: case IR_RET_VOID:
         case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
         case IR_ICMP: case IR_SPILL: case IR_RELOAD: case IR_CALL:
         case IR_TABLE_ADD: case IR_TABLE_JUMP:
+        case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
             return 1;
         default:
             return backend_support::service_opcode(op) ? 1 : 0;
@@ -641,6 +703,10 @@ bool a64_encoder_selftest() {
         { a64::orrreg(0, 0, 1),   0xAA010000u, "orr x0,x0,x1" },
         { a64::eorreg(0, 0, 1),   0xCA010000u, "eor x0,x0,x1" },
         { a64::ornreg(0, 31, 0),  0xAA2003E0u, "mvn x0,x0" },
+        { a64::lsl_imm(0, 0, 3),  0xD37DF000u, "lsl x0,x0,#3" },
+        { a64::asr_imm(0, 0, 3),  0x9343FC00u, "asr x0,x0,#3" },
+        { a64::lslv(0, 0, 1),     0x9AC12000u, "lslv x0,x0,x1" },
+        { a64::asrv(0, 0, 1),     0x9AC12800u, "asrv x0,x0,x1" },
         { a64::ldr_u(0, 1, 8),    0xF9400420u, "ldr x0,[x1,#8]" },
         { a64::str_u(0, 1, 8),    0xF9000420u, "str x0,[x1,#8]" },
         { a64::stp_u(29, 30, 31, 16), 0xA9017BFDu, "stp x29,x30,[sp,#16]" },

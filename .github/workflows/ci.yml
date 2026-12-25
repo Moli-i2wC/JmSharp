@@ -81,6 +81,11 @@ jobs:
           # P2 phase 7: inline TABLE_ADD + TABLE_JUMP literal pools (no blr).
           ./build/jms build tests/bench/arm64_table.jms build/arm64_table.msrt >/dev/null
           python3 tests/bench/arm64_table_emu_check.py ./build/jms build/arm64_table.msrt 23261
+          # P2 phase 8: inline bounded stack arrays via load_desc.stack_base.
+          ./build/jms build tests/bench/arm64_stack.jms build/arm64_stack.msrt >/dev/null
+          python3 tests/bench/arm64_stack_emu_check.py ./build/jms build/arm64_stack.msrt 168
+          ./build/jms build tests/bench/arm64_shift.jms build/arm64_shift.msrt >/dev/null
+          python3 tests/bench/arm64_emu_check.py ./build/jms build/arm64_shift.msrt -1197
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |
@@ -216,6 +221,20 @@ jobs:
           N8=$(grep 'result =' nat8.txt || true)
           test "$T8" = "$N8"
           echo "$N8" | grep -q 'result = 23261'
+          ./build/jms build tests/bench/arm64_stack.jms build/arm64_stack.msrt >/dev/null
+          ./build/jms run build/arm64_stack.msrt --platform=arm64 --engine=template > tpl9.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_stack.msrt --platform=arm64 --engine=native > nat9.txt 2>&1 || true
+          T9=$(grep 'result =' tpl9.txt || true)
+          N9=$(grep 'result =' nat9.txt || true)
+          test "$T9" = "$N9"
+          echo "$N9" | grep -q 'result = 168'
+          ./build/jms build tests/bench/arm64_shift.jms build/arm64_shift.msrt >/dev/null
+          ./build/jms run build/arm64_shift.msrt --platform=arm64 --engine=template > tpl10.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_shift.msrt --platform=arm64 --engine=native > nat10.txt 2>&1 || true
+          T10=$(grep 'result =' tpl10.txt || true)
+          N10=$(grep 'result =' nat10.txt || true)
+          test "$T10" = "$N10"
+          echo "$N10" | grep -q 'result = -1197'
 
   macos-arm64:
     name: macOS arm64 - template stub + explicit emitter refusal
@@ -336,6 +355,20 @@ jobs:
           N8=$(grep 'result =' nat8.txt || true)
           test "$T8" = "$N8"
           echo "$N8" | grep -q 'result = 23261'
+          ./build/jms build tests/bench/arm64_stack.jms build/arm64_stack.msrt >/dev/null
+          ./build/jms run build/arm64_stack.msrt --engine=template > tpl9.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_stack.msrt --engine=native > nat9.txt 2>&1 || true
+          T9=$(grep 'result =' tpl9.txt || true)
+          N9=$(grep 'result =' nat9.txt || true)
+          test "$T9" = "$N9"
+          echo "$N9" | grep -q 'result = 168'
+          ./build/jms build tests/bench/arm64_shift.jms build/arm64_shift.msrt >/dev/null
+          ./build/jms run build/arm64_shift.msrt --engine=template > tpl10.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_shift.msrt --engine=native > nat10.txt 2>&1 || true
+          T10=$(grep 'result =' tpl10.txt || true)
+          N10=$(grep 'result =' nat10.txt || true)
+          test "$T10" = "$N10"
+          echo "$N10" | grep -q 'result = -1197'
 
   windows-msvc:
     name: Windows - MSVC 2026 CMake path
