@@ -109,6 +109,13 @@ jobs:
           python3 tests/bench/arm64_div_emu_check.py ./build/jms build/arm64_div_zero.msrt --error
           ./build/jms build tests/bench/arm64_div_ovf.jms build/arm64_div_ovf.msrt >/dev/null
           python3 tests/bench/arm64_div_emu_check.py ./build/jms build/arm64_div_ovf.msrt --error
+          # P2 phase 11: opt-in RV64I/M emitter + LP64D service ABI in Unicorn.
+          ./build/jms build tests/bench/riscv64_min.jms build/riscv64_min.msrt >/dev/null
+          python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_min.msrt 790017
+          ./build/jms build tests/bench/riscv64_bitops.msa build/riscv64_bitops.msrt >/dev/null
+          python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_bitops.msrt 70
+          ./build/jms build tests/bench/riscv64_service.jms build/riscv64_service.msrt >/dev/null
+          python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_service.msrt --service
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |

@@ -2504,6 +2504,56 @@ def run_arm64_div_emu_check():
     return 1
 
 
+def run_riscv64_emu_check():
+    """RISC-V phase 11: minimal RV64I/M deterministic emitter (opt-in).
+
+    Default is explicit refusal (no native emitter); JMS_RISCV_EMITTER=1
+    enables capstone-verified RV64 code executed in Unicorn, including the
+    LP64D service-step ABI for opcodes outside the emitted subset.
+    """
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "riscv64 emu")
+        return 0
+    check = ROOT / "tests" / "bench" / "riscv64_emu_check.py"
+    cases = [
+        ("tests/bench/riscv64_min.jms", "riscv64_min.msrt", None),
+        ("tests/bench/riscv64_bitops.msa", "riscv64_bitops.msrt", None),
+        ("tests/bench/riscv64_service.jms", "riscv64_service.msrt", "--service"),
+    ]
+    for src, img, flag in cases:
+        out = BUILD / img
+        invoke(["build", str(ROOT / src), str(out)])
+        if flag == "--service":
+            want = ["--service"]
+        else:
+            t = invoke(["run", str(out), "--engine=template", "--platform=riscv"])
+            m = re.search(r"result = (-?\d+)", t.stdout)
+            if not m:
+                raise AssertionError("riscv64 emu template failed: %s" % t.stdout[-300:])
+            want = [m.group(1)]
+        r = subprocess.run([sys.executable, str(check), str(BIN), str(out)] + want,
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AssertionError("riscv64 emu check failed: %s\n%s%s"
+                                 % (src, r.stdout, r.stderr[-300:]))
+    # Default refusal must stay intact when the opt-in env is absent.
+    ref = invoke(["run", str(BUILD / "riscv64_min.msrt"),
+                  "--platform=riscv", "--engine=native"],
+                 expect_ok=False, env={"JMS_NO_UMP": "1"})
+    if "TRACK_UNRESOLVED" not in (ref.stdout + ref.stderr):
+        raise AssertionError("riscv64 native emitter must refuse by default: %s"
+                             % (ref.stdout + ref.stderr)[-300:])
+    if "code_hash" in ref.stdout:
+        raise AssertionError("riscv64 native emitter must be opt-in: %s"
+                             % ref.stdout[-300:])
+    print("  %-24s OK  (RV64I/M + LP64D service ABI, opt-in, Unicorn)"
+          % "riscv64 emu")
+    return 1
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -2733,6 +2783,7 @@ def main():
                + run_arm64_stack_emu_check()
                + run_arm64_heap_emu_check()
                + run_arm64_div_emu_check()
+               + run_riscv64_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

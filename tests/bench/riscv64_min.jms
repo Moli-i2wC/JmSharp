@@ -1,0 +1,21 @@
+// RISC-V phase 11: minimal RV64I/M deterministic emitter subset.
+// Exercises 64-bit li64, ALU imm/reg forms, ICMP + BRANCH + JUMP loop.
+int main() {
+    int a = 70000;
+    int b = -13;
+    int c = a + b;
+    int d = c * 3;
+    int e = d - 1000003;
+    int g = -e;
+    int k = 0;
+    int s = 0;
+    while (k < 10) {
+        if (k < 5) {
+            s = s + k;
+        } else {
+            s = s - k;
+        }
+        k = k + 1;
+    }
+    return s + g;
+}

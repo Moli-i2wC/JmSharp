@@ -1,0 +1,9 @@
+// RISC-V phase 11: unsupported opcode (DIV) must take the LP64D service
+// call site (a0=self, a1=func, a2=pc, a3=slots, jalr service_step).
+int main() {
+    int a = 47;
+    int b = 7;
+    int q = a / b;
+    int r = a % b;
+    return q * 8 + r;
+}

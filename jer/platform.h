@@ -126,11 +126,15 @@ inline const PlatformDesc& riscv_desc() {
         p.calling_convention = CC_SYSV;
         p.can_promote_slot = false;
         p.gpr_resident = false;
-        p.has_emitter = false;
+        // P2 phase 11: opt-in minimal deterministic RV64 emitter. Keeping the
+        // default refusal preserves the INV-1 contract on hosts without an
+        // emitter while allowing Unicorn/CI verification of the byte stream.
+        p.has_emitter = std::getenv("JMS_RISCV_EMITTER") != nullptr;
         const uint8_t fp[16] = { 'R','V','6','4', 0,0,0,TRANSLATOR_REV,
                                  0,0, 1,8, 0,0,0,0 };
         for (size_t i = 0; i < 16; ++i) p.platform_fp[i] = fp[i];
-        p.name = "riscv64 (no emitter yet)";
+        p.name = p.has_emitter ? "riscv64 (minimal emitter)" :
+                                 "riscv64 (no emitter yet)";
         return p;
     }();
     return d;

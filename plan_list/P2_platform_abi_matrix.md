@@ -351,6 +351,22 @@
 - `tests/bench/arm64_arith_emu_check.py`：寄存器除数 DIV 现为内联，更新
   期望为 0 次 service 调用；接入 `run_arm64_div_emu_check` 与三平台 CI。
 
+## RISC-V 阶段 11：最小 RV64I/M 发射器（2026-12-26，r1）
+- 新增 `jer/backends/riscv64.h`：RV64I/M 指令编码器（R/I/S/B/U/J 型、
+  `li64` 64 位常量、分支修补），全部经 capstone 反汇编核对。
+- `jer/backends/backend_riscv.cpp`：由显式拒绝升级为 opt-in 确定性发射器
+  （`JMS_RISCV_EMITTER=1`）；LP64D 帧驻留槽位 ABI（s0=ctx、s1=frame_base、
+  t0/t1/t2/t3 暂存），覆盖 MOV_IMM/64、MOV_REG、ADD/SUB/MUL/AND/OR/XOR、
+  NEG/NOT、ICMP、SPILL/RELOAD、JUMP/BRANCH、RET/RET_VOID，其余走
+  LP64D service_step 冷路径（a0=self、a1=func、a2=pc、a3=slots，jalr x0）。
+  关键协议：`IR` 槽位操作数带类别位，须经 `reg_index()` 掩码后再索引
+  `ctx->regs`；ALU 立即数是 `flags != 0`，ICMP 立即数是 `flags & 0x08`。
+  `translator_rev` r0→r1。
+- 新增 `tests/bench/riscv64_min.jms`、`riscv64_bitops.msa`、
+  `riscv64_service.jms` 与 `tests/bench/riscv64_emu_check.py`（Unicorn 执行
+  RV64 字节 + capstone 校验助记符 + 模拟 LP64D service_step；步数上限守护）。
+  接入 `run_riscv64_emu_check`（默认拒绝 + 三套 Unicorn）与 Linux x64 CI。
+
 ## Linux SysV CI 显式插件崩溃修复（2026-12-26）
 - 现象：三平台 CI 中 Linux x64 SysV 回归在 `backend ABI v1` 守护失败，
   新诊断注解显示 `jms backends` 在 `JMS_BACKEND_PLUGIN` 指向不存在的
@@ -368,4 +384,5 @@
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
 布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
-`IR_DISPATCH` 内联与 RISC-V emitter 仍是后续大工程。
+RISC-V 阶段 11 最小发射器已闭环；`IR_DISPATCH` 内联与 RISC-V 后续阶段
+（内联 CALL/DIV/MOD/内存/表跳转）仍是后续大工程。

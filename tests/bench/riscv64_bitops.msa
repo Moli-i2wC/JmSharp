@@ -1,0 +1,19 @@
+; EXPECT 70
+; RISC-V phase 11: inline OR/XOR/NEG/NOT + AND (RV64I/M).
+.func main
+entry
+  MOV_IMM r0, 95
+  MOV_IMM r1, 15
+  AND r2, r0, r1
+  MOV_IMM r3, 32
+  OR r4, r2, r3
+  MOV_IMM r5, 7
+  XOR r6, r4, r5
+  NEG r7, r6
+  NOT r8, r7
+  MOV_IMM r9, 30
+  ADD r0, r8, r9
+  MOV_IMM r1, 1
+  ADD r0, r0, r1
+  RET r0
+.end

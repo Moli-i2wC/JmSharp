@@ -1,12 +1,263 @@
 #include "jer/backend_registry.h"
+#include "jer/backends/riscv64.h"
 #include "jer/native.h"
 #include "jer/runtime.h"
 #include "jer/backends/rwx.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace jms {
 namespace {
+
+using rv64::Code;
+
+// RV64 LP64D: a0 = ctx, a1 = frame_base; s0 = ctx, s1 = frame_base across
+// the function body; t0/t1/t2/t3 are scratch.
+constexpr uint8_t RV_ZERO = 0, RV_RA = 1, RV_SP = 2;
+constexpr uint8_t RV_S0 = 8, RV_S1 = 9;
+constexpr uint8_t RV_A0 = 10, RV_A1 = 11, RV_A2 = 12, RV_A3 = 13;
+constexpr uint8_t RV_T0 = 5, RV_T1 = 6, RV_T2 = 7, RV_T3 = 28;
+
+constexpr int32_t kRegOff = static_cast<int32_t>(backend_support::kRegOff);
+constexpr int32_t kResultOff = static_cast<int32_t>(offsetof(NativeContext, result));
+constexpr int32_t kErrorOff = static_cast<int32_t>(offsetof(NativeContext, error));
+constexpr int32_t kSelfOff = static_cast<int32_t>(offsetof(NativeContext, service_self));
+constexpr int32_t kStepOff = static_cast<int32_t>(offsetof(NativeContext, service_step));
+
+size_t slot_off(uint8_t slot) {
+    return static_cast<size_t>(kRegOff + slot * 8);
+}
+
+struct RvFix {
+    size_t at;
+    int64_t target_pc;
+    bool is_j;
+};
+
+Code rv_prologue() {
+    Code e;
+    e.emit(rv64::addi(RV_SP, RV_SP, -32));
+    e.emit(rv64::sd(RV_RA, RV_SP, 24));
+    e.emit(rv64::sd(RV_S0, RV_SP, 16));
+    e.emit(rv64::sd(RV_S1, RV_SP, 8));
+    e.emit(rv64::addi(RV_S0, RV_A0, 0));
+    e.emit(rv64::addi(RV_S1, RV_A1, 0));
+    return e;
+}
+
+void rv_epilogue(Code& e) {
+    e.emit(rv64::ld(RV_S1, RV_SP, 8));
+    e.emit(rv64::ld(RV_S0, RV_SP, 16));
+    e.emit(rv64::ld(RV_RA, RV_SP, 24));
+    e.emit(rv64::addi(RV_SP, RV_SP, 32));
+    e.emit(rv64::ret());
+}
+
+void rv_load_slot(Code& e, uint8_t slot, uint8_t rd = RV_T0) {
+    e.emit(rv64::ld(rd, RV_S0, static_cast<int32_t>(slot_off(slot))));
+}
+void rv_store_slot(Code& e, uint8_t slot, uint8_t rs = RV_T0) {
+    e.emit(rv64::sd(rs, RV_S0, static_cast<int32_t>(slot_off(slot))));
+}
+void rv_mov_imm(Code& e, uint8_t rd, int64_t imm) {
+    rv64::li64(e.w, rd, RV_T2, imm);
+}
+
+// Fixed service call site (LP64D): a0=self, a1=func, a2=pc, a3=slots,
+// service_step pointer in t3, called with jalr x0 (ra preserved).
+size_t rv_service_call(Code& e, uint32_t func_index, uint32_t pc) {
+    e.emit(rv64::ld(RV_A0, RV_S0, kSelfOff));
+    rv_mov_imm(e, RV_A1, func_index);
+    rv_mov_imm(e, RV_A2, pc);
+    e.emit(rv64::addi(RV_A3, RV_S0, kRegOff));
+    e.emit(rv64::ld(RV_T3, RV_S0, kStepOff));
+    e.emit(rv64::jalr(RV_ZERO, RV_T3, 0));
+    const size_t fix = e.here();
+    e.emit(rv64::bne(RV_A0, RV_ZERO, 0));   // bne a0, zero, error
+    return fix;
+}
+
+bool rv_supports_opcode(uint8_t op) {
+    switch (op) {
+        case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
+        case IR_ADD: case IR_SUB: case IR_MUL:
+        case IR_AND: case IR_OR: case IR_XOR: case IR_NEG: case IR_NOT:
+        case IR_ICMP: case IR_SPILL: case IR_RELOAD:
+        case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
+        case IR_RET: case IR_RET_VOID:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
+                                             uint32_t func_index) {
+    if (func_index >= m.functions.size()) return nullptr;
+    const LoadedFunction& fn = m.functions[func_index];
+    Code e = rv_prologue();
+    std::vector<size_t> ir_word(fn.insts.size() + 1, 0);
+    std::vector<RvFix> branch_fixups;
+    std::vector<size_t> error_fixups;
+
+    for (uint32_t pc = 0; pc < fn.insts.size(); ++pc) {
+        const IRInst& in = fn.insts[pc];
+        ir_word[pc] = e.here();
+        // IR slot operands carry a register-class tag in bits 4..7; mask it
+        // before indexing ctx->regs (same protocol as x86/ARM64 backends).
+        const uint8_t d = reg_index(in.dst);
+        const uint8_t s1 = reg_index(in.src1);
+        const uint8_t s2 = reg_index(in.src2);
+        // ALU/dynamic DIV use `flags != 0` for an immediate rhs; ICMP uses
+        // bit 3 for the immediate and bits 0..2 for the relation.
+        const bool imm = (in.opcode == IR_ICMP) ? ((in.flags & 0x08) != 0)
+                                                : (in.flags != 0);
+        switch (in.opcode) {
+            case IR_NOP:
+                e.emit(rv64::addi(RV_ZERO, RV_ZERO, 0));
+                break;
+            case IR_MOV_IMM: case IR_MOV_IMM64:
+                rv_mov_imm(e, RV_T0, in.imm);
+                rv_store_slot(e, d);
+                break;
+            case IR_MOV_REG:
+                rv_load_slot(e, s1);
+                rv_store_slot(e, d);
+                break;
+            case IR_ADD: case IR_SUB: case IR_MUL:
+            case IR_AND: case IR_OR: case IR_XOR: {
+                rv_load_slot(e, s1, RV_T0);
+                if (imm) rv_mov_imm(e, RV_T1, in.imm);
+                else rv_load_slot(e, s2, RV_T1);
+                switch (in.opcode) {
+                    case IR_ADD: e.emit(rv64::add(RV_T0, RV_T0, RV_T1)); break;
+                    case IR_SUB: e.emit(rv64::sub(RV_T0, RV_T0, RV_T1)); break;
+                    case IR_MUL: e.emit(rv64::mul(RV_T0, RV_T0, RV_T1)); break;
+                    case IR_AND: e.emit(rv64::and_(RV_T0, RV_T0, RV_T1)); break;
+                    case IR_OR:  e.emit(rv64::or_(RV_T0, RV_T0, RV_T1)); break;
+                    case IR_XOR: e.emit(rv64::xor_(RV_T0, RV_T0, RV_T1)); break;
+                    default: break;
+                }
+                rv_store_slot(e, d);
+                break;
+            }
+            case IR_NEG:
+                rv_load_slot(e, s1);
+                e.emit(rv64::sub(RV_T0, RV_ZERO, RV_T0));
+                rv_store_slot(e, d);
+                break;
+            case IR_NOT:
+                rv_load_slot(e, s1);
+                e.emit(rv64::xori(RV_T0, RV_T0, -1));
+                rv_store_slot(e, d);
+                break;
+            case IR_ICMP: {
+                rv_load_slot(e, s1, RV_T0);
+                if (imm) rv_mov_imm(e, RV_T1, in.imm);
+                else rv_load_slot(e, s2, RV_T1);
+                switch (in.flags & 0x07) {
+                    case 0:  // ==
+                        e.emit(rv64::sub(RV_T0, RV_T0, RV_T1));
+                        e.emit(rv64::sltiu(RV_T0, RV_T0, 1));
+                        break;
+                    case 1:  // !=
+                        e.emit(rv64::sub(RV_T0, RV_T0, RV_T1));
+                        e.emit(rv64::sltu(RV_T0, RV_ZERO, RV_T0));
+                        break;
+                    case 2:  // <
+                        e.emit(rv64::slt(RV_T0, RV_T0, RV_T1));
+                        break;
+                    case 3:  // <=
+                        e.emit(rv64::slt(RV_T0, RV_T1, RV_T0));
+                        e.emit(rv64::xori(RV_T0, RV_T0, 1));
+                        break;
+                    case 4:  // >
+                        e.emit(rv64::slt(RV_T0, RV_T1, RV_T0));
+                        break;
+                    case 5:  // >=
+                        e.emit(rv64::slt(RV_T0, RV_T0, RV_T1));
+                        e.emit(rv64::xori(RV_T0, RV_T0, 1));
+                        break;
+                    default:
+                        e.emit(rv64::sub(RV_T0, RV_T0, RV_T1));
+                        e.emit(rv64::sltiu(RV_T0, RV_T0, 1));
+                        break;
+                }
+                rv_store_slot(e, d);
+                break;
+            }
+            case IR_SPILL: case IR_RELOAD: {
+                if (in.imm < 0 || in.imm > 4095) return nullptr;
+                const int32_t off = static_cast<int32_t>(in.imm * 8);
+                if (in.opcode == IR_SPILL) {
+                    rv_load_slot(e, s1);
+                    e.emit(rv64::sd(RV_T0, RV_S1, off));
+                } else {
+                    e.emit(rv64::ld(RV_T0, RV_S1, off));
+                    rv_store_slot(e, d);
+                }
+                break;
+            }
+            case IR_JUMP: {
+                const size_t at = e.here();
+                e.emit(rv64::jal(RV_ZERO, 0));
+                branch_fixups.push_back({at, in.imm, true});
+                break;
+            }
+            case IR_BRANCH_TRUE: case IR_BRANCH_FALSE: {
+                rv_load_slot(e, s1);
+                const size_t at = e.here();
+                const bool nz = (in.opcode == IR_BRANCH_TRUE);
+                e.emit(nz ? rv64::bne(RV_T0, RV_ZERO, 0)
+                          : rv64::beq(RV_T0, RV_ZERO, 0));
+                branch_fixups.push_back({at, in.imm, false});
+                break;
+            }
+            case IR_RET:
+                rv_load_slot(e, s1);
+                e.emit(rv64::sd(RV_T0, RV_S0, kResultOff));
+                rv_epilogue(e);
+                break;
+            case IR_RET_VOID:
+                e.emit(rv64::sd(RV_ZERO, RV_S0, kResultOff));
+                rv_epilogue(e);
+                break;
+            default:
+                // Everything else uses the exact service slow path.
+                error_fixups.push_back(rv_service_call(
+                    e, func_index, static_cast<uint32_t>(pc)));
+                break;
+        }
+    }
+    ir_word[fn.insts.size()] = e.here();
+    for (const auto& fx : branch_fixups) {
+        const size_t target = (fx.target_pc >= 0 &&
+                               static_cast<size_t>(fx.target_pc) <= fn.insts.size())
+                            ? ir_word[static_cast<size_t>(fx.target_pc)]
+                            : ir_word[fn.insts.size()];
+        if (fx.is_j) e.patch_j(fx.at, target);
+        else e.patch_b(fx.at, target);
+    }
+    if (!error_fixups.empty()) {
+        const size_t err = e.here();
+        e.emit(rv64::addi(RV_T0, RV_ZERO, 2));
+        e.emit(rv64::sw(RV_T0, RV_S0, kErrorOff));
+        e.emit(rv64::sd(RV_ZERO, RV_S0, kResultOff));
+        rv_epilogue(e);
+        for (size_t at : error_fixups) e.patch_b(at, err);
+    }
+
+    auto nf = std::make_unique<NativeFunction>();
+    nf->func_index = func_index;
+    nf->code = e.bytes();
+    nf->frame_slots = std::max<uint32_t>(fn.spill_count, 1);
+    nf->frame_size = nf->frame_slots * backend_support::SLOT_BYTES;
+    nf->hash = native_code_hash(nf->code);
+    return nf;
+}
 
 const JmsBackendHost* g_host = nullptr;
 
@@ -15,16 +266,15 @@ JmsBackendInfo make_info() {
     info.magic = JMS_BACKEND_ABI_MAGIC;
     info.abi_version = JMS_BACKEND_ABI_VERSION;
     info.ir_protocol_version = JMS_IR_PROTOCOL_VERSION;
-    info.flags = 0;   // no instruction selector yet
+    info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT;
     std::memcpy(info.platform_id, "RV64", 4);
     std::memcpy(info.platform_fp, riscv_desc().platform_fp.data(), 16);
-    info.translator_rev = 0;
-    info.name = riscv_desc().name;
-    info.subset_name = "no emitter (explicit refusal)";
-    info.revision = "r0";
+    info.translator_rev = 1;
+    info.name = "riscv64/LP64D";
+    info.subset_name = "RV64I/M deterministic subset";
+    info.revision = "r1";
     return info;
 }
-
 const JmsBackendInfo kInfo = make_info();
 
 int backend_init(const JmsBackendHost* host) {
@@ -37,22 +287,45 @@ int backend_init(const JmsBackendHost* host) {
     return 1;
 }
 const JmsBackendInfo* info() { return &kInfo; }
-int supports(uint8_t) { return 0; }
+int supports(uint8_t op) { return rv_supports_opcode(op) ? 1 : 0; }
 int needs_service(uint8_t op) {
     return backend_support::service_opcode(op) ? 1 : 0;
 }
-int translate(const void*, uint32_t, int, JmsNativeCode*) { return 1; }
-void free_code(JmsNativeCode*) {}
-int64_t execute(const JmsNativeCode*, void*, void*) {
-    if (g_host) g_host->error(g_host->host_ctx, "riscv64 backend has no emitter");
+int translate(const void* msrt, uint32_t fn, int, JmsNativeCode* out) {
+    auto nf = rv_translate(*static_cast<const LoadedMsrt*>(msrt), fn);
+    if (!nf) return 1;
+    if (!nf->code.empty()) {
+        out->code = static_cast<uint8_t*>(std::malloc(nf->code.size()));
+        if (!out->code) return 2;
+        std::memcpy(out->code, nf->code.data(), nf->code.size());
+    }
+    out->code_size = static_cast<uint32_t>(nf->code.size());
+    out->frame_size = nf->frame_size;
+    out->frame_slots = nf->frame_slots;
+    out->hash = nf->hash;
     return 0;
 }
-int64_t execute_program(const JmsNativeCode* const*, uint32_t, uint32_t,
-                        void*, void*, uint32_t) {
-    if (g_host) g_host->error(g_host->host_ctx, "riscv64 backend has no emitter");
-    return 0;
+void free_code(JmsNativeCode* c) {
+    if (!c) return;
+    std::free(c->code);
+    std::free(c->patches);
+    c->code = nullptr; c->patches = nullptr;
+    c->code_size = 0; c->patch_count = 0;
 }
-int selftest() { return 1; }
+int64_t execute(const JmsNativeCode* fn, void* ctx, void* frame_base) {
+    return backend_support::execute_rwx(fn->code, fn->code_size, 0,
+                                        ctx, frame_base, g_host);
+}
+int64_t execute_program(const JmsNativeCode* const* fns, uint32_t count,
+                        uint32_t entry_index, void* ctx, void* frame_base,
+                        uint32_t) {
+    if (!ctx || entry_index >= count || !fns[entry_index]) return 0;
+    return execute(fns[entry_index], ctx, frame_base);
+}
+int selftest() {
+    return rv64::addi(1, 2, 3) == 0x00310093u &&
+           rv64::ret() == 0x00008067u;
+}
 
 const JmsBackendVTable kVTable = {
     &backend_init, &info, &supports, &needs_service,
