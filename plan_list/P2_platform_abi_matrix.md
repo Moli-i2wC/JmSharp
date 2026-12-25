@@ -339,7 +339,21 @@
 - UMP revision r38→r39（x86 发射字节变化）。新增 `run_x86_loop_opt_check`
   守护（8 指令结构断言、回退一致、活跃 `t` 时禁止合并的结果校验）。
 
+## Linux SysV CI 显式插件崩溃修复（2026-12-26）
+- 现象：三平台 CI 中 Linux x64 SysV 回归在 `backend ABI v1` 守护失败，
+  新诊断注解显示 `jms backends` 在 `JMS_BACKEND_PLUGIN` 指向不存在的
+  `.so` 时 `rc=-11`（SIGSEGV）、stderr 为空。
+- 根因：`jer/backend_registry.cpp` 的 `backend_load()` Linux 分支在
+  `dlopen` 失败后连续调用两次 `dlerror()`；第二次返回 `NULL`，与
+  `std::string` 相加时触发空指针解引用。
+- 修复：只调用一次 `dlerror()` 并缓存 `const char* derr`，再拼错误信息；
+  测试守护改为按平台使用 `no_such_backend_plugin.dll` / `.so`，并输出
+  `rc/out/err` 诊断；CI 回归脚本改为 `python3 -u` 以保证失败行按序落盘。
+- 复核：Linux x64 SysV / Linux ARM64 / Windows MSVC 三项 CI 均 success；
+  本地 95 examples + 117 guards passed；完整失败诊断可见公开 check 注解。
+
 ## 状态
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
-布局指纹闭环全部完成；`IR_DISPATCH` 内联与 RISC-V emitter 仍是后续大工程。
+布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
+`IR_DISPATCH` 内联与 RISC-V emitter 仍是后续大工程。
