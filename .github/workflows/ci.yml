@@ -316,15 +316,15 @@ jobs:
           JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_div_ovf.msrt --platform=arm64 --engine=native > divo.txt 2>&1 || true
           grep -q 'integer overflow in division' divo.txt
           # P2 inline IR_DISPATCH: native == template on real ARM64, plus fallback.
-          ./build/jms build examples/lang_lchange.jms build/lang_lchange.msrt >/dev/null
-          JMS_ARM64_EMITTER=1 ./build/jms run build/lang_lchange.msrt --platform=arm64 --engine=template > tpl13.txt 2>&1 || true
-          JMS_ARM64_EMITTER=1 ./build/jms run build/lang_lchange.msrt --platform=arm64 --engine=native > nat13.txt 2>&1 || true
+          ./build/jms build examples/lang_change_v2.jms build/lang_change_v2.msrt >/dev/null
+          JMS_ARM64_EMITTER=1 ./build/jms run build/lang_change_v2.msrt --platform=arm64 --engine=template > tpl13.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/lang_change_v2.msrt --platform=arm64 --engine=native > nat13.txt 2>&1 || true
           T13=$(grep 'result =' tpl13.txt || true)
           N13=$(grep 'result =' nat13.txt || true)
           test "$T13" = "$N13"
-          echo "$N13" | grep -q 'result = 116'
-          JMS_ARM64_EMITTER=1 JMS_NO_INLINE_DISPATCH=1 ./build/jms run build/lang_lchange.msrt --platform=arm64 --engine=native > nat13b.txt 2>&1 || true
-          grep 'result =' nat13b.txt | grep -q 'result = 116'
+          echo "$N13" | grep -q 'result = 110'
+          JMS_ARM64_EMITTER=1 JMS_NO_INLINE_DISPATCH=1 ./build/jms run build/lang_change_v2.msrt --platform=arm64 --engine=native > nat13b.txt 2>&1 || true
+          grep 'result =' nat13b.txt | grep -q 'result = 110'
 
   macos-arm64:
     name: macOS arm64 - template stub + explicit emitter refusal
@@ -470,15 +470,15 @@ jobs:
           JMS_ARM64_EMITTER=1 ./build/jms run build/arm64_heap_oob.msrt --engine=native > oob11.txt 2>&1 || true
           grep -q 'LOAD out of bounds' oob11.txt
           # P2 inline IR_DISPATCH: native == template on Apple Silicon + fallback.
-          ./build/jms build examples/lang_lchange.jms build/lang_lchange.msrt >/dev/null
-          ./build/jms run build/lang_lchange.msrt --engine=template > tpl13.txt 2>&1 || true
-          JMS_ARM64_EMITTER=1 ./build/jms run build/lang_lchange.msrt --engine=native > nat13.txt 2>&1 || true
+          ./build/jms build examples/lang_change_v2.jms build/lang_change_v2.msrt >/dev/null
+          ./build/jms run build/lang_change_v2.msrt --engine=template > tpl13.txt 2>&1 || true
+          JMS_ARM64_EMITTER=1 ./build/jms run build/lang_change_v2.msrt --engine=native > nat13.txt 2>&1 || true
           T13=$(grep 'result =' tpl13.txt || true)
           N13=$(grep 'result =' nat13.txt || true)
           test "$T13" = "$N13"
-          echo "$N13" | grep -q 'result = 116'
-          JMS_ARM64_EMITTER=1 JMS_NO_INLINE_DISPATCH=1 ./build/jms run build/lang_lchange.msrt --engine=native > nat13b.txt 2>&1 || true
-          grep 'result =' nat13b.txt | grep -q 'result = 116'
+          echo "$N13" | grep -q 'result = 110'
+          JMS_ARM64_EMITTER=1 JMS_NO_INLINE_DISPATCH=1 ./build/jms run build/lang_change_v2.msrt --engine=native > nat13b.txt 2>&1 || true
+          grep 'result =' nat13b.txt | grep -q 'result = 110'
 
   windows-msvc:
     name: Windows - MSVC 2026 CMake path
