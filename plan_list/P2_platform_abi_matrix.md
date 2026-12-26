@@ -414,6 +414,18 @@
   `arm64_heap_oob.jms`；接入 `run_riscv64_stack_emu_check`、
   `run_riscv64_heap_emu_check`（123 guards）与 Linux x64 CI。
 
+## RISC-V 阶段 15：内联 TABLE_ADD / TABLE_JUMP（2026-12-26，r5）
+- `jer/backends/riscv64.h` 补 `auipc`/`bgeu`；
+  `jer/backends/backend_riscv.cpp`：
+  - `TABLE_ADD`：无符号越界钳制到默认项，代码页 64 位 delta 表经
+    `auipc/addi` PC 相对寻址，`ld` + `add` 写回目标槽。
+  - `TABLE_JUMP`：无符号越界跳默认 IR 目标，表内每项存目标相对表基址的
+    字节增量，`ld` + `add` + `jalr x0` 间接跳转，零 service 调用。
+  - `translator_rev` r4→r5。
+- 新增 `tests/bench/riscv64_table_emu_check.py`（复用 `arm64_table.jms`、
+  capstone + Unicorn、步数上限、仅统计 LP64D service ABI），接入
+  `run_riscv64_table_emu_check`（124 guards）与 Linux x64 CI。
+
 ## Linux SysV CI 显式插件崩溃修复（2026-12-26）
 - 现象：三平台 CI 中 Linux x64 SysV 回归在 `backend ABI v1` 守护失败，
   新诊断注解显示 `jms backends` 在 `JMS_BACKEND_PLUGIN` 指向不存在的
@@ -431,6 +443,6 @@
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
 布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
-RISC-V 阶段 11/12/13/14 最小发射器、内联 CALL、DIV/REM、移位、栈数组与
-堆 LOAD/STORE 已闭环；`IR_DISPATCH` 内联与 RISC-V `TABLE_ADD`/`TABLE_JUMP`
-仍是后续大工程。
+RISC-V 阶段 11/12/13/14/15 最小发射器、内联 CALL、DIV/REM、移位、栈数组、
+堆 LOAD/STORE 与 TABLE_ADD/TABLE_JUMP 已闭环；`IR_DISPATCH` 内联仍是后续
+大工程。

@@ -2695,6 +2695,39 @@ def run_riscv64_heap_emu_check():
     return 1
 
 
+def run_riscv64_table_emu_check():
+    """RISC-V phase 15: inline TABLE_ADD / TABLE_JUMP dense dispatch."""
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "riscv64 table emu")
+        return 0
+    src = ROOT / "tests" / "bench" / "arm64_table.jms"
+    img = BUILD / "riscv64_table.msrt"
+    b = invoke(["build", str(src), str(img)], expect_ok=False)
+    if b.returncode != 0:
+        raise AssertionError("riscv64 table emu build failed: %s\n%s"
+                             % (src, b.stderr[-200:]))
+    d = invoke(["dump", str(img)]).stdout
+    if "TABLE_ADD" not in d or "TABLE_JUMP" not in d:
+        raise AssertionError("riscv64 table emu needs TABLE_ADD/TABLE_JUMP")
+    t = invoke(["run", str(img), "--engine=template", "--platform=riscv"])
+    m = re.search(r"result = (-?\d+)", t.stdout)
+    if not m:
+        raise AssertionError("riscv64 table emu template failed: %s" % t.stdout[-300:])
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "bench" / "riscv64_table_emu_check.py"),
+         str(BIN), str(img), m.group(1)],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("riscv64 table emu check failed: %s\n%s%s"
+                             % (src, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline TABLE_ADD + TABLE_JUMP, Unicorn)"
+          % "riscv64 table emu")
+    return 1
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -2929,6 +2962,7 @@ def main():
                + run_riscv64_div_emu_check()
                + run_riscv64_stack_emu_check()
                + run_riscv64_heap_emu_check()
+               + run_riscv64_table_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

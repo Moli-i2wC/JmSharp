@@ -135,6 +135,9 @@ jobs:
           python3 tests/bench/riscv64_heap_emu_check.py ./build/jms build/riscv64_heap.msrt 40
           ./build/jms build tests/bench/arm64_heap_oob.jms build/riscv64_heap_oob.msrt >/dev/null
           python3 tests/bench/riscv64_heap_emu_check.py ./build/jms build/riscv64_heap_oob.msrt --oob
+          # P2 phase 15: inline TABLE_ADD / TABLE_JUMP dense dispatch.
+          ./build/jms build tests/bench/arm64_table.jms build/riscv64_table.msrt >/dev/null
+          python3 tests/bench/riscv64_table_emu_check.py ./build/jms build/riscv64_table.msrt 23261
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |

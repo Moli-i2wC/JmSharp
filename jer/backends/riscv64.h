@@ -98,6 +98,9 @@ inline uint32_t srav(uint8_t rd, uint8_t rs1, uint8_t rs2) {
 inline uint32_t lui(uint8_t rd, uint32_t imm20) {
     return u(imm20, rd, OP_LUI);
 }
+inline uint32_t auipc(uint8_t rd, uint32_t imm20) {
+    return u(imm20, rd, OP_AUIPC);
+}
 inline uint32_t add(uint8_t rd, uint8_t rs1, uint8_t rs2) {
     return r(0x00, rs2, rs1, 0, rd, OP);
 }
@@ -157,6 +160,9 @@ inline uint32_t bge(uint8_t rs1, uint8_t rs2, int32_t off) {
 }
 inline uint32_t bltu(uint8_t rs1, uint8_t rs2, int32_t off) {
     return b(off, rs2, rs1, 6);
+}
+inline uint32_t bgeu(uint8_t rs1, uint8_t rs2, int32_t off) {
+    return b(off, rs2, rs1, 7);
 }
 inline uint32_t bgt(uint8_t rs1, uint8_t rs2, int32_t off) {
     return b(off, rs1, rs2, 4);   // rs1 > rs2 (signed)

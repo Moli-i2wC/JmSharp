@@ -53,6 +53,38 @@ size_t slot_off(uint8_t slot) {
     return static_cast<size_t>(kRegOff + slot * 8);
 }
 
+uint32_t rd32(const std::vector<uint8_t>& d, size_t off) {
+    if (off + 4 > d.size()) return 0;
+    return static_cast<uint32_t>(d[off]) |
+           (static_cast<uint32_t>(d[off + 1]) << 8) |
+           (static_cast<uint32_t>(d[off + 2]) << 16) |
+           (static_cast<uint32_t>(d[off + 3]) << 24);
+}
+uint64_t rd64(const std::vector<uint8_t>& d, size_t off) {
+    if (off + 8 > d.size()) return 0;
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | d[off + size_t(i)];
+    return v;
+}
+void emit_u64(Code& e, uint64_t v) {
+    e.emit(static_cast<uint32_t>(v));
+    e.emit(static_cast<uint32_t>(v >> 32));
+}
+void write_u64(Code& e, size_t word, uint64_t v) {
+    e.w[word] = static_cast<uint32_t>(v);
+    e.w[word + 1] = static_cast<uint32_t>(v >> 32);
+}
+// auipc + addi materialising the address of `target_word` into `rd`.
+void patch_auipc(Code& e, size_t auipc_word, size_t target_word,
+                 uint8_t rd = RV_T4) {
+    const int64_t bytes = (static_cast<int64_t>(target_word) -
+                           static_cast<int64_t>(auipc_word)) * 4;
+    const uint32_t hi = uint32_t((bytes + 0x800) >> 12) & 0xFFFFFu;
+    const int32_t lo = static_cast<int32_t>(bytes - (static_cast<int64_t>(hi) << 12));
+    e.w[auipc_word] = rv64::auipc(rd, hi);
+    e.w[auipc_word + 1] = rv64::addi(rd, rd, lo);
+}
+
 struct RvFix {
     size_t at;
     int64_t target_pc;
@@ -227,6 +259,7 @@ bool rv_supports_opcode(uint8_t op) {
         case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
         case IR_CALL: case IR_RET: case IR_RET_VOID:
         case IR_STACK_AREA: case IR_STACK_LOAD: case IR_STACK_STORE:
+        case IR_TABLE_ADD: case IR_TABLE_JUMP:
             return true;
         default:
             return false;
@@ -248,7 +281,12 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
 
     Code e = rv_prologue(is_entry);
     std::vector<size_t> ir_word(fn.insts.size() + 1, 0);
+    struct RvTableFix {
+        size_t table_word;
+        std::vector<uint32_t> targets;   // IR index per entry
+    };
     std::vector<RvFix> branch_fixups;
+    std::vector<RvTableFix> table_fixups;
     std::vector<size_t> error_fixups;
     std::vector<std::pair<size_t, uint32_t>> call_patches;
 
@@ -467,6 +505,91 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
                 }
                 break;
             }
+            case IR_TABLE_ADD: {
+                // Branchless dense dispatch: dst += deltas[idx], with any
+                // index outside [0,count] selecting the default delta at
+                // entry `count`. The 64-bit table is embedded PC-relative in
+                // the code page via auipc/addi.
+                const int64_t toff = in.imm;
+                if (toff < 0 || static_cast<size_t>(toff) + 8 > m.data.size())
+                    return nullptr;
+                const uint32_t count = rd32(m.data, static_cast<size_t>(toff));
+                const uint64_t need = 8ull + (static_cast<uint64_t>(count) + 1) * 8ull;
+                if (static_cast<uint64_t>(toff) + need > m.data.size())
+                    return nullptr;
+                std::vector<int64_t> deltas;
+                deltas.reserve(count + 1);
+                for (uint64_t k = 0; k <= count; ++k)
+                    deltas.push_back(static_cast<int64_t>(rd64(
+                        m.data, static_cast<size_t>(toff) + 8 + k * 8)));
+                rv_load_slot(e, s1, RV_T0);          // t0 = idx
+                rv_mov_imm(e, RV_T1, static_cast<int64_t>(count));
+                const size_t oob = e.here();
+                e.emit(rv64::bltu(RV_T1, RV_T0, 0)); // count < idx -> default
+                const size_t in_range = e.here();
+                e.emit(rv64::jal(RV_ZERO, 0));
+                e.patch_b(oob, e.here());
+                e.emit(rv64::addi(RV_T0, RV_T1, 0)); // idx = count
+                e.patch_j(in_range, e.here());
+                const size_t auipc_w = e.here();
+                e.emit(rv64::auipc(RV_T4, 0));
+                e.emit(rv64::addi(RV_T4, RV_T4, 0));
+                const size_t skip = e.here();
+                e.emit(rv64::jal(RV_ZERO, 0));
+                const size_t table_w = e.here();
+                for (int64_t dv : deltas) emit_u64(e, static_cast<uint64_t>(dv));
+                e.patch_j(skip, e.here());
+                patch_auipc(e, auipc_w, table_w);
+                e.emit(rv64::slli(RV_T0, RV_T0, 3));  // idx * 8
+                e.emit(rv64::add(RV_T4, RV_T4, RV_T0));
+                e.emit(rv64::ld(RV_T5, RV_T4, 0));    // delta
+                rv_load_slot(e, d, RV_T0);
+                e.emit(rv64::add(RV_T0, RV_T0, RV_T5));
+                rv_store_slot(e, d, RV_T0);
+                break;
+            }
+            case IR_TABLE_JUMP: {
+                // Dense dispatch as an RV64 indirect jump: unsigned bounds
+                // check to the default IR target, then PC-relative table of
+                // byte deltas to each target IR word, jumped via jalr x0.
+                const int64_t toff = in.imm;
+                if (toff < 0 || static_cast<size_t>(toff) + 8 > m.data.size())
+                    return nullptr;
+                const uint32_t count = rd32(m.data, static_cast<size_t>(toff));
+                const uint32_t deflt = rd32(m.data, static_cast<size_t>(toff) + 4);
+                if (static_cast<uint64_t>(toff) + 8ull +
+                    static_cast<uint64_t>(count) * 4ull > m.data.size())
+                    return nullptr;
+                if (deflt >= fn.insts.size()) return nullptr;
+                std::vector<uint32_t> targets;
+                targets.reserve(count);
+                for (uint32_t k = 0; k < count; ++k) {
+                    const uint32_t t = rd32(m.data, static_cast<size_t>(toff) + 8 + k * 4);
+                    if (t >= fn.insts.size()) return nullptr;
+                    targets.push_back(t);
+                }
+                rv_load_slot(e, s1, RV_T0);          // t0 = idx
+                rv_mov_imm(e, RV_T1, static_cast<int64_t>(count));
+                const size_t oob = e.here();
+                e.emit(rv64::bgeu(RV_T0, RV_T1, 0)); // idx >= count -> default
+                branch_fixups.push_back({oob, static_cast<int64_t>(deflt), false});
+                const size_t auipc_w = e.here();
+                e.emit(rv64::auipc(RV_T6, 0));
+                e.emit(rv64::addi(RV_T6, RV_T6, 0));
+                const size_t skip = e.here();
+                e.emit(rv64::jal(RV_ZERO, 0));
+                const size_t table_w = e.here();
+                for (uint32_t k = 0; k < count; ++k) emit_u64(e, 0);
+                e.patch_j(skip, e.here());
+                patch_auipc(e, auipc_w, table_w, RV_T6);
+                table_fixups.push_back({table_w, std::move(targets)});
+                e.emit(rv64::slli(RV_T0, RV_T0, 3));  // idx * 8
+                e.emit(rv64::add(RV_T4, RV_T6, RV_T0));
+                e.emit(rv64::ld(RV_T5, RV_T4, 0));    // byte delta
+                e.emit(rv64::add(RV_T5, RV_T6, RV_T5));
+                e.emit(rv64::jalr(RV_ZERO, RV_T5, 0)); // br t5
+                break;
+            }
             case IR_JUMP: {
                 const size_t at = e.here();
                 e.emit(rv64::jal(RV_ZERO, 0));
@@ -519,6 +642,13 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
         if (fx.is_j) e.patch_j(fx.at, target);
         else e.patch_b(fx.at, target);
     }
+    for (const auto& tf : table_fixups) {
+        for (size_t k = 0; k < tf.targets.size(); ++k) {
+            const int64_t bytes = (static_cast<int64_t>(ir_word[tf.targets[k]]) -
+                                   static_cast<int64_t>(tf.table_word)) * 4;
+            write_u64(e, tf.table_word + 2 * k, static_cast<uint64_t>(bytes));
+        }
+    }
     if (!error_fixups.empty()) {
         const size_t err = e.here();
         e.emit(rv64::addi(RV_T0, RV_ZERO, 2));
@@ -548,10 +678,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT;
     std::memcpy(info.platform_id, "RV64", 4);
     std::memcpy(info.platform_fp, riscv_desc().platform_fp.data(), 16);
-    info.translator_rev = 4;
+    info.translator_rev = 5;
     info.name = "riscv64/LP64D";
     info.subset_name = "RV64I/M deterministic subset";
-    info.revision = "r4";
+    info.revision = "r5";
     return info;
 }
 const JmsBackendInfo kInfo = make_info();
