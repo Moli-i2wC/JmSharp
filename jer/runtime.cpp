@@ -1522,22 +1522,25 @@ ChangeTable::ChangeTable(const std::vector<ChangeSpec>& specs, size_t func_count
     for (auto& o : owners_) o.slots = o.main;
     frozen_ = true;
 }
-uint32_t ChangeTable::dispatch(uint32_t owner, uint32_t di) const {
-    if (owner >= owners_.size())
-        fk(EK_CHANGE, "change tag not found: owner=" + std::to_string(owner) +
-                       " di=" + std::to_string(di));
+int32_t ChangeTable::resolve_impl(uint32_t owner, uint32_t di) const {
+    if (owner >= owners_.size()) return -1;
     const Owner& o = owners_[owner];
     if (di < o.slots.size() && o.slots[di] >= 0)
-        return static_cast<uint32_t>(o.slots[di]);        // explicit `$load`
+        return o.slots[di];                               // explicit `$load`
     // Extension chain, newest first: the last library to register wins.
     for (auto it = o.ext.rbegin(); it != o.ext.rend(); ++it)
-        if (it->di == di) return it->impl;
+        if (it->di == di) return static_cast<int32_t>(it->impl);
     // No override and nothing in the chain: fall back to the root's own
     // default (@Lchange, or the `$none` stub). Unregistering an extension must
     // land here rather than throwing.
-    if (o.default_impl >= 0) return static_cast<uint32_t>(o.default_impl);
-    fk(EK_CHANGE, "change tag not found: owner=" + std::to_string(owner) +
-                   " di=" + std::to_string(di));
+    return o.default_impl;
+}
+uint32_t ChangeTable::dispatch(uint32_t owner, uint32_t di) const {
+    const int32_t impl = resolve_impl(owner, di);
+    if (impl < 0)
+        fk(EK_CHANGE, "change tag not found: owner=" + std::to_string(owner) +
+                       " di=" + std::to_string(di));
+    return static_cast<uint32_t>(impl);
 }
 bool ChangeTable::has(uint32_t owner, uint32_t di) const {
     if (owner >= owners_.size()) return false;
@@ -1552,6 +1555,7 @@ void ChangeTable::clear(uint32_t owner, uint32_t di) {
     if (owner >= owners_.size()) return;
     auto& o = owners_[owner];
     if (di < o.slots.size()) o.slots[di] = -1;    // drop the explicit override
+    refresh_dispatch_slot(owner, di);
 }
 
 void ChangeTable::set(uint32_t owner, uint32_t di, uint32_t impl) {
@@ -1562,6 +1566,7 @@ void ChangeTable::set(uint32_t owner, uint32_t di, uint32_t impl) {
     // accept `$load` without changing the frozen main table.
     if (di >= o.slots.size()) o.slots.resize(di + 1, -1);
     o.slots[di] = static_cast<int32_t>(impl);
+    refresh_dispatch_slot(owner, di);
 }
 
 void ChangeTable::register_ext(uint32_t owner, uint32_t di, uint32_t impl,
@@ -1571,6 +1576,7 @@ void ChangeTable::register_ext(uint32_t owner, uint32_t di, uint32_t impl,
     Owner& o = owners_[owner];
     if (di < o.slots.size()) o.slots[di] = static_cast<int32_t>(impl);
     else o.ext.push_back({lib_id, di, impl});   // no main-table growth
+    refresh_dispatch_slot(owner, di);
 }
 void ChangeTable::unregister_lib(uint32_t lib_id) {
     // A dynamically unloaded library drops only its own chain entries; every
@@ -1582,6 +1588,7 @@ void ChangeTable::unregister_lib(uint32_t lib_id) {
                                    }),
                     o.ext.end());
     }
+    if (!dispatch_flat_.empty()) rebuild_dispatch_flat();
 }
 void ChangeTable::unregister_ext(uint32_t owner, uint32_t di) {
     if (owner >= owners_.size()) return;
@@ -1592,8 +1599,27 @@ void ChangeTable::unregister_ext(uint32_t owner, uint32_t di) {
                 o.ext.end());
     if (di < o.slots.size())
         o.slots[di] = o.main[di] >= 0 ? o.main[di] : o.default_impl;
+    refresh_dispatch_slot(owner, di);
 }
 
+void ChangeTable::rebuild_dispatch_flat() const {
+    dispatch_flat_.resize(owners_.size() * JMS_DISPATCH_DI_LIMIT, -1);
+    for (size_t o = 0; o < owners_.size(); ++o)
+        for (uint32_t di = 0; di < JMS_DISPATCH_DI_LIMIT; ++di)
+            dispatch_flat_[o * JMS_DISPATCH_DI_LIMIT + di] =
+                resolve_impl(static_cast<uint32_t>(o), di);
+}
+void ChangeTable::refresh_dispatch_slot(uint32_t owner, uint32_t di) const {
+    if (owner < owners_.size() && di < JMS_DISPATCH_DI_LIMIT &&
+        !dispatch_flat_.empty())
+        dispatch_flat_[owner * JMS_DISPATCH_DI_LIMIT + di] =
+            resolve_impl(owner, di);
+}
+void ChangeTable::fill_dispatch_desc(JmsDispatchDesc& out) const {
+    rebuild_dispatch_flat();
+    out.flat = dispatch_flat_.data();
+    out.owner_count = static_cast<uint32_t>(owners_.size());
+}
 size_t ChangeTable::main_size(uint32_t owner) const {
     return owner < owners_.size() ? owners_[owner].main.size() : 0;
 }
@@ -2932,12 +2958,31 @@ struct ServiceHost {
     Interpreter* interp = nullptr;
     int64_t*     frame  = nullptr;
     uint32_t     frame_count = 0;
+    std::string  dispatch_error;
     static int32_t step(void* self, uint32_t fi, uint32_t pc, int64_t* slots) {
         auto* h = static_cast<ServiceHost*>(self);
+        h->dispatch_error.clear();
         return h->interp->service_step(fi, pc, slots, h->frame, h->frame_count);
     }
+    // Cold path for inline IR_DISPATCH: extension chain, default impl, or a
+    // missing tag. Returns the impl function index or -1 with exact error text.
+    static int32_t dispatch(void* self, uint32_t owner, uint32_t di) {
+        auto* h = static_cast<ServiceHost*>(self);
+        h->dispatch_error.clear();
+        try {
+            return static_cast<int32_t>(h->interp->change().dispatch(owner, di));
+        } catch (const JmsError& e) {
+            h->dispatch_error = e.what();
+            return -1;
+        } catch (const std::exception& e) {
+            h->dispatch_error = e.what();
+            return -1;
+        }
+    }
     static const char* error(void* self) {
-        return static_cast<ServiceHost*>(self)->interp->last_error();
+        auto* h = static_cast<ServiceHost*>(self);
+        return !h->dispatch_error.empty() ? h->dispatch_error.c_str()
+                                          : h->interp->last_error();
     }
 };
 } // namespace
@@ -3360,17 +3405,32 @@ RunResult JER::execute(RunOptions opt) {
         Interpreter service(*msrt_, *ffi_, *comps_, service_opt);
         ServiceHost host{&service, frame.get(), stride / 8};
 
+        // 3.3 inline IR_DISPATCH: live slot-page view + one code-address slot
+        // per function, filled by execute_program with the linked code page's
+        // absolute entry addresses. JMS_NO_INLINE_DISPATCH=1 disables it.
+        JmsDispatchDesc ddesc{};
+        std::vector<const void*> code_addrs;
+        if (!std::getenv("JMS_NO_INLINE_DISPATCH")) {
+            comps_->change->fill_dispatch_desc(ddesc);
+            code_addrs.assign(msrt_->functions.size(), nullptr);
+            ddesc.code_addrs = code_addrs.data();
+            ddesc.code_count = static_cast<uint32_t>(code_addrs.size());
+        }
         NativeContext ctx;
         ctx.slots = ctx.regs;
         ctx.max_steps = static_cast<uint32_t>(
             std::min<uint64_t>(opt.max_steps, UINT32_MAX));
         ctx.service_self = &host;
         ctx.service_step = &ServiceHost::step;
+        ctx.service_dispatch = &ServiceHost::dispatch;
         ctx.last_error = &ServiceHost::error;
-        // Inline LOAD descriptor: real pool block-array address + offsets,
+        ctx.load_desc.dispatch = ddesc.flat ? &ddesc : nullptr;
+        // Inline heap descriptor: real pool block-array address + offsets,
         // computed once here from the C++ object. The emitted code reads
-        // these, so no C++ layout constant is baked into the emitter.
-        if (!std::getenv("JMS_NO_INLINE_LOAD")) {
+        // these, so no C++ layout constant is baked into the emitter. Always
+        // publish it: JMS_NO_INLINE_LOAD only disables inline LOAD in the
+        // emitters, while inline STORE still reads the same descriptor.
+        {
             const auto bv = service.pool().block_view();
             ctx.load_desc.blocks_base = bv.base;
             ctx.load_desc.blocks_size = bv.count;

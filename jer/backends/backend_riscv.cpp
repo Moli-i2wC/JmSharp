@@ -249,6 +249,124 @@ size_t rv_service_call(Code& e, uint32_t func_index, uint32_t pc) {
     return fix;
 }
 
+// ---- Inline IR_DISPATCH (phase 16) ---------------------------------------
+// JmsDispatchDesc::flat[owner * JMS_DISPATCH_DI_LIMIT + di] holds the fully
+// resolved impl (explicit slot, extension chain, or @Lchange default; <0 =
+// missing). code_addrs[impl] is the absolute entry published by execute_rwx.
+// Hot path is a flat-table load + jalr ra; cold path calls service_dispatch
+// to preserve exact EK_CHANGE error text and immediate $load/$unload visibility.
+constexpr int32_t kDispOff =
+    static_cast<int32_t>(offsetof(NativeContext, service_dispatch));
+constexpr int32_t kDispatchOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc.dispatch));
+constexpr int32_t kFlatOff =
+    static_cast<int32_t>(offsetof(JmsDispatchDesc, flat));
+constexpr int32_t kOwnerCntOff =
+    static_cast<int32_t>(offsetof(JmsDispatchDesc, owner_count));
+constexpr int32_t kCodeAddrsOff =
+    static_cast<int32_t>(offsetof(JmsDispatchDesc, code_addrs));
+constexpr int32_t kCodeCntOff =
+    static_cast<int32_t>(offsetof(JmsDispatchDesc, code_count));
+static_assert(kDispOff >= -2048 && kDispOff <= 2047, "RV64 service_dispatch");
+static_assert(kDispatchOff >= -2048 && kDispatchOff <= 2047, "RV64 dispatch desc");
+static_assert(kFlatOff >= -2048 && kFlatOff <= 2047, "RV64 flat");
+static_assert(kOwnerCntOff >= -2048 && kOwnerCntOff <= 2047, "RV64 owner_count");
+static_assert(kCodeAddrsOff >= -2048 && kCodeAddrsOff <= 2047, "RV64 code_addrs");
+static_assert(kCodeCntOff >= -2048 && kCodeCntOff <= 2047, "RV64 code_count");
+
+// Input: a0 = JmsDispatchDesc*, t1 = non-negative impl.
+// Depth guard, frame switch and jalr ra mirror rv_inline_call exactly.
+void rv_dispatch_indirect(Code& e, uint32_t stride, uint8_t d,
+                          std::vector<size_t>& fails) {
+    e.emit(rv64::ld(RV_T2, RV_A0, kCodeAddrsOff));   // t2 = code_addrs
+    const size_t no_addrs = e.here();
+    e.emit(rv64::beq(RV_T2, RV_ZERO, 0));
+    fails.push_back(no_addrs);
+    e.emit(rv64::lw(RV_T3, RV_A0, kCodeCntOff));     // t3 = code_count
+    const size_t bad_impl = e.here();
+    e.emit(rv64::bgeu(RV_T1, RV_T3, 0));             // impl >= code_count
+    fails.push_back(bad_impl);
+    e.emit(rv64::slli(RV_T4, RV_T1, 3));
+    e.emit(rv64::add(RV_T4, RV_T2, RV_T4));
+    e.emit(rv64::ld(RV_T4, RV_T4, 0));               // t4 = target entry
+    const size_t null_addr = e.here();
+    e.emit(rv64::beq(RV_T4, RV_ZERO, 0));
+    fails.push_back(null_addr);
+    e.emit(rv64::ld(RV_T3, RV_S0, kFrameLimitOff));  // t3 = frame_limit
+    const size_t depth = e.here();
+    e.emit(rv64::bgt(RV_S1, RV_T3, 0));              // s1 > frame_limit
+    fails.push_back(depth);
+    e.emit(rv64::addi(RV_S1, RV_S1, static_cast<int32_t>(stride)));
+    e.emit(rv64::jalr(RV_RA, RV_T4, 0));             // a0 = callee result
+    e.emit(rv64::addi(RV_S1, RV_S1, -static_cast<int32_t>(stride)));
+    e.emit(rv64::sd(RV_A0, RV_S0, static_cast<int32_t>(slot_off(d))));
+}
+
+void rv_inline_dispatch(Code& e, uint32_t stride, uint32_t owner,
+                        uint32_t di, uint8_t d, uint32_t func_index,
+                        uint32_t pc, std::vector<size_t>& error_fixups) {
+    const int64_t flat_disp =
+        (static_cast<int64_t>(owner) * JMS_DISPATCH_DI_LIMIT + di) * 4;
+    std::vector<size_t> cold;
+    // ---- hot path: desc->flat[owner*256 + di] ----------------------------
+    e.emit(rv64::ld(RV_A0, RV_S0, kDispatchOff));    // a0 = desc
+    const size_t j_fallback = e.here();
+    e.emit(rv64::beq(RV_A0, RV_ZERO, 0));            // desc == 0 -> service_step
+    e.emit(rv64::lw(RV_T0, RV_A0, kOwnerCntOff));    // t0 = owner_count
+    rv_mov_imm(e, RV_T1, static_cast<int64_t>(owner));
+    const size_t j_cold1 = e.here();
+    e.emit(rv64::bgeu(RV_T1, RV_T0, 0));             // owner >= owner_count
+    cold.push_back(j_cold1);
+    e.emit(rv64::ld(RV_T4, RV_A0, kFlatOff));        // t4 = flat
+    const size_t j_cold2 = e.here();
+    e.emit(rv64::beq(RV_T4, RV_ZERO, 0));
+    cold.push_back(j_cold2);
+    rv_mov_imm(e, RV_T3, flat_disp);                 // clobbers t2, not t4
+    e.emit(rv64::add(RV_T4, RV_T4, RV_T3));
+    e.emit(rv64::lw(RV_T1, RV_T4, 0));               // sign-extended impl
+    const size_t j_cold3 = e.here();
+    e.emit(rv64::blt(RV_T1, RV_ZERO, 0));            // impl < 0 (missing tag)
+    cold.push_back(j_cold3);
+    const size_t j_have1 = e.here();
+    e.emit(rv64::jal(RV_ZERO, 0));
+
+    // ---- cold resolver: service_dispatch(self, owner, di) -> impl --------
+    const size_t cold_at = e.here();
+    e.emit(rv64::ld(RV_A0, RV_S0, kSelfOff));        // a0 = self
+    e.emit(rv64::ld(RV_T3, RV_S0, kDispOff));        // t3 = service_dispatch
+    const size_t j_no_resolver = e.here();
+    e.emit(rv64::beq(RV_T3, RV_ZERO, 0));
+    error_fixups.push_back(j_no_resolver);
+    rv_mov_imm(e, RV_A1, static_cast<int64_t>(owner));
+    rv_mov_imm(e, RV_A2, static_cast<int64_t>(di));
+    e.emit(rv64::jalr(RV_RA, RV_T3, 0));             // returns impl or -1
+    const size_t j_err = e.here();
+    e.emit(rv64::blt(RV_A0, RV_ZERO, 0));            // impl < 0 -> EK_CHANGE
+    error_fixups.push_back(j_err);
+    e.emit(rv64::addi(RV_T1, RV_A0, 0));             // t1 = impl >= 0
+    e.emit(rv64::ld(RV_A0, RV_S0, kDispatchOff));    // a0 = desc
+    const size_t j_no_desc = e.here();
+    e.emit(rv64::beq(RV_A0, RV_ZERO, 0));
+    error_fixups.push_back(j_no_desc);
+
+    // ---- depth guard + frame switch + indirect call ----------------------
+    const size_t have_addr = e.here();
+    rv_dispatch_indirect(e, stride, d, error_fixups);
+    const size_t j_after = e.here();
+    e.emit(rv64::jal(RV_ZERO, 0));
+
+    // ---- service_step fallback (desc unavailable) -----------------------
+    const size_t fallback_step = e.here();
+    error_fixups.push_back(rv_service_call(
+        e, func_index, static_cast<uint32_t>(pc)));
+    const size_t done = e.here();
+
+    for (size_t at : cold) e.patch_b(at, cold_at);
+    e.patch_b(j_fallback, fallback_step);
+    e.patch_j(j_have1, have_addr);
+    e.patch_j(j_after, done);
+}
+
 bool rv_supports_opcode(uint8_t op) {
     switch (op) {
         case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
@@ -616,6 +734,19 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
                                 static_cast<int32_t>(slot_off(d))));
                 break;
             }
+            case IR_DISPATCH: {
+                if (!std::getenv("JMS_NO_INLINE_DISPATCH")) {
+                    rv_inline_dispatch(e, frame_stride(m),
+                                       static_cast<uint32_t>(in.imm),
+                                       static_cast<uint32_t>(in.src1), d,
+                                       func_index, static_cast<uint32_t>(pc),
+                                       error_fixups);
+                    break;
+                }
+                error_fixups.push_back(rv_service_call(
+                    e, func_index, static_cast<uint32_t>(pc)));
+                break;
+            }
             case IR_RET:
                 rv_load_slot(e, s1, RV_A0);
                 e.emit(rv64::sd(RV_A0, RV_S0, kResultOff));
@@ -678,10 +809,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT;
     std::memcpy(info.platform_id, "RV64", 4);
     std::memcpy(info.platform_fp, riscv_desc().platform_fp.data(), 16);
-    info.translator_rev = 5;
+    info.translator_rev = 6;
     info.name = "riscv64/LP64D";
     info.subset_name = "RV64I/M deterministic subset";
-    info.revision = "r5";
+    info.revision = "r6";
     return info;
 }
 const JmsBackendInfo kInfo = make_info();
@@ -776,9 +907,13 @@ int64_t execute_program(const JmsNativeCode* const* fns, uint32_t count,
                 code[at + b] = static_cast<uint8_t>((u >> (8 * b)) & 0xFF);
         }
     }
+    JmsContext* jctx = static_cast<JmsContext*>(ctx);
+    const JmsDispatchDesc* dd = jctx->load_desc.dispatch;
     return backend_support::execute_rwx(code.data(), code.size(),
                                         offsets[entry_index], ctx, frame_base,
-                                        g_host);
+                                        g_host, offsets.data(), count,
+                                        dd ? const_cast<void**>(dd->code_addrs)
+                                           : nullptr);
 }
 int selftest() {
     return rv64::addi(1, 2, 3) == 0x00310093u &&

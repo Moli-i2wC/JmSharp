@@ -439,10 +439,54 @@
 - 复核：Linux x64 SysV / Linux ARM64 / Windows MSVC 三项 CI 均 success；
   本地 95 examples + 117 guards passed；完整失败诊断可见公开 check 注解。
 
+## 跨平台内联 IR_DISPATCH：flat resolved table + 三后端热路径（2026-12-26，x86 r40 / ARM64 r41 / RISC-V r6）
+- 运行时 ABI（`jer/native.h`、`jer/runtime.h`、`jer/runtime.cpp`、
+  `jer/backends/rwx.h`/`rwx.cpp`）：
+  - `NativeContext` 新增 `service_dispatch`（offset 48），`LoadDesc` 新增
+    `dispatch`（绝对 120 / 0x78）；`regs`=128、`frame_limit`=104、
+    `stack_base`=112、`blocks_base`=64；`jms_context_layout_tag()` 同步更新。
+  - `JmsDispatchDesc`：`flat[owner * JMS_DISPATCH_DI_LIMIT + di]`
+    （`JMS_DISPATCH_DI_LIMIT=256`，`di` 是 uint8_t 操作数）、`owner_count`、
+    `code_addrs[impl]`、`code_count`。
+  - `ChangeTable::resolve_impl` 统一显式槽、extension chain 与 `@Lchange`/
+    `$none` 默认实现；`rebuild_dispatch_flat` / `refresh_dispatch_slot` 在
+    `$load/$unload` 与扩展注册/卸载时维护 flat 表；`fill_dispatch_desc`
+    把实时表暴露给 native。`ServiceHost::dispatch` 返回 impl 或 -1，保留
+    精确 `EK_CHANGE` 文本（`change tag not found: owner=... di=...`）。
+  - `execute_rwx` 在 RW->RX 切换后填充
+    `code_addrs[i] = mem + func_offsets[i]`，x86/ARM64/RISC-V 的
+    `execute_program` 均传入函数偏移表。
+- 三个后端：
+  - x86（`backend_x64.cpp`，r39→r40）：`emit_inline_dispatch` 在
+    `x64_translate_gpr` 内联；热路径读 flat 表 + 间接 `call r11`；冷路径
+    `service_dispatch` + 双 caller-save 保存/恢复区 + 深度守卫；
+    `x64_translate_frame` 仍走 service。`JMS_NO_INLINE_DISPATCH=1` 与
+    `JMS_NO_CALL_STACK=1` 回退。
+  - ARM64（`backend_arm64.cpp`，r40→r41）：`a64_inline_dispatch` +
+    `a64_dispatch_indirect`，`ldr w1` + `cmp w1,#0` + `b.lt` + `blr x4`；
+    冷 resolver 仅在 impl<0 时报错，深度守卫与内联 CALL 一致。
+  - RISC-V（`backend_riscv.cpp`，r5→r6）：`rv_inline_dispatch` +
+    `rv_dispatch_indirect`，`lw`（符号扩展）+ `bltz` + `jalr ra, t4, 0`；
+    冷 resolver 用 `jalr ra` 保留返回地址；无符号上界比较与深度守卫。
+  - 三后端 `JMS_NO_INLINE_DISPATCH=1` 均回到 `service_step`，语义等价。
+- 回归与修复：
+  - `NativeContext` 布局变化后批量更新 `tests/bench/*_emu_check.py` 的
+    `kRegOff`、`CTX_LIMIT_OFF`、`LD_BLOCKS_BASE`、`stack_base` 与反汇编断言。
+  - 修复 `JMS_NO_INLINE_LOAD=1` 跳过 `load_desc.blocks_base` 导致内联 STORE
+    空指针解引用的既有 bug：heap descriptor 始终发布，开关仅影响发射器。
+  - 新增 `tests/bench/arm64_dispatch_emu_check.py` 与
+    `riscv64_dispatch_emu_check.py`（热路径零 service、冷 resolver、缺失 tag
+    error=2、深度守卫），接入 `run_inline_dispatch_check` 与两个 emu guard；
+    Linux x64 / Linux ARM64 / macOS ARM64 CI 同步更新；本地全量
+    95 examples + 127 guards passed。
+  - 调试中通过反汇编与 Unicorn 定位并修复：x86 ModRM/jcc32/REX/movsxd
+    与 caller-save 恢复、ARM64 热路径跳转目标与冷 resolver 负值判断、
+    RISC-V `bgeu` 操作数顺序。
+
 ## 状态
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
 布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
 RISC-V 阶段 11/12/13/14/15 最小发射器、内联 CALL、DIV/REM、移位、栈数组、
-堆 LOAD/STORE 与 TABLE_ADD/TABLE_JUMP 已闭环；`IR_DISPATCH` 内联仍是后续
-大工程。
+堆 LOAD/STORE 与 TABLE_ADD/TABLE_JUMP 已闭环；x86 r40 / ARM64 r41 /
+RISC-V r6 的跨平台内联 `IR_DISPATCH` 亦已闭环。

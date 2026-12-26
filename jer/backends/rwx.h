@@ -23,7 +23,10 @@ bool service_opcode(uint8_t op);
 // RW -> RX one-way code page (W^X), icache flush, call, unmap. Never lets a
 // C++ exception escape: failures are reported through host->error.
 int64_t execute_rwx(const uint8_t* code, size_t size, size_t entry_offset,
-                    void* ctx, void* frame_base, const JmsBackendHost* host);
+                    void* ctx, void* frame_base, const JmsBackendHost* host,
+                    const uint32_t* func_offsets = nullptr,
+                    uint32_t func_count = 0,
+                    void** code_addrs = nullptr);
 
 // Shared error translation for ctx->error (step limit / service stub).
 int64_t runtime_result(JmsContext* ctx);

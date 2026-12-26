@@ -255,6 +255,141 @@ bool a64_inline_heap_store(a64::Code& e, const IRInst& in,
     return true;
 }
 
+// ---- Inline IR_DISPATCH (phase 11) ---------------------------------------
+// JmsDispatchDesc::flat[owner * JMS_DISPATCH_DI_LIMIT + di] holds the fully
+// resolved impl (explicit slot, extension chain, or @Lchange default; <0 =
+// missing). code_addrs[impl] is the absolute entry published by execute_rwx.
+// Hot path is a flat-table load + BLR to the target function; cold path calls
+// service_dispatch to preserve exact EK_CHANGE error text and immediate
+// $load/$unload visibility. Scratch: x0=desc/self, w1=owner_count/impl,
+// x2=flat/code_addrs, x3=limit/stride, x4=target entry.
+constexpr int32_t a64DispOff =
+    static_cast<int32_t>(offsetof(NativeContext, service_dispatch));
+constexpr int32_t a64LimitOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc.frame_limit));
+constexpr int32_t a64DispatchOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc.dispatch));
+constexpr int32_t a64FlatOff =
+    static_cast<int32_t>(offsetof(JmsDispatchDesc, flat));
+constexpr int32_t a64OwnerCntOff =
+    static_cast<int32_t>(offsetof(JmsDispatchDesc, owner_count));
+constexpr int32_t a64CodeAddrsOff =
+    static_cast<int32_t>(offsetof(JmsDispatchDesc, code_addrs));
+constexpr int32_t a64CodeCntOff =
+    static_cast<int32_t>(offsetof(JmsDispatchDesc, code_count));
+static_assert(a64SelfOff >= 0 && a64SelfOff <= 32760 && a64SelfOff % 8 == 0, "A64 self offset");
+static_assert(a64DispOff >= 0 && a64DispOff <= 32760 && a64DispOff % 8 == 0, "A64 dispatch fn offset");
+static_assert(a64LimitOff >= 0 && a64LimitOff <= 32760 && a64LimitOff % 8 == 0, "A64 limit offset");
+static_assert(a64DispatchOff >= 0 && a64DispatchOff <= 32760 && a64DispatchOff % 8 == 0, "A64 desc offset");
+static_assert(a64FlatOff >= 0 && a64FlatOff <= 32760 && a64FlatOff % 8 == 0, "A64 flat offset");
+static_assert(a64OwnerCntOff >= 0 && a64OwnerCntOff <= 4095 && a64OwnerCntOff % 4 == 0, "A64 owner_count offset");
+static_assert(a64CodeAddrsOff >= 0 && a64CodeAddrsOff <= 32760 && a64CodeAddrsOff % 8 == 0, "A64 code_addrs offset");
+static_assert(a64CodeCntOff >= 0 && a64CodeCntOff <= 4095 && a64CodeCntOff % 4 == 0, "A64 code_count offset");
+
+// Input: x0 = JmsDispatchDesc*, w1 = non-negative impl.
+// Depth guard, frame switch and BLR mirror a64_inline_call exactly. On return
+// x0 holds the callee's result, written into slot `d`.
+void a64_dispatch_indirect(a64::Code& e, uint32_t stride, uint8_t d,
+                           std::vector<size_t>& fails) {
+    e.emit(a64::ldr_u(2, 0, a64CodeAddrsOff));        // x2 = code_addrs
+    const size_t no_addrs = e.here();
+    e.emit(a64::cbz(2, 0));                           // b.eq err
+    fails.push_back(no_addrs);
+    e.emit(a64::ldr_u(3, 0, a64CodeCntOff, false));   // w3 = code_count
+    e.emit(a64::cmp_reg_w(3, 1));                     // cmp w3, w1
+    const size_t bad_impl = e.here();
+    e.emit(a64::b_cond(9, 0));                        // b.ls err
+    fails.push_back(bad_impl);
+    e.emit(a64::addshift(4, 2, 1, 3));                // x4 = code_addrs + impl*8
+    e.emit(a64::ldr_u(4, 4, 0));                      // x4 = target entry
+    const size_t null_addr = e.here();
+    e.emit(a64::cbz(4, 0));                           // b.eq err
+    fails.push_back(null_addr);
+    e.emit(a64::ldr_u(3, A64_CTX, a64LimitOff));      // x3 = frame_limit
+    e.emit(a64::cmp_reg(A64_FRAME, 3));               // cmp x20, x3
+    const size_t depth = e.here();
+    e.emit(a64::b_cond(12, 0));                       // b.gt err
+    fails.push_back(depth);
+    e.emit(a64::addi(A64_FRAME, A64_FRAME, stride));  // x20 += stride
+    e.emit(a64::blr(4));                              // x0 = callee result
+    e.emit(a64::subi(A64_FRAME, A64_FRAME, stride));  // x20 -= stride
+    a64_store_slot(e, d);                             // dst slot = x0
+}
+
+void a64_inline_dispatch(a64::Code& e, uint32_t stride, uint32_t owner,
+                         uint32_t di, uint8_t d, uint32_t func_index,
+                         uint32_t pc, std::vector<size_t>& error_fixups) {
+    const uint64_t flat_disp =
+        (static_cast<uint64_t>(owner) * JMS_DISPATCH_DI_LIMIT + di) * sizeof(int32_t);
+    std::vector<size_t> cold;
+    // ---- hot path: desc->flat[owner*256 + di] ----------------------------
+    e.emit(a64::ldr_u(0, A64_CTX, a64DispatchOff));   // x0 = desc
+    const size_t j_fallback = e.here();
+    e.emit(a64::cbz(0, 0));                           // cbz x0, service_step
+    e.emit(a64::ldr_u(1, 0, a64OwnerCntOff, false));  // w1 = owner_count
+    if (owner <= 4095)
+        e.emit(a64::cmpi(1, static_cast<uint16_t>(owner), false));
+    else {
+        a64_mov64(e, 2, owner);
+        e.emit(a64::cmp_reg_w(1, 2));
+    }
+    const size_t j_cold1 = e.here();
+    e.emit(a64::b_cond(9, 0));                        // b.ls cold
+    cold.push_back(j_cold1);
+    e.emit(a64::ldr_u(2, 0, a64FlatOff));             // x2 = flat
+    const size_t j_cold2 = e.here();
+    e.emit(a64::cbz(2, 0));                           // cbz x2, cold
+    cold.push_back(j_cold2);
+    if (flat_disp <= 16380 && (flat_disp % 4) == 0) {
+        e.emit(a64::ldr_u(1, 2, static_cast<uint32_t>(flat_disp), false));
+    } else {
+        a64_mov64(e, 3, flat_disp);
+        e.emit(a64::addreg(2, 2, 3));
+        e.emit(a64::ldr_u(1, 2, 0, false));
+    }
+    const size_t j_cold3 = e.here();
+    e.emit(a64::cmpi(1, 0, false));                   // cmp w1, #0
+    const size_t j_cold4 = e.here();
+    e.emit(a64::b_cond(11, 0));                       // b.lt cold (missing tag)
+    cold.push_back(j_cold4);
+    const size_t j_have1 = e.branch(&a64::b_imm);
+
+    // ---- cold resolver: service_dispatch(self, owner, di) -> impl --------
+    const size_t cold_at = e.here();
+    e.emit(a64::ldr_u(0, A64_CTX, a64SelfOff));       // x0 = self
+    e.emit(a64::ldr_u(3, A64_CTX, a64DispOff));       // x3 = service_dispatch
+    const size_t j_no_resolver = e.here();
+    e.emit(a64::cbz(3, 0));                           // cbz x3, err
+    error_fixups.push_back(j_no_resolver);
+    a64_mov64(e, 1, owner);                           // w1 = owner
+    a64_mov64(e, 2, di);                              // w2 = di
+    e.emit(a64::blr(3));                              // call resolver
+    e.emit(a64::cmpi(0, 0, false));                   // cmp w0, #0
+    const size_t j_err = e.here();
+    e.emit(a64::b_cond(11, 0));                       // b.lt err (impl < 0)
+    error_fixups.push_back(j_err);
+    e.emit(a64::addreg(1, 31, 0, false));             // w1 = w0 (impl >= 0)
+    e.emit(a64::ldr_u(0, A64_CTX, a64DispatchOff));   // x0 = desc
+    const size_t j_no_desc = e.here();
+    e.emit(a64::cbz(0, 0));                           // cbz x0, err
+    error_fixups.push_back(j_no_desc);
+
+    // ---- depth guard + frame switch + indirect call ----------------------
+    const size_t have_addr = e.here();
+    a64_dispatch_indirect(e, stride, d, error_fixups);
+    const size_t j_after = e.branch(&a64::b_imm);
+
+    // ---- service_step fallback (desc unavailable) -----------------------
+    const size_t fallback_step = e.here();
+    error_fixups.push_back(a64_service_call(e, func_index, pc));
+    const size_t done = e.here();
+
+    for (size_t at : cold) e.patch_cbz(at, cold_at);
+    e.patch_cbz(j_fallback, fallback_step);
+    e.patch_branch(j_have1, have_addr, a64::B_IMM);
+    e.patch_branch(j_after, done, a64::B_IMM);
+}
+
 } // namespace
 
 std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
@@ -266,8 +401,8 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
     // Phase 4 added local control flow; phase 5 adds inline BL CALL and frame
     // SPILL/RELOAD; phase 6 adds SDIV/MSUB/bitops; phase 7 adds code-page
     // literal pools for TABLE_ADD / TABLE_JUMP; phase 8 adds inline stack
-    // arrays and SHL/SHR; phase 9 adds inline heap LOAD/STORE. DISPATCH still
-    // uses service.
+    // arrays and SHL/SHR; phase 9 adds inline heap LOAD/STORE; phase 11 adds
+    // inline IR_DISPATCH via the runtime flat resolved table + BLR.
     auto inline_op = [](uint8_t op) {
         switch (op) {
             case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
@@ -458,6 +593,17 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                 // x0 still holds the callee's return value across the
                 // epilogue (ldp restores x19/x20/x29/x30, never x0).
                 a64_store_slot(e, d);
+                break;
+            }
+            case IR_DISPATCH: {
+                if (!std::getenv("JMS_NO_INLINE_DISPATCH")) {
+                    a64_inline_dispatch(e, frame_stride(m),
+                                        static_cast<uint32_t>(in.imm),
+                                        static_cast<uint32_t>(in.src1), d,
+                                        func_index, pc, error_fixups);
+                    break;
+                }
+                error_fixups.push_back(a64_service_call(e, func_index, pc));
                 break;
             }
             case IR_SPILL: case IR_RELOAD: {
@@ -741,10 +887,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT | JBF_AARCH64;
     std::memcpy(info.platform_id, "A64_", 4);
     std::memcpy(info.platform_fp, arm64_desc().platform_fp.data(), 16);
-    info.translator_rev = 40;
+    info.translator_rev = 41;
     info.name = "arm64/AAPCS64";
     info.subset_name = "AArch64 deterministic subset";
-    info.revision = "r40";
+    info.revision = "r41";
     return info;
 }
 
@@ -851,9 +997,13 @@ int64_t execute_program(const JmsNativeCode* const* funcs, uint32_t count,
                 code[at + b] = static_cast<uint8_t>((u >> (8 * b)) & 0xFF);
         }
     }
+    JmsContext* jctx = static_cast<JmsContext*>(ctx);
+    const JmsDispatchDesc* dd = jctx->load_desc.dispatch;
     return backend_support::execute_rwx(code.data(), code.size(),
                                         offsets[entry_index], ctx, frame_base,
-                                        g_host);
+                                        g_host, offsets.data(), count,
+                                        dd ? const_cast<void**>(dd->code_addrs)
+                                           : nullptr);
 }
 
 bool a64_encoder_selftest() {

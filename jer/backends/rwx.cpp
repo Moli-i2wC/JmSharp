@@ -81,7 +81,9 @@ int64_t runtime_result(JmsContext* ctx) {
 }
 
 int64_t execute_rwx(const uint8_t* code, size_t size, size_t entry_offset,
-                    void* ctx, void* frame_base, const JmsBackendHost* host) {
+                    void* ctx, void* frame_base, const JmsBackendHost* host,
+                    const uint32_t* func_offsets, uint32_t func_count,
+                    void** code_addrs) {
     if (!ctx || !code || size == 0 || entry_offset >= size) return 0;
     try {
 #ifdef _WIN32
@@ -114,6 +116,12 @@ int64_t execute_rwx(const uint8_t* code, size_t size, size_t entry_offset,
                                 static_cast<char*>(mem) + size);
 #endif
 #endif
+        // 3.3 inline IR_DISPATCH: publish the absolute entry address of every
+        // function in the linked code page before entering native code.
+        if (func_offsets && code_addrs) {
+            for (uint32_t i = 0; i < func_count; ++i)
+                code_addrs[i] = static_cast<uint8_t*>(mem) + func_offsets[i];
+        }
         using EntryFn = int64_t (*)(JmsContext*, void*);
         EntryFn entry = reinterpret_cast<EntryFn>(
             static_cast<uint8_t*>(mem) + entry_offset);

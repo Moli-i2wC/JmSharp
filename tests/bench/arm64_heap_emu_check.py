@@ -60,9 +60,9 @@ if not any(i.mnemonic == "ldrb" and "[x2, #9]" in i.op_str for i in insns):
     print(json.dumps({"suite": "arm64-heap-emu",
                       "error": "missing FLASH-state guard ldrb w?, [x2, #9]"}))
     sys.exit(1)
-if not any(i.mnemonic == "ldr" and "[x19, #0x38]" in i.op_str for i in insns):
+if not any(i.mnemonic == "ldr" and "[x19, #0x40]" in i.op_str for i in insns):
     print(json.dumps({"suite": "arm64-heap-emu",
-                      "error": "missing blocks_base load [x19, #0x38]"}))
+                      "error": "missing blocks_base load [x19, #0x40]"}))
     sys.exit(1)
 
 dump = subprocess.run([binary, "dump", image], capture_output=True, text=True)
@@ -78,7 +78,7 @@ heap_pcs = {i["pc"] for i in ir if i["op"] in ("LOAD", "STORE")}
 # Layout (x86-64 MinGW / Itanium ABI from build/_probe.exe, same POD layout
 # under Linux GCC): ctx.load_desc.blocks_base @56, result @8, error @16,
 # regs @112; Block { data@0, state@9 (byte), size@32 (u32), stride 56 }.
-LD_BLOCKS_BASE = 56
+LD_BLOCKS_BASE = 64
 CTX_RESULT, CTX_ERROR, CTX_REGS = 8, 16, 112
 B_DATA, B_STATE, B_SIZE, B_STRIDE = 0, 9, 32, 56
 PAGE = 0x10000
@@ -92,7 +92,7 @@ for addr in (BASE, STACK, ARENA, DATA, FRAME):
 mu.mem_write(BASE, code)
 mu.mem_write(CTX, bytes(240))
 mu.mem_write(CTX + LD_BLOCKS_BASE, struct.pack("<Q", ARENA))
-mu.mem_write(CTX + 104, struct.pack("<Q", FRAME))  # stack_base (unused here)
+mu.mem_write(CTX + 112, struct.pack("<Q", FRAME))  # stack_base (unused here)
 
 NBLOCKS = 4
 for k in range(NBLOCKS):

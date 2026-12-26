@@ -105,7 +105,7 @@ if any(ins.mnemonic == "jalr" and "ra" in ins.op_str
     sys.exit(1)
 
 # NativeContext offsets: frame_limit=96, error=16, result=8, regs=112
-CTX_LIMIT_OFF = 96
+CTX_LIMIT_OFF = 104
 CTX_ERROR_OFF = 16
 CTX_RESULT_OFF = 8
 stride = max(max(spills), 1) * 8

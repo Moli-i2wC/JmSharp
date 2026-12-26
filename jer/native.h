@@ -42,10 +42,24 @@ struct NativeServices {
 // 3.3 inline CALL: maximum recursion depth (one frame layer per CALL).
 constexpr uint32_t MAX_FRAME_DEPTH = 64;
 
+// 3.3 inline IR_DISPATCH: runtime-owned POD view of the frozen 4.6 slot page.
+// `flat[owner * JMS_DISPATCH_DI_LIMIT + di]` resolves the full ChangeTable
+// semantics (writable slot -> extension chain -> default impl, -1 on error)
+// and is updated in place by $load/$unload so emitted code sees mutations with
+// no invalidation. `code_addrs[impl]` is filled by execute_program with the
+// absolute entry address of every function in the linked code page.
+constexpr uint32_t JMS_DISPATCH_DI_LIMIT = 256;  // di is a uint8_t IR operand
+struct JmsDispatchDesc {
+    const int32_t*     flat = nullptr;      // [owner_count * 256]
+    uint32_t           owner_count = 0;
+    const void* const* code_addrs = nullptr; // [code_count] by function index
+    uint32_t           code_count = 0;
+};
+
 // 3.5 JmsContext (whitepaper 3.5 / 10.3). Offsets are part of the emitted
 // machine-code contract:
 //   0 slots | 8 result | 16 error | 20 steps | 24 max_steps | 28 frame_depth
-//   32 service_self | 40 service_step | 48 last_error
+//   32 service_self | 40 service_step | 48 service_dispatch | 56 last_error
 struct NativeContext {
     int64_t* slots = nullptr;    // == regs; kept for the service-stub signature
     int64_t  result = 0;
@@ -55,6 +69,9 @@ struct NativeContext {
     uint32_t frame_depth = 0;    // 3.3 inline CALL: per-frame slot layer index
     void*    service_self = nullptr;
     int32_t  (*service_step)(void*, uint32_t, uint32_t, int64_t*) = nullptr;
+    // Returns the impl function index (>= 0), or -1 on error with last_error()
+    // describing it. Never throws across the machine-code boundary.
+    int32_t  (*service_dispatch)(void*, uint32_t, uint32_t) = nullptr;
     const char* (*last_error)(void*) = nullptr;
 
     // ---- Inline memory access descriptor (NEW) ---------------------------
@@ -82,6 +99,9 @@ struct NativeContext {
         // read this base once and index by the byte offset. Set up by the
         // runtime before execute; nullptr disables the fast path.
         int64_t* stack_base = nullptr;
+        // 3.3 inline DISPATCH: non-null enables the direct slot-page lookup;
+        // null falls back to the interpreter service_step for IR_DISPATCH.
+        JmsDispatchDesc* dispatch = nullptr;
     } load_desc;
 
     // The register file lives INLINE, after the fields above, so the emitter
@@ -107,6 +127,7 @@ constexpr uint64_t jms_context_layout_tag() {
     h = jms_layout_mix(h, offsetof(NativeContext, frame_depth));
     h = jms_layout_mix(h, offsetof(NativeContext, service_self));
     h = jms_layout_mix(h, offsetof(NativeContext, service_step));
+    h = jms_layout_mix(h, offsetof(NativeContext, service_dispatch));
     h = jms_layout_mix(h, offsetof(NativeContext, last_error));
     h = jms_layout_mix(h, offsetof(NativeContext, load_desc));
     h = jms_layout_mix(h, offsetof(LD, blocks_base));
@@ -120,6 +141,13 @@ constexpr uint64_t jms_context_layout_tag() {
     h = jms_layout_mix(h, offsetof(LD, dyn_offset));
     h = jms_layout_mix(h, offsetof(LD, frame_limit));
     h = jms_layout_mix(h, offsetof(LD, stack_base));
+    h = jms_layout_mix(h, offsetof(LD, dispatch));
+    h = jms_layout_mix(h, sizeof(JmsDispatchDesc));
+    h = jms_layout_mix(h, offsetof(JmsDispatchDesc, flat));
+    h = jms_layout_mix(h, offsetof(JmsDispatchDesc, owner_count));
+    h = jms_layout_mix(h, offsetof(JmsDispatchDesc, code_addrs));
+    h = jms_layout_mix(h, offsetof(JmsDispatchDesc, code_count));
+    h = jms_layout_mix(h, JMS_DISPATCH_DI_LIMIT);
     h = jms_layout_mix(h, MAX_FRAME_DEPTH);
     return h;
 }

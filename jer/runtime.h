@@ -324,6 +324,7 @@ public:
     void     unregister_ext(uint32_t owner, uint32_t di);
     size_t   main_size(uint32_t owner) const;   // invariant across runtime
     size_t   ext_count(uint32_t owner) const;
+    void     fill_dispatch_desc(JmsDispatchDesc& out) const;
     size_t   runtime_slot_count() const { return runtime_slot_count_; }
     bool     frozen() const { return frozen_; }
 private:
@@ -341,7 +342,11 @@ private:
         std::vector<ExtEntry> ext;
         int32_t default_impl = -1;
     };
+    int32_t resolve_impl(uint32_t owner, uint32_t di) const;
+    void    rebuild_dispatch_flat() const;
+    void    refresh_dispatch_slot(uint32_t owner, uint32_t di) const;
     std::vector<Owner> owners_;         // fixed size, never resized after load
+    mutable std::vector<int32_t> dispatch_flat_;  // native view, kept in sync
     size_t runtime_slot_count_ = 0;
     bool   frozen_ = false;
 };

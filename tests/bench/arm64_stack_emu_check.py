@@ -44,9 +44,9 @@ code = bytes.fromhex(code_hex)
 md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
 md.skipdata = True
 insns = list(md.disasm(code, 0))
-if not any(i.mnemonic == "ldr" and "[x19, #0x68]" in i.op_str for i in insns):
+if not any(i.mnemonic == "ldr" and "[x19, #0x70]" in i.op_str for i in insns):
     print(json.dumps({"suite": "arm64-stack-emu",
-                      "error": "missing stack_base load [x19, #0x68]"}))
+                      "error": "missing stack_base load [x19, #0x70]"}))
     sys.exit(1)
 
 # Parse IR so the service hook can simulate POOL_ALLOC and prove that no
@@ -67,7 +67,7 @@ mu.mem_write(BASE, code)
 mu.mem_write(CTX, bytes(1024))
 mu.mem_write(FRAME, bytes(4096))
 mu.mem_write(ARRAY, bytes(256))
-mu.mem_write(CTX + 104, struct.pack("<Q", ARRAY))   # load_desc.stack_base
+mu.mem_write(CTX + 112, struct.pack("<Q", ARRAY))   # load_desc.stack_base
 mu.reg_write(UC_ARM64_REG_X0, CTX)
 mu.reg_write(UC_ARM64_REG_X1, FRAME)
 mu.reg_write(UC_ARM64_REG_SP, STACK + 0x8000)

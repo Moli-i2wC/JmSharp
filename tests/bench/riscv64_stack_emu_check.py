@@ -49,9 +49,9 @@ for group in (("ld",), ("sd",), ("slli", "sll")):
                           "error": "missing any of " + "/".join(group),
                           "mnemonics": sorted(set(mnemonics))}))
         sys.exit(1)
-if not any(i.mnemonic == "ld" and "0x68(s0)" in i.op_str for i in insns):
+if not any(i.mnemonic == "ld" and "0x70(s0)" in i.op_str for i in insns):
     print(json.dumps({"suite": "riscv64-stack-emu",
-                      "error": "missing stack_base load [s0, #0x68]"}))
+                      "error": "missing stack_base load [s0, #0x70]"}))
     sys.exit(1)
 
 dump = subprocess.run([binary, "dump", image], capture_output=True, text=True)
@@ -73,7 +73,7 @@ mu.mem_write(FRAME, bytes(4096))
 mu.mem_write(ARRAY, bytes(256))
 mu.mem_write(CTX + 32, struct.pack("<Q", SELF_VAL))
 mu.mem_write(CTX + 40, struct.pack("<Q", STEP_VAL))
-mu.mem_write(CTX + 104, struct.pack("<Q", ARRAY))   # load_desc.stack_base
+mu.mem_write(CTX + 112, struct.pack("<Q", ARRAY))   # load_desc.stack_base
 mu.reg_write(UC_RISCV_REG_X10, CTX)          # a0 = ctx
 mu.reg_write(UC_RISCV_REG_X11, FRAME)        # a1 = frame_base
 mu.reg_write(UC_RISCV_REG_SP, STACK + 0x8000)

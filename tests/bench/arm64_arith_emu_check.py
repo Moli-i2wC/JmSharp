@@ -80,7 +80,7 @@ def slot_idx(r):
     return int(r[1:]) if r.startswith("r") else 0
 
 BASE, STACK, CTX, FRAME = 0x100000, 0x200000, 0x10FC00, 0x300000
-kRegOff = 112
+kRegOff = 128
 SELF_VAL, STEP_VAL = 0x12340000, 0x12345000
 mu = Uc(UC_ARCH_ARM64, UC_MODE_LITTLE_ENDIAN)
 mu.mem_map(BASE, 0x10000)

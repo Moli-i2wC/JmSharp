@@ -2728,6 +2728,91 @@ def run_riscv64_table_emu_check():
     return 1
 
 
+def run_inline_dispatch_check():
+    """P2 3.3: inline IR_DISPATCH through the runtime flat resolved table.
+
+    The hot path calls the target function directly (call r11 / BLR / jalr ra)
+    with zero service_step transitions, while the cold resolver preserves
+    extension-chain visibility, @Lchange defaults and the exact EK_CHANGE
+    error text. JMS_NO_INLINE_DISPATCH=1 must restore the interpreter step.
+    """
+    cases = (("lang_lchange", "result = 116"),
+             ("lang_change", "result = 11"),
+             ("lang_change_v2", "result = 110"),
+             ("lang_change_error", "result = 20110"))
+    for name, expect in cases:
+        img = BUILD / (name + ".msrt")
+        invoke(["build", str(EXAMPLES / (name + ".jms")), str(img)])
+        nat = invoke(["run", str(img), "--engine=native"]).stdout
+        tpl = invoke(["run", str(img), "--engine=template"]).stdout
+        if expect not in nat or expect not in tpl:
+            raise AssertionError("inline dispatch %s differs: %s / %s"
+                                 % (name, nat, tpl))
+    img = BUILD / "lang_lchange.msrt"
+    # IR_DISPATCH sits at pc 3 in lang_lchange: inline -> no pc3 service step.
+    stats = {"JMS_SVC_STATS": "1", "JMS_ARM64_EMITTER": "1"}
+    hot = invoke(["run", str(img), "--engine=native"], env=stats).stderr
+    cold = invoke(["run", str(img), "--engine=native"],
+                  env=dict(stats, JMS_NO_INLINE_DISPATCH="1")).stderr
+    if "[SVC_STATS]" in hot:
+        if "pc3=" in hot or "pc3=" not in cold:
+            raise AssertionError("inline dispatch service mismatch:\n%s\n%s"
+                                 % (hot[-300:], cold[-300:]))
+    for toggle in ({"JMS_NO_CALL_STACK": "1"},
+                   {"JMS_NO_INLINE_LOAD": "1"},
+                   {"JMS_NO_INLINE_STORE": "1"}):
+        out = invoke(["run", str(img), "--engine=native"],
+                     env=dict(stats, **toggle)).stdout
+        if "result = 116" not in out:
+            raise AssertionError("inline dispatch toggle %s failed: %s"
+                                 % (toggle, out[-300:]))
+    print("  %-24s OK  (zero service + $load/$unload + fallback)"
+          % "inline IR_DISPATCH")
+    return 1
+
+
+def run_arm64_dispatch_emu_check():
+    """P2: inline IR_DISPATCH hot/cold/error/depth paths in Unicorn."""
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "arm64 dispatch emu")
+        return 0
+    img = BUILD / "lang_change_v2.msrt"
+    invoke(["build", str(EXAMPLES / "lang_change_v2.jms"), str(img)])
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "bench" / "arm64_dispatch_emu_check.py"),
+         str(BIN), str(img), "42"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("arm64 dispatch emu check failed: %s\n%s"
+                             % (r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (hot/cold/error/depth, Unicorn)" % "arm64 dispatch emu")
+    return 1
+
+
+def run_riscv64_dispatch_emu_check():
+    """P2: inline IR_DISPATCH hot/cold/error/depth paths in Unicorn."""
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "riscv64 dispatch emu")
+        return 0
+    img = BUILD / "lang_change_v2.msrt"
+    invoke(["build", str(EXAMPLES / "lang_change_v2.jms"), str(img)])
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "bench" / "riscv64_dispatch_emu_check.py"),
+         str(BIN), str(img), "42"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("riscv64 dispatch emu check failed: %s\n%s"
+                             % (r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (hot/cold/error/depth, Unicorn)" % "riscv64 dispatch emu")
+    return 1
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -2963,6 +3048,9 @@ def main():
                + run_riscv64_stack_emu_check()
                + run_riscv64_heap_emu_check()
                + run_riscv64_table_emu_check()
+               + run_inline_dispatch_check()
+               + run_arm64_dispatch_emu_check()
+               + run_riscv64_dispatch_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

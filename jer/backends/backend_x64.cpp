@@ -508,6 +508,152 @@ void emit_inline_call(Emitter& e, uint32_t stride, uint32_t callee,
     // from r12 again. The error path throws before any caller resumes.
 }
 
+// 3.3 inline IR_DISPATCH: resolve the impl index from the runtime-maintained
+// flat slot view (no C++ call on the hot path), then perform the same frame
+// layer switch and indirect call as IR_CALL. Cold misses / errors call
+// service_dispatch so the exact ChangeTable error text is preserved; a null
+// descriptor (JMS_NO_INLINE_DISPATCH=1) falls back to the interpreter service.
+void emit_inline_dispatch(Emitter& e, const PlatformDesc& p, uint32_t stride,
+                          uint32_t owner, uint32_t di, uint8_t dst,
+                          uint32_t func_index, uint32_t pc,
+                          std::vector<size_t>& error_fixups,
+                          bool stack_save) {
+    constexpr int32_t kSelfOff   = static_cast<int32_t>(offsetof(NativeContext, service_self));
+    constexpr int32_t kDispOff   = static_cast<int32_t>(offsetof(NativeContext, service_dispatch));
+    constexpr int32_t kFrameLimitOff = static_cast<int32_t>(offsetof(NativeContext, load_desc.frame_limit));
+    constexpr int32_t kDispatchOff   = static_cast<int32_t>(offsetof(NativeContext, load_desc.dispatch));
+    constexpr int32_t kFlatOff       = static_cast<int32_t>(offsetof(JmsDispatchDesc, flat));
+    constexpr int32_t kOwnerCountOff = static_cast<int32_t>(offsetof(JmsDispatchDesc, owner_count));
+    constexpr int32_t kCodeAddrsOff  = static_cast<int32_t>(offsetof(JmsDispatchDesc, code_addrs));
+    constexpr int32_t kCodeCountOff  = static_cast<int32_t>(offsetof(JmsDispatchDesc, code_count));
+    const int32_t flat_disp = static_cast<int32_t>(
+        (owner * JMS_DISPATCH_DI_LIMIT + di) * sizeof(int32_t));
+
+    auto jcc32 = [&](uint8_t cc) {                // 0F 8x rel32
+        e.seq({0x0F, cc});
+        const size_t at = e.here();
+        e.i32(0);
+        return at;
+    };
+    auto jmp32 = [&]() {
+        e.b(0xE9);
+        const size_t at = e.here();
+        e.i32(0);
+        return at;
+    };
+    auto patch = [&](size_t at, size_t target) {
+        e.patch_rel32(at, static_cast<int32_t>(
+            static_cast<int64_t>(target) - static_cast<int64_t>(at + 4)));
+    };
+    auto mov_r10_ctx = [&](int32_t off) {          // mov r10, [r13+disp32]
+        e.seq({0x4D, 0x8B, 0x95}); e.i32(off);
+    };
+    auto cmp_r11_code_count = [&]() {              // cmp r11, [r10+code_count]
+        e.seq({0x4D, 0x3B, 0x9A}); e.i32(kCodeCountOff);
+    };
+    auto load_code_addr = [&]() {                  // r11 = code_addrs[r11]
+        e.seq({0x4D, 0x8B, 0x92}); e.i32(kCodeAddrsOff);
+        e.seq({0x4F, 0x8B, 0x1C, 0xDA});          // mov r11,[r10+r11*8]
+        e.seq({0x4D, 0x85, 0xDB});                // test r11,r11
+    };
+    auto restore = [&]() {
+        if (stack_save) emit_call_restore_stack(e, p, kVolatileSlotMask);
+        else emit_gpr_sync_in_mask(e, p, kVolatileSlotMask);
+    };
+
+    const int pushed = stack_save ? emit_call_save_stack(e, p, kVolatileSlotMask) : 0;
+    if (!stack_save) emit_gpr_sync_out_mask(e, p, kVolatileSlotMask);
+    const uint8_t pad_call = (pushed % 2 == 0) ? 8 : 0;
+    const uint8_t pad_cold = (pushed % 2 == 0) ? 0 : 8;
+
+    // ---- hot path: desc->flat[owner*256 + di] ----------------------------
+    mov_r10_ctx(kDispatchOff);
+    e.seq({0x4D, 0x85, 0xD2});                    // test r10,r10
+    const size_t j_fallback = jcc32(0x84);        // jz fallback_step
+    e.seq({0x41, 0x81, 0xBA}); e.i32(kOwnerCountOff);
+    e.i32(static_cast<int32_t>(owner));           // cmp [r10+owner_count], owner
+    const size_t j_cold1 = jcc32(0x83);           // jae cold
+    e.seq({0x4D, 0x8B, 0x9A}); e.i32(kFlatOff);   // mov r11,[r10+flat]
+    e.seq({0x4D, 0x63, 0x9B}); e.i32(flat_disp);  // movsxd r11,[r11+slot*4]
+    e.seq({0x4D, 0x85, 0xDB});                    // test r11,r11
+    const size_t j_cold2 = jcc32(0x88);           // js cold (missing tag)
+    cmp_r11_code_count();
+    const size_t j_cold3 = jcc32(0x83);           // jae cold
+    load_code_addr();
+    const size_t j_cold4 = jcc32(0x84);           // jz cold
+    const size_t j_have1 = jmp32();
+
+    // ---- cold resolver: service_dispatch(self, owner, di) -> impl --------
+    const size_t cold = e.here();
+    if (p.calling_convention == CC_SYSV) {
+        e.seq({0x49, 0x8B, 0xBD}); e.i32(kSelfOff); // mov rdi,[r13+self]
+        e.seq({0xBE}); e.i32(static_cast<int32_t>(owner));
+        e.seq({0xBA}); e.i32(static_cast<int32_t>(di));
+    } else {
+        e.seq({0x49, 0x8B, 0x8D}); e.i32(kSelfOff); // mov rcx,[r13+self]
+        e.seq({0xBA}); e.i32(static_cast<int32_t>(owner));
+        e.seq({0x41, 0xB8}); e.i32(static_cast<int32_t>(di));  // mov r8d,di
+    }
+    if (pad_cold) e.seq({0x48, 0x83, 0xEC, pad_cold});
+    e.seq({0x48, 0x83, 0xEC, 0x28});              // sub rsp,40 (shadow + align)
+    e.seq({0x41, 0xFF, 0x95}); e.i32(kDispOff);   // call [r13+service_dispatch]
+    e.seq({0x48, 0x83, 0xC4, 0x28});
+    if (pad_cold) e.seq({0x48, 0x83, 0xC4, pad_cold});
+    e.seq({0x85, 0xC0});                          // test eax,eax
+    const size_t j_err1 = jcc32(0x88);            // js dispatch_error
+    e.seq({0x4C, 0x63, 0xD8});                    // movsxd r11,eax
+    mov_r10_ctx(kDispatchOff);
+    cmp_r11_code_count();
+    const size_t j_err2 = jcc32(0x83);            // jae dispatch_error
+    load_code_addr();
+    const size_t j_err3 = jcc32(0x84);            // jz dispatch_error
+    const size_t j_have2 = jmp32();
+
+    // ---- depth guard + frame switch + indirect call ----------------------
+    const size_t have_addr = e.here();
+    e.seq({0x4D, 0x3B, 0xA5}); e.i32(kFrameLimitOff); // cmp r12,[r13+limit]
+    const size_t j_err4 = jcc32(0x8F);            // jg dispatch_error
+    // The cold resolver clobbers caller-save slot GPRs (including rax=impl),
+    // so restore the first save area BEFORE entering the callee, then push a
+    // fresh save area for the indirect call itself. r11 (code addr) survives.
+    restore();
+    if (stack_save) emit_call_save_stack(e, p, kVolatileSlotMask);
+    else emit_gpr_sync_out_mask(e, p, kVolatileSlotMask);
+    if (pad_call) e.seq({0x48, 0x83, 0xEC, pad_call});
+    e.seq({0x49, 0x81, 0xC4}); e.i32(static_cast<int32_t>(stride)); // add r12,stride
+    e.seq({0x41, 0xFF, 0xD3});                    // call r11
+    e.seq({0x49, 0x81, 0xEC}); e.i32(static_cast<int32_t>(stride)); // sub r12,stride
+    if (pad_call) e.seq({0x48, 0x83, 0xC4, pad_call});
+    // restore() pops caller-save slots (including rax), so preserve the
+    // callee's return value in r10 before restoring and writing `dst`.
+    e.seq({0x49, 0x89, 0xC2});                    // mov r10,rax
+    restore();
+    const uint8_t d = gpr_dest(p, dst);
+    gpr_mov(e, d, GPR_TMP1);
+    gpr_store(e, p, dst, d);
+    const size_t j_after = jmp32();
+
+    // ---- error exit (rsp already balanced) -------------------------------
+    const size_t error_block = e.here();
+    restore();
+    const size_t j_error = jmp32();
+
+    // ---- JMS_NO_INLINE_DISPATCH=1: exact interpreter service step --------
+    const size_t fallback_step = e.here();
+    restore();
+    emit_gpr_sync_out(e, p);
+    emit_service_call(e, func_index, pc, error_fixups, p);
+    emit_gpr_sync_in(e, p);
+    const size_t after = e.here();
+
+    patch(j_fallback, fallback_step);
+    for (size_t at : {j_cold1, j_cold2, j_cold3, j_cold4}) patch(at, cold);
+    for (size_t at : {j_have1, j_have2}) patch(at, have_addr);
+    for (size_t at : {j_err1, j_err2, j_err3, j_err4}) patch(at, error_block);
+    patch(j_after, after);
+    error_fixups.push_back(j_error);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -2361,6 +2507,16 @@ static std::unique_ptr<NativeFunction> x64_translate_gpr(const LoadedMsrt& m,
                 }
                 break;
             }
+            case IR_DISPATCH: {
+                // 3.3 inline dispatch: `imm` is the owner, `src1` is the
+                // compile-time di; `dst` receives the callee's return value.
+                const bool stack_save = !std::getenv("JMS_NO_CALL_STACK");
+                emit_inline_dispatch(e, pd(), frame_stride(m),
+                                     static_cast<uint32_t>(in.imm),
+                                     static_cast<uint32_t>(in.src1), in.dst,
+                                     func_index, pc, error_fixups, stack_save);
+                break;
+            }
             case IR_RET: {
                 uint8_t s = gpr_operand(e, pd(), in.src1, GPR_TMP1);
                 gpr_mov(e, 0, s);              // rax = result
@@ -2574,10 +2730,10 @@ JmsBackendInfo make_info(const PlatformDesc& p, const char* id,
     info.flags = flags;
     std::memcpy(info.platform_id, id, std::strlen(id));
     std::memcpy(info.platform_fp, p.platform_fp.data(), 16);
-    info.translator_rev = 39;
+    info.translator_rev = 40;
     info.name = name;
     info.subset_name = "x86-64 full deterministic subset";
-    info.revision = "r39";
+    info.revision = "r40";
     return info;
 }
 
@@ -2687,9 +2843,13 @@ int64_t execute_program(const JmsNativeCode* const* funcs, uint32_t count,
                 code[at + b] = static_cast<uint8_t>((u >> (8 * b)) & 0xFF);
         }
     }
+    JmsContext* jctx = static_cast<JmsContext*>(ctx);
+    const JmsDispatchDesc* dd = jctx->load_desc.dispatch;
     return backend_support::execute_rwx(code.data(), code.size(),
                                         offsets[entry_index], ctx, frame_base,
-                                        g_host);
+                                        g_host, offsets.data(), count,
+                                        dd ? const_cast<void**>(dd->code_addrs)
+                                           : nullptr);
 }
 
 const JmsBackendVTable kVTableWin64 = {
