@@ -507,7 +507,10 @@
   `POOL_ALLOC` 与 flat dispatch 表），断言 `result = 110`、零错误、两次
   `IR_DISPATCH` 走热路径且 `service_step` 恰好 4 次。接入
   `tests/run_tests.py` 的 `run_multiarch_holder_emu_check()` 与 Linux x64 CI。
-- 本地全量回归：`95 examples + 129 guards passed`。
+- 本地全量回归：`95 examples + 129 guards passed`；提交 `a9dccc0` 推送后
+  远端 CI `51908872644` 四平台全绿（Linux x64 / Linux ARM64 / macOS arm64 /
+  Windows MSVC），ARM64 真机 `native == template == 110` 与
+  `JMS_NO_INLINE_DISPATCH=1` 回退检查均通过。
 
 ## 状态
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
