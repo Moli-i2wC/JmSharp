@@ -717,6 +717,18 @@ SlotUse slot_effects(const IRInst& in) {
         case IR_FULL_TO_I: case IR_I2FULL:
         case IR_FULL_TO_F64: case IR_FULL_FROM_F64:
             r.use = slot_bit(in.src1); r.def = slot_bit(in.dst); break;
+        case IR_ADDR_OF:
+            r.use = 0; r.def = slot_bit(in.dst); break;
+        case IR_POOL_ADDR:
+            r.use = static_cast<uint16_t>(slot_bit(in.src1) |
+                                          (in.imm < 0 ? slot_bit(in.src2) : 0));
+            r.def = slot_bit(in.dst); break;
+        case IR_ADDR_LOAD:
+            r.use = slot_bit(in.src1); r.def = slot_bit(in.dst); break;
+        case IR_ADDR_STORE: case IR_STORE_BYTE:
+            r.use = static_cast<uint16_t>(slot_bit(in.dst) | slot_bit(in.src1) |
+                                          (in.imm < 0 ? slot_bit(in.src2) : 0));
+            break;
         case IR_LOAD:
             r.use = static_cast<uint16_t>(slot_bit(in.src1) |
                                           (in.imm < 0 ? slot_bit(in.src2) : 0));
@@ -859,6 +871,8 @@ static bool x64_supports_opcode(uint8_t op) {
         case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
         case IR_LOAD: case IR_STORE: case IR_SPILL: case IR_RELOAD:
         case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
+        case IR_ADDR_OF: case IR_POOL_ADDR: case IR_ADDR_LOAD:
+        case IR_ADDR_STORE: case IR_STORE_BYTE:
         case IR_TABLE_ADD:
         case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
         case IR_NEG:

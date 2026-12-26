@@ -8,6 +8,7 @@ namespace jms {
 namespace {
 
 constexpr uint32_t kJclsVersion = 1;
+constexpr uint32_t kJclsSpLogicVersion = 2;   // adds the sp_logic attribute section
 const char kMagic[4] = {'J', 'C', 'L', 'S'};
 
 void put_u32(std::vector<uint8_t>& b, uint32_t v) {
@@ -105,7 +106,7 @@ bool class_layout_ok(const ClassDesc& c, std::string* why) {
 std::vector<uint8_t> build_class_image(const ClassDesc& c) {
     std::vector<uint8_t> b;
     b.insert(b.end(), kMagic, kMagic + 4);
-    put_u32(b, kJclsVersion);
+    put_u32(b, c.sp_logics.empty() ? kJclsVersion : kJclsSpLogicVersion);
     put_u32(b, c.flags);
     put_u32(b, c.id);
     put_u32(b, c.size);
@@ -125,6 +126,15 @@ std::vector<uint8_t> build_class_image(const ClassDesc& c) {
         put_bytes_padded(b, f.type_name);
     }
     put_u32(b, c.tail_pad);
+    if (!c.sp_logics.empty()) {
+        put_u32(b, static_cast<uint32_t>(c.sp_logics.size()));
+        for (const auto& sl : c.sp_logics) {
+            put_u32(b, static_cast<uint32_t>(sl.first.size()));
+            put_bytes_padded(b, sl.first);
+            put_u32(b, static_cast<uint32_t>(sl.second.size()));
+            put_bytes_padded(b, sl.second);
+        }
+    }
     put_u32(b, class_crc32(b.data(), b.size()));
     return b;
 }
@@ -140,7 +150,7 @@ bool parse_class_image(const uint8_t* data, size_t n, ClassDesc& out,
     Reader r{data, n};
     r.at = 4;
     const uint32_t version = r.u32();
-    if (version != kJclsVersion)
+    if (version != kJclsVersion && version != kJclsSpLogicVersion)
         return fail("unsupported JCLS version " + std::to_string(version));
     ClassDesc c;
     c.flags = static_cast<uint16_t>(r.u32());
@@ -172,6 +182,18 @@ bool parse_class_image(const uint8_t* data, size_t n, ClassDesc& out,
         c.fields.push_back(std::move(f));
     }
     c.tail_pad = r.u32();
+    if (version == kJclsSpLogicVersion) {
+        const uint32_t sc = r.u32();
+        if (r.fail || sc > 4096) return fail("truncated sp_logic section");
+        for (uint32_t i = 0; i < sc; ++i) {
+            const uint32_t ol = r.u32();
+            std::string owner = r.str(ol);
+            const uint32_t al = r.u32();
+            std::string args = r.str(al);
+            if (r.fail) return fail("truncated sp_logic entry");
+            c.sp_logics.emplace_back(std::move(owner), std::move(args));
+        }
+    }
     const uint32_t want = r.u32();
     if (r.fail) return fail("truncated tail");
     if (r.at != n) return fail("trailing bytes after the CRC");
@@ -211,6 +233,12 @@ uint32_t class_layout_hash(const std::vector<ClassDesc>& classes) {
             }
         }
         for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((c->tail_pad >> (i * 8)) & 0xFF));
+        for (int i = 0; i < 4; ++i)
+            buf.push_back(static_cast<uint8_t>((c->sp_logics.size() >> (i * 8)) & 0xFF));
+        for (const auto& sl : c->sp_logics) {
+            push(sl.first);
+            push(sl.second);
+        }
     }
     return class_crc32(buf.data(), buf.size());
 }

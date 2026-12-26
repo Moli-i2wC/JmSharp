@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace jms {
@@ -60,7 +61,10 @@ enum class Tok : uint8_t {
 struct Token {
     Tok         kind = Tok::End;
     std::string text;          // identifier / raw literal spelling
-    int64_t     ival = 0;      // IntLit value
+    int64_t     ival = 0;      // IntLit value / FullLit hi (integer part)
+    int64_t     ival2 = 0;     // FullLit lo (Q64.64 fraction bits)
+    // StrInterp: source (line, col) of each `${expr}` segment, for diagnostics.
+    std::vector<std::pair<size_t, size_t>> interp_pos;
     size_t      line = 1;
     size_t      col  = 1;
 };
@@ -83,7 +87,7 @@ std::vector<Token> lex_jms(const std::string& source);
 // `Type` is cit's outward type: a value that names a class or a builtin type.
 // It is only good for `new t(...)` and `$Core::Cit::*` queries.
 enum class JType : uint8_t { Int, Bool, Void, Error, Float, Float32, Full, Valt,
-                             Str, Param, Obj, Type };
+                             Str, Param, Obj, Type, Ptr, TabValtPtr };
 const char* jtype_name(JType t);
 
 struct Expr;
@@ -107,11 +111,15 @@ struct JParam {
     // `type[] ts`: a COMPILE-TIME list of descriptors. It has no runtime
     // representation, so the function is specialised per call-site list.
     bool is_typelist = false;
+    // `const T&` parameter: no copy for pool-backed types (str/valt/Obj),
+    // read-only for scalars. `T&` without const stays a copy for now.
+    bool is_const_ref = false;
 };
 
 struct Expr {
     ExprKind kind = ExprKind::IntLit;
     int64_t  ival = 0;
+    int64_t  ival2 = 0;              // FullLit: Q64.64 fraction bits (lo)
     bool     bval = false;
     std::string name;                 // Var / Call / StrLit (decoded text)
     std::string op;                   // Unary / Binary
@@ -133,6 +141,10 @@ struct Expr {
     int64_t dispatch_seq = -1;        // f[tag(n)](...): Change dispatch index
     size_t  line = 1;                 // 1-based
     size_t  col  = 1;                 // 1-based, for diagnostics
+    // Set on a bare call rewritten to `logic::name` by `using namespace logic`
+    // (C/C++ unqualified lookup): falls back to an ordinary function when no
+    // @logic binding matches. An explicitly written `logic::name` does not.
+    bool    implicit_logic_ns = false;
 };
 
 struct Stmt;
@@ -186,6 +198,55 @@ struct JHook {
     std::string         member;           // "init_program" (may be empty)
     std::vector<JCond>  conds;            // all must hold (&&)
     size_t              line = 1;
+};
+
+// ---------------------------------------------------------------------------
+// `~>` compound list and sp_logic object instantiation
+// ---------------------------------------------------------------------------
+// `~>` is ONE operator: cross-segment argument passing to any receiver with
+// the sp_logic attribute. The `[...]` after it is a COMPOUND LIST (not an
+// array), able to carry heterogeneous typed items. During early compilation
+// items live in a compiler-internal universal temporary ("compiler-side
+// mpit"); the sp_logic instantiation step resolves them to concrete bindings
+// and the compiler optimises them away into direct CALLs (or image metadata
+// for libraries, whose extended .cls carries the sp_logic attributes so the
+// consuming main code can compile against them).
+struct JComplexItem {
+    enum class Kind : uint8_t {
+        Str, Brace, Angle, Ident, Int, Bool, Cond, TypeParam, Nested
+    };
+    Kind        kind = Kind::Ident;
+    std::string text;            // Str / Ident (may include `::`)
+    int64_t     ival = 0;        // Int
+    bool        bval = false;    // Bool
+    // Brace: `{a, b}` / `{x: amount}` / `{val = input[0]}`.
+    std::vector<std::string> names;
+    std::vector<std::pair<std::string, std::string>> binds;
+    JType       type = JType::Error;      // Angle `<type>`
+    std::string type_name;                // class name when type == Obj
+    std::vector<JCond> conds;             // Cond `#ifdef(...) && ...`
+    std::string type_param;               // TypeParam `typename T`
+    std::vector<JComplexItem> nested;     // Nested `[...]`
+    size_t      line = 1, col = 1;
+};
+struct JComplexList {
+    std::vector<JComplexItem> items;
+    size_t line = 1, col = 1;
+};
+// One sp_logic object instance produced by a `~>` list.
+struct JSpLogic {
+    enum class Owner : uint8_t {
+        Logic, Change, Hook, Env, Template, New, Label
+    };
+    Owner         owner = Owner::Logic;
+    std::string   owner_name;     // function / class / $label / expression
+    JComplexList  args;           // the compound list as written
+    // Resolved (optimised) binding, exported for libraries via .cls.
+    std::string   op;             // @logic: "+", "++", "post++", "begin" ...
+    JType         logic_type = JType::Error;
+    std::string   logic_type_name;
+    std::vector<JCond> conds;
+    size_t        line = 1;
 };
 
 // v0.1.0 change 篇 / 符号篇: @root / @change / @Lchange plus the `~>`
@@ -349,6 +410,7 @@ struct JModule {
     std::map<std::string, std::string> label_handlers;
     std::vector<JMetaEntry>            meta_entries;
     std::vector<JHook>  hooks;        // collected from @edit / @add
+    std::vector<JSpLogic> sp_logics;  // sp_logic object instances (all ~>)
     JDecls decls;
     JEnv   env;
     std::string class_name;      // entry class, if the program uses one

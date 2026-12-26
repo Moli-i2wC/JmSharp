@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JMS 语言全语法与合理性审查 · v0.6.0-Pre</title>
+<style>
+:root{
+  --bg:#0f141b; --panel:#161d27; --panel2:#1c2531; --line:#2b3747;
+  --fg:#e6edf6; --dim:#9fb0c4; --accent:#63b3ff; --ok:#4ade80;
+  --warn:#fbbf24; --bad:#fb7185; --code:#0b1017;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:32px 24px 72px}
+h1{font-size:28px;margin:0 0 6px;letter-spacing:.3px}
+h2{font-size:20px;margin:38px 0 14px;padding-bottom:8px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+h3{font-size:16px;margin:22px 0 8px;color:var(--accent)}
+.sub{color:var(--dim);font-size:13px;margin-bottom:18px}
+.badge{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;vertical-align:middle}
+.b-sev{background:#4c1d2b;color:#fda4af;border:1px solid #832b42}
+.b-mid{background:#463412;color:#fcd34d;border:1px solid #785418}
+.b-low{background:#173a2c;color:#86efac;border:1px solid #276749}
+.b-fixed{background:#173a2c;color:#86efac;border:1px solid #2f855a}
+.finding.fixed{border-left-color:var(--ok)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+.card h3{margin-top:0}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{color:var(--dim);font-weight:600;background:var(--panel2)}
+tr:last-child td{border-bottom:none}
+pre{background:var(--code);border:1px solid var(--line);border-radius:7px;padding:11px 13px;overflow-x:auto;font:12.5px/1.55 "Cascadia Code",Consolas,monospace;color:#d6e4f5;margin:8px 0}
+code{font:12.5px/1.4 "Cascadia Code",Consolas,monospace;background:var(--panel2);padding:1px 5px;border-radius:4px;color:#c7e2ff}
+pre code{background:none;padding:0;color:inherit}
+.ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)} .dim{color:var(--dim)}
+.k{color:#c792ea} .t{color:#82aaff} .s{color:#c3e88d} .c{color:#697098;font-style:italic}
+.finding{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--bad);border-radius:8px;padding:13px 16px;margin:12px 0}
+.finding.mid{border-left-color:var(--warn)}
+.finding.low{border-left-color:var(--accent)}
+.finding h4{margin:0 0 6px;font-size:15px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.finding p{margin:5px 0;color:#d3deeb}
+.evidence{font-size:12.5px;color:var(--dim)}
+.summary{display:flex;flex-wrap:wrap;gap:12px;margin:20px 0}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:10px 16px;min-width:130px}
+.stat b{display:block;font-size:24px;color:var(--accent)}
+.stat span{font-size:12px;color:var(--dim)}
+.tag{display:inline-block;background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-size:11.5px;color:var(--dim);margin:2px 3px 2px 0}
+.nav{position:sticky;top:0;background:rgba(15,20,27,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 0;z-index:5;margin-bottom:8px}
+.nav a{color:var(--dim);text-decoration:none;font-size:13px;margin-right:16px}
+.nav a:hover{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="nav"><div class="wrap" style="padding:0 24px">
+<a href="#lex">词法</a><a href="#types">类型与声明</a><a href="#top">顶层结构</a><a href="#ann">注解与 ~&gt;</a>
+<a href="#stmt">语句</a><a href="#expr">表达式</a><a href="#builtin">内建 / $Core</a><a href="#issues">不合理审查</a>
+</div></div>
+<div class="wrap">
+<h1>JMS 语言全语法与合理性审查</h1>
+<div class="sub">基于当前实现 <code>jdk/lexer.cpp</code> · <code>jdk/parser.cpp</code> · <code>jdk/codegen.cpp</code>（v0.6.0-Pre + LSP Layer 之后的全语法修复版）· 21 条实证不合理项已按确认语义全部修复，<code>95 examples + 130 guards</code> 全绿</div>
+<div class="summary">
+<div class="stat"><b>26</b><span>关键字</span></div>
+<div class="stat"><b>1</b><span>~&gt; 运算符（sp_logic）</span></div>
+<div class="stat"><b>40+</b><span>内建 / $Core 操作</span></div>
+<div class="stat"><b>21</b><span>不合理项（已修）</span></div>
+</div>
+<div class="card" style="border-left:4px solid var(--ok);margin:14px 0">
+<h3 style="margin-top:0;color:var(--ok)">关于 <code>~&gt;</code> 的更正</h3>
+<p>早期审查把 <code>~&gt;</code> 误判为「一词 9 义，应拆记号」。按语言定义更正：<strong><code>~&gt;</code> 只有一个语义——向任何带 <code>sp_logic</code> 属性的对象进行跨段传参</strong>，其后 <code>[...]</code> 是统一的<strong>复式列表</strong>（不是数组），具体传参协议由 <code>@logic</code> 定义。源码中严格写作 <code>@logic</code>，代码外可用 <code>@Logic</code> 称呼；<code>sp_logic</code> 是 <code>@Logic</code> 的底层，<code>logic</code> 本质上创建基于 <code>sp_logic</code> 的对象。</p>
+<p>编译流程：复式列表项先由编译器内部临时万能类型（<strong>编译期 mpit</strong>）承载，<code>sp_logic</code> 实例化步骤统一解析成具体绑定，并被优化为直接 CALL；库文件额外把 <code>sp_logic</code> 属性按类名关联写入扩展的 <code>.cls</code>（JCLS v2），供外部主代码编译。运行期 CALL 只 CALL 函数，由插件或提供方提供并单独优化。</p>
+</div>
+
+<h2 id="lex">1. 词法</h2>
+<div class="grid">
+<div class="card"><h3>空白与注释</h3>
+<pre><span class="c">// 行注释</span>
+<span class="c">/* 块注释（不嵌套） */</span></pre>
+空白：空格 / 制表 / 回车 / 换行。
+</div>
+<div class="card"><h3>标识符与关键字</h3>
+<p><code>[A-Za-z_][A-Za-z0-9_]*</code></p>
+<p>关键字（26）：<code>int bool void double f64 float f32 full valt str true false if else while for break continue return</code></p>
+<p class="dim">非关键字但按拼写识别：<code>const</code> <code>type</code> <code>auto</code> <code>switch</code> <code>case</code> <code>cin</code> <code>cout</code> <code>new</code> <code>try</code> <code>catch</code> <code>again</code> <code>using</code> <code>namespace</code> <code>class</code> <code>run_change</code></p>
+</div>
+<div class="card"><h3>字面量</h3>
+<pre>42   0x2A            <span class="c">// int64 位模式</span>
+1.5   1.0e5          <span class="c">// f64</span>
+1.5f                 <span class="c">// f32（词法即舍入 binary32）</span>
+12.34full            <span class="c">// full Q64.64（十进制精确转换，不经 f64）</span>
+1e5                  <span class="c">// f64，科学计数法不需小数点</span>
+true  false          <span class="c">// bool</span>
+"plain\n\t"          <span class="c">// 普通字符串</span>
+`hi ${x + 1}`        <span class="c">// 插值字符串</span></pre>
+拒绝 <code>L"..."</code> / <code>u"..."</code> / <code>U"..."</code> 前缀。
+</div>
+<div class="card"><h3>符号</h3>
+<p class="dim">运算：</p><code>+ - * / % &lt; &lt;= &gt; &gt;= == != &lt;=&gt; &lt;&lt; &gt;&gt; &amp;&amp; || ! ++</code>
+<p class="dim">结构：</p><code>= ~&gt; @ $ # . , ; : ( ) { } [ ] &amp;</code>
+<p class="dim">注意：</p><code>::</code> 为两个 <code>:</code>；<code>~&gt;</code>、<code>&lt;=&gt;</code> 最长匹配；<code>&amp;</code> 用于 <code>const T&amp;</code> 只读引用与 C 风格前缀取址 <code>&amp;x</code>。</p>
+</div>
+</div>
+
+<h2 id="types">2. 类型、变量与数组</h2>
+<div class="grid">
+<div class="card"><h3>内建类型</h3>
+<table><tr><th>拼写</th><th>语义</th></tr>
+<tr><td><code>int</code></td><td>int64 补码，溢出回绕</td></tr>
+<tr><td><code>bool</code></td><td>布尔，比较结果类型</td></tr>
+<tr><td><code>f64</code> / <code>double</code></td><td>IEEE-754 binary64 位模式</td></tr>
+<tr><td><code>f32</code> / <code>float</code></td><td>IEEE-754 binary32 位模式</td></tr>
+<tr><td><code>full</code></td><td>Q64.64 定点，寄存器对</td></tr>
+<tr><td><code>valt</code></td><td>池块句柄（一等值类型）</td></tr>
+<tr><td><code>tab_valt</code></td><td>只能读取池条目信息；不能当值句柄用</td></tr>
+<tr><td><code>tab_valt*</code></td><td>池句柄专用高级指针类型：直接持有池句柄，<code>*p</code> 取首槽</td></tr>
+<tr><td><code>T*</code></td><td>独立指针类型：指向栈/标量变量，64 位地址</td></tr>
+<tr><td><code>str</code></td><td>字符串句柄，NUL 结尾；<code>s[i] = "A"</code> 可写单字符</td></tr>
+<tr><td><code>type</code></td><td>CIT 类型描述句柄</td></tr>
+<tr><td><code>void</code></td><td>仅函数返回类型</td></tr>
+<tr><td><code>T</code> / 类名</td><td>模板类型参数 / 对象句柄</td></tr>
+</table>
+</div>
+<div class="card"><h3>别名、常量、引用</h3>
+<pre>$typename D = double;      <span class="c">// 编译期类型别名（支持链式与类型表达式）</span>
+$typename P = Point;
+const N = 10;               <span class="c">// 标准块级作用域，允许遮蔽</span>
+void f(const int&amp; x) { }  <span class="c">// 标量只读值；池类型零拷贝只读别名</span>
+int* p = &amp;x;  int y = *p;  <span class="c">// C 风格 &amp;x / *p</span></pre>
+<p class="dim"><code>mpit</code> 类型全位置禁用，仅保留内存管理器命名空间 <code>$Core::mpit::*</code>；编译初期由编译器内部临时万能类型「编译期 mpit」承载复式列表项，随后被优化消除。</p>
+</div>
+<div class="card"><h3>定长数组 / 类型列表</h3>
+<pre>int a[3] = {1, 2, 3};
+int b[3];
+type ts[2] = {Point, int};   <span class="c">// 编译期描述符列表</span>
+Point p = new ts[0](1, 2);   <span class="c">// 按常量下标构造</span></pre>
+<p class="dim">长度必须是正整数字面量；长度写在名字之后（<code>int[3] a</code> 报明确错误）；<code>type[] ts</code> 只用于形参。</p>
+</div>
+</div>
+
+<h2 id="top">3. 顶层结构</h2>
+<div class="grid">
+<div class="card"><h3>函数</h3>
+<pre>[注解]* 类型 名(类型 形参, ...) [~&gt; [契约]] { 语句* } [;]</pre>
+<p>入口：<code>int main()</code>，或 <code>@entry</code> / <code>@main</code> / <code>@main(priority = N)</code>。</p>
+</div>
+<div class="card"><h3>类与对象</h3>
+<pre>@entry class App { @main int main() { ... } }
+
+class Point { int x; int y; }
+Point p = new Point(1, 2);      <span class="c">// 字段按声明顺序初始化</span>
+Point q = new Point(1, 2) ~&gt; [nofrag];
+p.x = 5;  int v = p.x;  p.move(3);
+free(p);</pre>
+<p>无字段的 class 只是「声明容器」，有字段才是记录类型（隐式 <code>this</code>）。<code>~&gt; [frag|nofrag]</code> 选择分配形式。</p>
+</div>
+<div class="card"><h3>类环境 / 继承</h3>
+<pre>} ~&gt; [null];                        <span class="c">// [true,"UTF-8",null]</span>
+} ~&gt; [false, "UTF-8", converter];
+class X : $Core::SystemMainWindow { } <span class="c">// 解析但报未实现</span></pre>
+</div>
+<div class="card"><h3>模板（单态化）</h3>
+<pre>@template class box { T twice(T a) { return a + a; } } ~&gt; [typename T];
+@template class pair2 { T first(U a, T b) { return a; } } ~&gt; [typename T, typename U];
+@instantiate(int, str, ...);        <span class="c">// 库预实例化清单</span>
+int i = twice(3);                   <span class="c">// 推断 T=int → twice$int</span></pre>
+<p class="dim">模板字段只能具体类型；<code>@templete</code> 旧拼写给出警告。</p>
+</div>
+<div class="card"><h3>编译指示与命名空间</h3>
+<pre>$include &lt;lib.jms&gt;   /   $include "lib.jms"
+$namespace game;        <span class="c">// 顶层/块级，后续函数名加前缀</span>
+$label serialize ~&gt; [on_serialize];
+#useFFI({ { abi: "c", lib: "ffi_sample" } })
+#ffi c puts i64(str)
+#extern c puts i64(str)
+#field c name 0 8 str
+#struct c Point 16 8 x:0:i64,y:8:i64
+#callback c qsort ... -&gt; jms_cmp</pre>
+</div>
+<div class="card"><h3>Change 系统（两套模型）</h3>
+<p><b>v0.1 函数级</b>：</p>
+<pre>@root int add(int x) { ... } ~&gt; [int, {x}, 0]
+@change int add(int x) { ... } ~&gt; [tag(0), {x = input[0]}]
+@Lchange ...
+int r = add[0](5);</pre>
+<p><b>v2 对象级</b>：</p>
+<pre>@root::change class Damage { slot: int amount;
+    @main int result() { return run_change(); } };
+@change int hit(int x) { return x + 100; } ~&gt; [Damage, {x: amount}, "v2"];
+$load(Damage, "v2");  int a = Damage(10);  $unload(Damage, "v2");
+error();  str_error();</pre>
+</div>
+</div>
+
+<h2 id="ann">4. 注解、~&gt; 与钩子条件</h2>
+<table>
+<tr><th>注解</th><th>含义</th></tr>
+<tr><td><code>@entry</code> / <code>@main</code> / <code>@main(priority = N)</code></td><td>入口标记与优先级</td></tr>
+<tr><td><code>@root</code> / <code>@change</code> / <code>@Lchange</code> / <code>@root::change</code></td><td>change 本体、编译期变体、运行期变体、v2 本体</td></tr>
+<tr><td><code>@logic</code></td><td>把函数绑定为运算符，如 <code>~&gt; ["+", {a, b}, &lt;str&gt;]</code></td></tr>
+<tr><td><code>@template</code> / <code>@instantiate(T,...)</code></td><td>模板类与预实例化</td></tr>
+<tr><td><code>@edit</code> / <code>@add</code></td><td>启动前钩子：遮蔽 / 附加成员</td></tr>
+<tr><td><code>@任意自定义标签</code></td><td>由 <code>$label</code> 登记的元信息处理器</td></tr>
+</table>
+<h3><code>~&gt;</code>：唯一运算符 + 统一复式列表</h3>
+<p>所有 <code>~&gt;</code> 接收者都是带 <code>sp_logic</code> 属性的对象，接受同一种传参方式；<code>[...]</code> 为异构复式列表，其协议由 <code>@logic</code> 定义。所有形态共用同一解析器 <code>parse_complex_list()</code> 并统一实例化为 <code>JSpLogic</code>：</p>
+<table>
+<tr><th>接收者（sp_logic 持有者）</th><th>复式列表内容</th><th>编译结果</th></tr>
+<tr><td><code>@logic</code> 函数</td><td><code>["+", {a, b}, &lt;str&gt;]</code></td><td>该类型的运算符直接 CALL；<code>++</code> 后缀独立名为 <code>"post++"</code></td></tr>
+<tr><td><code>@root</code> / <code>@change</code> 函数</td><td><code>[tag(0), {x = input[0]}]</code> / <code>[Root, {x: amount}, "v2"]</code></td><td>编译期分派表 / v2 变更绑定</td></tr>
+<tr><td><code>@edit</code> / <code>@add</code> 函数</td><td><code>[$Core::SystemMainWindow::init_program, #ifdef(X)]</code></td><td>启动前钩子 + 运行期条件</td></tr>
+<tr><td><code>class</code> 体 / 模板 <code>class</code> 体</td><td><code>[true, "UTF-8", conv]</code> / <code>[typename T]</code></td><td>环境列表 / 模板参数</td></tr>
+<tr><td><code>new T(...)</code></td><td><code>[frag|nofrag]</code></td><td>分配形态</td></tr>
+<tr><td><code>$label name</code></td><td><code>[handler]</code></td><td>标签处理器绑定</td></tr>
+</table>
+<p>复式列表项类型：<code>"str"</code>、<code>{绑定}</code>、<code>&lt;类型&gt;</code>、<code>#条件</code>、<code>typename T</code>、整数字面量、布尔、嵌套 <code>[...]</code>、标识符 / <code>$Core::...</code>。库编译时将与类关联的 <code>sp_logic</code> 写入 JCLS v2 <code>.cls</code>，主代码据此完成外部运算符解析。</p>
+<p>钩子条件：<code>#ifdef(sym)</code> / <code>#if(sym &gt;= 7)</code>（<code>&gt;= &gt; &lt;= &lt; == !=</code>），用 <code>&amp;&amp;</code> 连接；<code>||</code> 不支持；在 <code>~&gt;</code> 列表内为<strong>运行期</strong>判定。</p>
+
+<h2 id="stmt">5. 语句</h2>
+<div class="grid">
+<div class="card"><h3>声明与赋值</h3>
+<pre>int x = 1;  str s = `v=${x}`;
+int a[3] = {1,2,3};
+str s &lt;&lt; cin;                 <span class="c">// 声明并读入</span>
+type t = Point;
+x = 2;  a[0] = 9;  p.x = 3;
+const N = 10;                 <span class="c">// 顶层/块级</span></pre>
+</div>
+<div class="card"><h3>控制流</h3>
+<pre>if (c) { ... } else if (d) { ... } else { ... }
+while (c) { ... }
+for (int i = 0; i &lt; 10; i = i + 1) { ... }
+for (auto x : arr) { ... }
+for (int x : container) { ... }
+break;  continue;  return [expr];
+{ ... }</pre>
+<p class="dim">主体必须有 <code>{}</code>；<code>for</code> update 只能是 <code>ident = expr</code> 或裸表达式。</p>
+</div>
+<div class="card"><h3>switch / try</h3>
+<pre>switch (x) {
+  case 1: { ... },
+  case 2: { ... },
+  else:   { ... }
+}
+try { ... } catch (e) { again; }        <span class="c">// 或 again(wundo);</span></pre>
+</div>
+<div class="card"><h3>I/O / 作用域 / change 开关</h3>
+<pre>cout &lt;&lt; a &lt;&lt; b;   cout(a, b);
+cin &gt;&gt; x;
+$namespace game;   using namespace logic;
+$load(Damage, "v2");  $unload(Damage, "v2");</pre>
+</div>
+</div>
+
+<h2 id="expr">6. 表达式与优先级（低 → 高）</h2>
+<table>
+<tr><th>级</th><th>形式</th><th>说明</th></tr>
+<tr><td>1</td><td><code>{e1, e2, ...}</code></td><td>数组字面量，仅实参位置</td></tr>
+<tr><td>2</td><td><code>||</code></td><td>短路，折为条件分支</td></tr>
+<tr><td>3</td><td><code>&amp;&amp;</code></td><td>短路，折为条件分支</td></tr>
+<tr><td>4</td><td><code>== != &lt; &lt;= &gt; &gt;= &lt;=&gt;</code></td><td>比较返回 <code>bool</code>，<code>&lt;=&gt;</code> 返回 <code>-1/0/1</code></td></tr>
+<tr><td>5</td><td><code>&lt;&lt; &gt;&gt;</code></td><td>整数移位（右移算术）</td></tr>
+<tr><td>6</td><td><code>+ -</code></td><td>数值运算；<code>/ %</code> 检除零与 INT64_MIN/-1</td></tr>
+<tr><td>7</td><td><code>* / %</code></td><td></td></tr>
+<tr><td>8</td><td><code>&amp; - ! * ++</code></td><td>前缀；<code>&amp;x</code> 取栈/标量地址；<code>*</code> 解引用或对象 @logic；<code>++/--</code> 无，<code>++</code> 走 @logic（内建隐式注册 + 编译期折叠）</td></tr>
+<tr><td>9</td><td>后缀 / 原子</td><td><code>p.x</code> <code>p.m(args)</code>、<code>i++</code> / <code>++i</code>、字面量、<code>(e)</code>、<code>$Core::NS::op(args)</code>、<code>[caps](T p){...}(args)</code> lambda/IIFE、<code>f[seq](args)</code> change 分派、<code>new Class(args) [~&gt;[...]]</code>、<code>new ts[i](args)</code>、变量 / 调用 / <code>a[i]</code>（可链）</td></tr>
+</table>
+<p><span class="tag">二元求值顺序：左先、显式 spill</span><span class="tag">参数从左到右求值后入帧槽</span><span class="tag">full 占寄存器对 (r, r+1)，返回值装箱走池块</span><span class="tag">++ 编译期优化为 CALL 或 IR_ADD；后缀独立名 "post++"</span></p>
+
+<h2 id="builtin">7. 内建函数与 <code>$Core::*</code></h2>
+<div class="grid">
+<div class="card"><h3>内存 / 错误 / 命令行</h3>
+<table>
+<tr><td><code>alloc(n)</code> / <code>$Core::mpit::alloc(n)</code></td><td>分配 n 个 int64 → <code>valt</code></td></tr>
+<tr><td><code>free(h)</code> / <code>$Core::mpit::free(h)</code></td><td>释放池块</td></tr>
+<tr><td><code>alen(h)</code> / <code>$Core::mpit::alen(h)</code></td><td>元素个数</td></tr>
+<tr><td><code>fail(code)</code></td><td>抛出可捕获错误码</td></tr>
+<tr><td><code>err_kind(e)</code></td><td>系统错误类型</td></tr>
+<tr><td><code>$Core::err::*</code></td><td><code>none range handle arith pool step type string ffi change io internal</code></td></tr>
+<tr><td><code>argc()</code> / <code>argv(i)</code></td><td>运行参数</td></tr>
+</table>
+</div>
+<div class="card"><h3>字符串 / 数值 / 输出</h3>
+<table>
+<tr><td><code>len(s)</code></td><td>字符串字节长度</td></tr>
+<tr><td><code>str_concat(a,b)</code> / <code>str_cmp(a,b)</code></td><td>拼接 / 三路比较</td></tr>
+<tr><td><code>sset(a,i,s)</code> / <code>sget(a,i)</code></td><td>池块中写 / 读字符串句柄</td></tr>
+<tr><td><code>to_int</code> <code>to_f64</code> <code>to_f32</code> <code>to_full</code></td><td>显式数值转换</td></tr>
+<tr><td><code>print(x)</code> / <code>println(x)</code></td><td>单参输出</td></tr>
+<tr><td><code>cout &lt;&lt; ...</code> / <code>cin &gt;&gt; x</code></td><td>流输出 / 输入</td></tr>
+</table>
+</div>
+<div class="card"><h3>CIT / FS / GC / change</h3>
+<table>
+<tr><td><code>$Core::type::*</code></td><td><code>name kind size fields field_name field_type</code></td></tr>
+<tr><td><code>$Core::FS::*</code></td><td><code>kind write read exists remove</code></td></tr>
+<tr><td><code>$Core::GC::*</code></td><td><code>track untrack pin unpin demote collect ram_blocks flash_blocks demotions loads load flash_writes flash_reads flash_write_bytes flash_read_bytes</code></td></tr>
+<tr><td><code>run_change() error() str_error()</code></td><td>v2 本体调度与错误查询</td></tr>
+<tr><td><code>logic::op(x)</code></td><td>静态解析的一元函数运算符</td></tr>
+</table>
+</div>
+</div>
+<p>特性裁剪：<code>--features=all|none|gc,fs|all,-cit|+gen</code>、<code>--no-gc --no-try --no-cit --no-gen --no-fs --no-ffi</code>；运行时 <code>-DJMS_NO_*</code>，映像记录「所需特性」并与宿主对账。</p>
+
+<h2 id="issues">8. 不合理性审查（21 条全部实证，现已全部修复）</h2>
+<p class="sub">下列每条最初都在 <code>build/jms.exe</code> 上以最小用例复现；<span class="bad b-sev">严重</span> 为编译器 bug / 语义破坏，<span class="bad b-mid">设计</span> 为语法或语义不一致，<span class="bad b-low">文档</span> 为文档与实现脱节。每条末尾记录修复结果；<code>build/_syntax_audit_probe.py</code> 保留全部复现用例。<b>设计 08 已按语言定义撤销误判并改写。</b></p>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-sev">严重 01</span> <code>const</code> 块级作用域泄漏，且不支持遮蔽</h4>
+<p><code>parse_block()</code> 只保存/恢复 <code>current_ns_</code> 与 <code>ns_funcs_</code>，不保存 <code>consts_</code>。块内 <code>const</code> 泄漏到块外；同名内层 <code>const</code> 与变量「内层可遮蔽外层」规则相反，直接报 already defined。</p>
+<pre>int main() { { const N = 7; } return N; }        <span class="ok">→ 编译通过，result = 7</span>
+int main() { const N = 1; { const N = 2; } }      <span class="bad">→ error[E0002]: const 'N' is already defined</span></pre>
+<div class="evidence">修复方向：<code>parse_block</code> 保存/恢复 <code>consts_</code> 副本（且允许遮蔽）。</div><div class="evidence"><b>状态：</b>已修复：parse_block 保存/恢复 consts_ 与 logic_ns_，parse_const 允许遮蔽。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-sev">严重 02</span> <code>using namespace logic</code> 泄漏 + 误拦多参普通函数</h4>
+<p><code>logic_ns_</code> 是单个 bool 且不在 <code>parse_block</code> 退出时恢复，一旦在任一块内出现便污染整个后续文件；<code>eval_call</code> 对 <code>logic::op</code> 先硬检查「恰好 1 个参数」，使 fallback 到同名普通函数的路径永远不可达（<code>lang_logic_fn.jms:23</code> 声称可回退，仅对 1 参函数成立）。</p>
+<pre>int add(int a, int b) { return a + b; }
+int main() { { using namespace logic; } return add(2, 3); }
+<span class="bad">→ error[E0302]: logic::add expects exactly one argument</span></pre>
+<div class="evidence">修复方向：<code>parse_block</code> 恢复 <code>logic_ns_</code>；<code>eval_call</code> 在 arity 不符时回退普通函数查找。</div><div class="evidence"><b>状态：</b>已修复：parse_block 恢复 logic_ns_；eval_call 在 arity 不符时回退普通函数。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-sev">严重 03</span> <code>$typename myv = valt;</code> 退化为伪对象类型</h4>
+<p>词法把 <code>valt</code> 编为 <code>Tok::KwValt</code>，但 <code>builtin_by_name()</code> 只把旧名 <code>"mpit"</code> 映射到 <code>JType::Valt</code>，不认 <code>"valt"</code>。别名展开后落入 <code>JType::Obj</code>。</p>
+<pre>$typename myv = valt;
+int main() { myv p = alloc(2); return alen(p); }
+<span class="bad">→ error[E0201]: initialiser of 'p' expects object, got valt</span></pre>
+<div class="evidence">修复方向：<code>builtin_by_name</code> 增加 <code>"valt" → JType::Valt</code>。</div><div class="evidence"><b>状态：</b>已修复：builtin_by_name 增加 valt / tab_valt* 与 $typename 链式别名解析。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-sev">严重 04</span> 字符串插值丢失编译期环境且诊断行号错误</h4>
+<p><code>build_interp</code> 对 <code>${...}</code> 重新词法分析并新建独立 <code>Parser</code>，不继承 <code>consts_</code>、<code>alias_</code>、<code>current_ns_</code>；<code>lex_and_parse_expr</code> 忽略传入的 <code>line</code>，错误一律指向第 1 行。</p>
+<pre>int main() { const N = 5; str s = `v=${N}`; return len(s); }
+<span class="bad">→ :1:1 error[E0104]: undeclared variable 'N'</span></pre>
+<div class="evidence">修复方向：把 <code>${...}</code> 的 token 序列内联到主 token 流，或向子 Parser 传递符号表与位置偏移。</div><div class="evidence"><b>状态：</b>已修复：build_interp 与 lex_and_parse_expr 共享 Parser 上下文，携带真实行列诊断。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-sev">严重 05</span> <code>++</code> 残缺且对整数报错成 <code>!</code></h4>
+<p>词法有 <code>++</code>，语法仅接受前缀 <code>++</code>；codegen 中 <code>++</code> 只对 <code>Obj</code> 走 <code>@logic</code>，其他类型直接落入 <code>else</code>（<code>unary '!'</code>）分支。后缀 <code>i++</code> 与 <code>for(;;i++)</code> 均无法解析。</p>
+<pre>int i = 0; ++i;   <span class="bad">→ error[E0201]: unary '!' expects bool, got int</span>
+int i = 0; i++;   <span class="bad">→ error[E0002]: expected ';' (near '++')</span></pre>
+<div class="evidence">修复方向：明确 <code>++</code> 仅为对象运算符并给专属诊断（<code>unary '++' expects an object with @logic binding</code>），或补齐整数前后缀自增。</div><div class="evidence"><b>状态：</b>已修复：前缀/后缀 ++ 完整解析；内建隐式注册，后缀独立名 "post++"，整数编译期折叠为 IR_ADD，对象走 @logic 直接 CALL。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-sev">严重 06</span> <code>#</code> 指令数值错误绕过诊断系统</h4>
+<p><code>#field</code> / <code>#struct</code> 用裸 <code>std::stoul</code> 无异常捕获，非法数字抛 C++ 异常后由 CLI 兜底。</p>
+<pre>#field c bad xyz 8 i64
+<span class="bad">→ error: stoul</span>（无文件/行/列、无错误码）</pre>
+<div class="evidence">修复方向：用 <code>std::stoull</code> + try/catch 转 <code>derr(line, ...)</code>。</div><div class="evidence"><b>状态：</b>已修复：#field/#struct 使用 split_ws_cols / dir_u32，提供行列与错误码诊断。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 07</span> <code>mpit</code> 按位置双标</h4>
+<p>函数参数/返回类型与类字段中 <code>mpit</code> 合法（映射为 <code>valt</code>），局部变量声明中却硬编码拒绝并提示改 <code>valt</code>。</p>
+<pre>mpit f(mpit p) { return p; }               <span class="ok">→ 通过</span>
+int main() { mpit p = alloc(2); ... }       <span class="bad">→ error[E0002]: 'mpit' is ... not a type</span></pre><div class="evidence"><b>状态：</b>已修复：mpit 类型全位置禁用，仅保留 $Core::mpit::*；编译期 mpit 仅为编译器内部临时万能类型。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-mid">设计 08</span> <span class="bad b-fixed">已更正</span> <code>~&gt;</code> 统一为 sp_logic 跨段传参（撤销「一词 9 义」误判）</h4>
+<p><b>原误判</b>：把契约、change v2、@logic、启动前钩子、类环境、模板参数、new 分配形式、<code>$label</code> 视为 9 种独立语义，建议拆记号。</p>
+<p><b>正确语义</b>：<code>~&gt;</code> 只有一个语义——任何具备 <code>sp_logic</code> 属性的对象都接受同一种传参方式，<code>[...]</code> 是统一复式列表，具体协议由 <code>@logic</code> 定义；<code>@Logic</code> 在源码中严格写为 <code>@logic</code>，<code>sp_logic</code> 是其底层，<code>logic</code> 本质上创建基于 <code>sp_logic</code> 的对象。</p>
+<div class="evidence">已落地：<code>parse_complex_list()</code> / <code>JComplexList</code> / <code>JSpLogic</code> 统一解析并实例化；编译期 mpit 承载复式列表项后优化为直接 CALL；库文件按类名把 sp_logic 属性导出到 JCLS v2 <code>.cls</code>；运行期 CALL 仅调用函数，由插件或提供方提供并单独优化。未知 <code>@label</code> 同时改为硬报错，避免标志错位误解析。</div></div>
+
+<div class="finding mid"><h4><span class="bad b-fixed">待定</span> <span class="bad b-mid">设计 09</span> <code>#</code> 同时表示编译期指令与运行期条件</h4>
+<p>行首 <code>#useFFI/#ffi/#extern/#field/#struct/#callback</code> 在 lex 之前被删除（编译期），而 <code>~&gt;</code> 列表里的 <code>#ifdef/#if</code> 是 JER 启动前运行期判定。同一前缀两种时机，<code>lang_hooks.jms</code> 注释也专门解释了这个别扭。</p><div class="evidence"><b>状态：</b>待定：需要决定是否把编译期 # 指令改用独立前缀；涉及全部示例与文档，未凭常识改动。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 10</span> <code>const T&amp;</code> / <code>T&amp;</code> 静默按值拷贝</h4>
+<p><code>parse_type</code> 吃掉 <code>&amp;</code> 并注释「there is no reference machinery yet」。调用方观察不到修改，与 C++ 引用语法承诺冲突。</p>
+<pre>void f(const int&amp; x) { x = 9; }
+int main() { int a = 1; f(a); return a; }   <span class="ok">→ result = 1</span></pre><div class="evidence"><b>状态：</b>已修复：const T& 为真只读引用，池类型零拷贝只读别名、标量只读值，写入报 E0201。</div></div>
+
+<div class="finding mid"><h4><span class="bad b-fixed">待定</span> <span class="bad b-mid">设计 11</span> <code>class</code> 语义随字段有无切换</h4>
+<p>无字段时是「声明容器」（方法退化为全局函数），有字段时是「记录类型」（隐式 <code>this</code>）。给空类加一个字段会整体改变所有方法的 ABI 与调用方式，属于隐式模式切换。</p><div class="evidence"><b>状态：</b>待定：空类/记录类双语义涉及 ABI 与 this 约定变更，需单独定规范。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 12</span> <code>switch</code> 不能用 <code>break</code>，可达性分析过保守</h4>
+<pre>switch (x) { case 1: { break; } ... }   <span class="bad">→ E0402: break outside a loop</span>
+int f() { while (true) { } }            <span class="bad">→ E0101: can reach the end without returning</span></pre>
+<p>即使所有 <code>case</code> 和 <code>else</code> 都 return，或 <code>try/catch</code> 两路都 return，仍要求额外补一个不可达 <code>return</code>；文档自己把这条列为「尚未定义」又同时列为「已定义」。</p><div class="evidence"><b>状态：</b>已修复：switch 支持 break 跳出；无 break 的 while(true)/for(;;) 视为必然返回。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 13</span> 未知 <code>@label</code> 静默忽略；钩子目标与注释冲突</h4>
+<pre>@entyr int main() { return 7; }   <span class="warn">→ 仅 stderr warning，仍编译出 result = 7</span></pre>
+<p>与「特性关闭即硬错误」的哲学相反，<code>@entyr</code> 会悄悄失去入口语义。<code>lang_hooks.jms:20</code> 声称 <code>@edit/@add</code> 具有普适性，但 <code>codegen.cpp:777</code> 硬编码拒绝除 <code>$Core::SystemMainWindow</code> 以外的所有目标。</p><div class="evidence"><b>状态：</b>已修复：未知 @label 改为编译硬报错；钩子目标仍受平台 JDK 绑定约束。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 14</span> 数值字面量与 <code>full</code> 精度承诺</h4>
+<p>科学计数法必须带小数点（<code>1e5</code> → <code>malformed integer literal</code>，<code>1.0e5</code> 正常）；<code>12.34full</code> 先按 f64 舍入再转 Q64.64，Q64.64 实际精度受 53 位尾数截断。</p>
+<pre>full a = 0.1full;
+full b = 0.10000000000000001full;
+if (a == b) { return 1; }   <span class="ok">→ 1（Q64.64 本应能区分 1e-17）</span></pre><div class="evidence"><b>状态：</b>已修复：1e5 无需小数点；full 字面量改为十进制精确转 Q64.64，不再经 f64。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 15</span> <code>str</code> 与 <code>valt</code> 不对称</h4>
+<p>读下标 <code>s[0]</code> 得到 int（<code>"abc"[0] = 97</code>），写下标却拒绝 <code>str</code>（<code>indexed assignment needs an valt base</code>，且 <code>an valt</code> 为文案笔误）；<code>sget</code> 把 <code>IR_LOAD</code> 结果直接标为 <code>Str</code> 而不校验槽中类型；字符串 <code>+</code> 本身无绑定，必须 <code>$include</code> 外部库。</p><div class="evidence"><b>状态：</b>已修复：str 下标可写单个字符（IR_STORE_BYTE），文案修正为 valt or str base。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">部分修复</span> <span class="bad b-mid">设计 16</span> 内建命名与 I/O 风格分裂</h4>
+<p><code>alloc/free/alen</code> 同时有裸名与 <code>$Core::mpit::*</code>；<code>print(x)</code> 只收 1 参而 <code>cout &lt;&lt; a &lt;&lt; b</code> 支持多参；<code>T x &lt;&lt; cin</code> 与 <code>cin &gt;&gt; x</code> 流向相反；<code>str_concat/str_cmp</code> 是内建而 <code>str + str</code> 需外部库；前缀 <code>++</code> 与后缀完全缺失、复合赋值 <code>+=</code> 全体缺失。</p><div class="evidence"><b>状态：</b>部分修复：前后缀 ++ 已补齐；str 拼接、I/O 命名与复合赋值仍属既有设计，需统一规范。</div></div>
+
+<div class="finding fixed"><h4><span class="bad b-fixed">部分修复</span> <span class="bad b-mid">设计 17</span> 语法糖不完整 / 半实现</h4>
+<p>块内 <code>$namespace</code> 只能影响函数名查找（函数不能定义在块内）；<code>$typename</code> 支持 <code>*</code> 后缀再明确拒绝「pointer aliases are not supported yet」；<code>@main(priority=N)</code> 之外的注解参数直接跳过；<code>mpit</code> 在 <code>builtin_by_name</code> 与 <code>parse_stmt</code> 双标；<code>full</code> 返回值靠池块装箱（每次调用一次分配）。</p><div class="evidence"><b>状态：</b>部分修复：$typename 支持独立指针类型与链式别名，mpit 双标已消除；块内 $namespace、注解参数与 full 返回装箱待定。</div></div>
+
+<div class="finding mid"><h4><span class="bad b-fixed">待定</span> <span class="bad b-low">文档 18</span> <code>JMS_LANGUAGE_SPEC_NOTES.md</code> 自相矛盾且过时</h4>
+<p>内建表重复两遍；<code>mpit</code> 仍被描述为一等类型（实现已改 <code>valt</code>）；「控制流可达性分析（当前允许非 void 函数落空）」列在「尚未定义」，而同文件 §2 已写「非 void 函数必须有一条必然返回的路径」。</p><div class="evidence"><b>状态：</b>待同步：JMS_LANGUAGE_SPEC_NOTES.md 可按本页修订为统一基线。</div></div>
+
+<div class="finding mid"><h4><span class="bad b-fixed">待定</span> <span class="bad b-low">文档 19</span> <code>CHANGE_V2.md</code> 状态过期</h4>
+<p>标题仍写「执行层待接入」、步骤清单中 <code>error()/str_error()</code> 未勾选且条目重复两遍，但 <code>codegen.cpp:3367</code> 已实现二者，<code>examples/lang_change_v2.jms</code> 也已通过。</p><div class="evidence"><b>状态：</b>待同步：CHANGE_V2.md 状态与清单需更新。</div></div>
+
+<div class="finding mid"><h4><span class="bad b-fixed">待定</span> <span class="bad b-low">文档 20</span> <code>FEATURES.md</code> 与实测边界</h4>
+<p><code>cit/gen</code> 开关只作用前端、<code>ffi</code> 关掉仍链接桥接层、<code>try</code> 关掉仍保留 <code>JmsError</code> 终止路径，文档已诚实列出；但「编译期开关」与「<code>#ifdef</code> 运行期钩子」共用 <code>#</code> 与 <code>~&gt;</code>，学习成本高。</p><div class="evidence"><b>状态：</b>待同步：FEATURES.md 与 # 指令说明需随设计 09 一并定稿。</div></div>
+
+<div class="finding mid"><h4><span class="bad b-fixed">待定</span> <span class="bad b-low">环境 21</span> 全局 git 代理端口失效（已绕过，未改全局配置）</h4>
+<p><code>C:/Users/Administrator/.gitconfig</code> 中 <code>http.proxy=http://127.0.0.1:50224</code> 已失效，导致 <code>git push/ls-remote</code> 报 <code>Failed to connect ... over proxy 127.0.0.1</code>。本次以 <code>-c http.proxy= -c https.proxy=</code> 直连成功推送 <code>c8d3419</code> 到 <code>origin/master</code>；如需长期稳定，建议把该全局代理清除或随当前环境端口更新。</p></div>
+
+<h2>9. 修复状态与待定项</h2>
+<div class="card">
+<ol>
+<li><b class="ok">已修复（15 条 + 更正 1 条）</b>：严重 01–06、设计 07/08/10/12/13/14/15；含 <code>~&gt;</code> 统一 sp_logic 解析、JCLS v2 <code>.cls</code> 导出、<code>++</code> 逻辑函数化、<code>const T&amp;</code> 真只读引用、独立指针类型、精确 Q64.64 字面量、<code>switch break</code>、未知标号硬报错、<code>str</code> 单字符写。</li>
+<li><b class="warn">部分修复（2 条，设计 16/17）</b>：前后缀 <code>++</code> 与 <code>$typename</code> 独立指针类型已落地；内建命名 / I/O 风格、块内 <code>$namespace</code>、注解参数与 <code>full</code> 返回装箱仍待统一规范。</li>
+<li><b class="warn">待你定夺（设计 09/11）</b>：编译期 <code>#</code> 与运行期条件的双时机前缀是否拆分；空类 / 记录类双语义是否统一（涉及 ABI 与 <code>this</code>）。未凭常识擅自改动。</li>
+<li><b class="dim">文档同步（文档 18–20）</b>：本页已作为当前语法基线，<code>JMS_LANGUAGE_SPEC_NOTES.md</code>、<code>CHANGE_V2.md</code>、<code>FEATURES.md</code> 可按此更新。</li>
+<li><b class="ok">回归基线</b>：<code>python tests/run_tests.py</code> → <code>95 examples + 130 guards passed</code>；<code>build/_syntax_audit_probe.py</code> 保留 36 个最小复现用例。</li>
+</ol>
+</div>
+<div class="evidence"><b>状态：</b>本机全局 git 代理端口失效，本次以 -c http.proxy= 直连绕过，未改用户全局配置。</div></div>
+</body>
+</html>

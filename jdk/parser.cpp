@@ -29,16 +29,18 @@ public:
                     // marked with it.
                     take();
                     const std::string lname = expect(Tok::Ident, "label name").text;
-                    std::string handler;
-                    if (eat(Tok::TildeArrow)) {
-                        expect(Tok::LBracket, "'[' after ~>");
-                        handler = expect(Tok::Ident, "label handler").text;
-                        while (!at(Tok::RBracket) && !at(Tok::End)) take();
-                        expect(Tok::RBracket, "']' after the handler");
-                    }
-                    eat(Tok::Semi);
-                    m.label_handlers[lname] = handler;
-                    continue;
+            std::string handler;
+            if (at(Tok::TildeArrow)) {
+                JComplexList list = parse_complex_list();
+                for (const auto& it : list.items)
+                    if (it.kind == JComplexItem::Kind::Ident && handler.empty())
+                        handler = it.text;
+                materialise_sp_logic(JSpLogic::Owner::Label, lname, list);
+            }
+            eat(Tok::Semi);
+            m.label_handlers[lname] = handler;
+            custom_labels_.insert(lname);
+            continue;
                 }
                 if (at(Tok::Ident) && cur().text == "typename") {
                     take();
@@ -53,7 +55,11 @@ public:
                     else
                         fail("expected a type in $typename");
                     while (at(Tok::Star)) { take(); target += "*"; }
+                    if (at(Tok::Amp)) { take(); target += "&"; }
                     expect(Tok::Semi, "';' after $typename");
+                    // Reject cycles at declaration time as well as use time.
+                    const std::string resolved = resolve_alias(target, here());
+                    (void)resolved;
                     alias_[alias_name] = target;
                     continue;
                 }
@@ -72,6 +78,7 @@ public:
         }
         if (m.funcs.empty()) throw JmsError("no functions defined");
         m.hooks = hooks_;
+        m.sp_logics = sp_logics_;
         m.features_used = used_;
         return m;
     }
@@ -93,14 +100,14 @@ public:
                 take();
                 if (at(Tok::Ident)) pending_qual_ = take().text;
             }
-            // A label the compiler does not know is reported and then ignored,
-            // unless a library declared it with `$label`.
-            if (!known_label(ann.text) && !m.label_handlers.count(ann.text))
-                std::fprintf(stderr,
-                             "warning: unknown logic label '@%s' at line %zu "
-                             "(ignored)\n",
-                             ann.text.c_str(), ann.line);
-            if (m.label_handlers.count(ann.text)) pending_custom_ = ann.text;
+            // An unknown logic label is a hard error: a misspelled @annotation
+            // must never silently compile as if it were absent. Library-declared
+            // `$label` names are registered in custom_labels_.
+            if (!known_label(ann.text) && !custom_labels_.count(ann.text))
+                fail_at({ann.line, ann.col},
+                        "unknown logic label '@" + ann.text +
+                        "' (no built-in or $label-declared handler)");
+            if (custom_labels_.count(ann.text)) pending_custom_ = ann.text;
             if (ann.text == "templete" || ann.text == "template") {
                 if (ann.text == "templete")
                     std::fprintf(stderr,
@@ -192,9 +199,9 @@ public:
             tparams_.clear();
             expect(Tok::RBrace, "'}' after the template body");
             if (at(Tok::TildeArrow)) {
-                take();
-                while (!at(Tok::Semi) && !at(Tok::End)) take();
+                JComplexList list = parse_complex_list();
                 eat(Tok::Semi);
+                materialise_sp_logic(JSpLogic::Owner::Template, jt.name, list);
             }
             m.templates.push_back(std::move(jt));
             return;
@@ -306,30 +313,24 @@ public:
             m.meta_entries.push_back(std::move(me));
             pending_custom_.clear();
         }
-        if (at(Tok::TildeArrow)) parse_env(m.env);
+        if (at(Tok::TildeArrow)) parse_env(m.env, m);
     }
 
     // `~> [null]` = documented defaults [true, "UTF-8", null]; the explicit
     // form is [allow_io, encoding, converter].
-    void parse_env(JEnv& env) {
-        expect(Tok::TildeArrow, "'~>' environment list");
-        expect(Tok::LBracket, "'[' after ~>");
-        if (at(Tok::Ident) && cur().text == "null") {
-            take();
-            env = JEnv{};                    // all defaults
-            env.explicit_spec = true;
-        } else {
-            if (at(Tok::KwTrue))       { take(); env.allow_io = true; }
-            else if (at(Tok::KwFalse)) { take(); env.allow_io = false; }
-            if (eat(Tok::Comma) && at(Tok::StrLit)) env.encoding = take().text;
-            if (eat(Tok::Comma) && at(Tok::Ident)) {
-                if (cur().text != "null") env.converter = take().text;
-                else take();
-            }
-            env.explicit_spec = true;
-        }
-        expect(Tok::RBracket, "']' after the environment list");
+    void parse_env(JEnv& env, JModule& m) {
+        JComplexList list = parse_complex_list();
         eat(Tok::Semi);
+        env = JEnv{};
+        env.explicit_spec = true;
+        for (const auto& it : list.items) {
+            using K = JComplexItem::Kind;
+            if (it.kind == K::Ident && it.text == "null") continue;
+            else if (it.kind == K::Bool) env.allow_io = it.bval;
+            else if (it.kind == K::Str) env.encoding = it.text;
+            else if (it.kind == K::Ident) env.converter = it.text;
+        }
+        materialise_sp_logic(JSpLogic::Owner::Env, m.class_name, list);
     }
 
     // The `~> [typename T, ...]` list comes AFTER the body, so the names are
@@ -415,9 +416,9 @@ private:
         int64_t v = take().ival;
         if (neg) v = -v;
         expect(Tok::Semi, "';' after a const declaration");
-        if (!consts_.emplace(name, v).second)
-            fail_at({name_tok.line, name_tok.col},
-                    "const '" + name + "' is already defined");
+        // Standard block scope: a const lives only in the current block and
+        // may shadow an outer one.
+        consts_[name] = v;
     }
 
     static JType builtin_by_name(const std::string& n) {
@@ -427,10 +428,20 @@ private:
         if (n == "f64" || n == "double") return JType::Float;
         if (n == "f32" || n == "float")  return JType::Float32;
         if (n == "full")  return JType::Full;
-        if (n == "mpit")  return JType::Valt;
+        if (n == "valt")  return JType::Valt;
         if (n == "str")   return JType::Str;
         if (n == "type")  return JType::Type;   // cit's outward handle
+        if (n == "tab_valt*") return JType::TabValtPtr;
         return JType::Error;
+    }
+    std::string resolve_alias(std::string name, DiagPos p) const {
+        std::unordered_set<std::string> seen;
+        while (alias_.count(name)) {
+            if (!seen.insert(name).second)
+                fail_at(p, "$typename alias cycle involving '" + name + "'");
+            name = alias_.at(name);
+        }
+        return name;
     }
 
     static bool known_label(const std::string& n) {
@@ -456,6 +467,8 @@ private:
     bool pending_edit_ = false;      // @edit: shadow an existing member
     bool pending_add_  = false;      // @add:  attach a new member
     std::vector<JHook> hooks_;
+    std::vector<JSpLogic> sp_logics_;
+    std::unordered_set<std::string> custom_labels_;
     // `@instantiate(int, str)` collected for the template class being parsed.
     std::vector<std::string> pending_inst_;
     // While a `@templete` body is being parsed these name its type parameters.
@@ -489,67 +502,263 @@ private:
         return take();
     }
 
-    JType parse_type(bool allow_void) {
-        JType ty = JType::Error;
-        // `const T&` is accepted and treated as `T`: there is no reference
-        // machinery yet, so a reference parameter is a copy. Recording the
-        // qualifier would be pointless until assignment semantics differ.
-        if (at(Tok::Ident) && cur().text == "const") take();
+    JType parse_type(bool allow_void, bool* is_const_ref = nullptr) {
+        if (is_const_ref) *is_const_ref = false;
+        const bool is_const = (at(Tok::Ident) && cur().text == "const");
+        if (is_const) take();
+        const DiagPos start = here();
         // `T x` inside a template body: the parameter stands for a type.
         if (in_template_ && at(Tok::Ident)) {
             for (const auto& tp : tparams_) {
                 if (cur().text == tp) {
                     take();
                     last_type_name_ = tp;
-                    (void)eat(Tok::Amp);
+                    const bool amp = eat(Tok::Amp);
+                    if (is_const_ref) *is_const_ref = is_const && amp;
                     return JType::Param;
                 }
             }
         }
-        // A class name used as a type: `Point p`. `$typename` aliases are
-        // resolved first, following chains up to a sane depth.
-        if (at(Tok::Ident) && !in_template_) {
-            std::string name = cur().text;
-            int hops = 0;
-            while (alias_.count(name)) {
-                if (++hops > 32) fail("$typename alias cycle");
-                name = alias_[name];
-            }
-            if (name.find('*') != std::string::npos)
-                fail("pointer aliases are not supported yet");
-            const JType builtin = builtin_by_name(name);
-            if (builtin != JType::Error) {
-                take();
-                last_type_name_.clear();
-                (void)eat(Tok::Amp);
-                if (builtin == JType::Void && !allow_void)
-                    fail("void is only a return type");
-                return builtin;
-            }
-            last_type_name_ = name;
+        // `$typename` aliases resolve to any type spelling, including chains,
+        // builtins, classes and pointer modifiers.
+        std::string name;
+        if (at(Tok::Ident)) {
+            name = resolve_alias(cur().text, here());
             take();
-            (void)eat(Tok::Amp);
-            return JType::Obj;
-        }
-        if (eat(Tok::KwInt))       ty = JType::Int;
-        else if (eat(Tok::KwBool)) ty = JType::Bool;
-        else if (eat(Tok::KwVoid)) ty = JType::Void;
-        else if (eat(Tok::KwF64))  ty = JType::Float;
-        else if (eat(Tok::KwF32))  ty = JType::Float32;
-        else if (eat(Tok::KwFull)) ty = JType::Full;
-        else if (eat(Tok::KwValt)) ty = JType::Valt;
-
-        else if (eat(Tok::KwStr))  ty = JType::Str;
+        } else if (eat(Tok::KwInt))       name = "int";
+        else if (eat(Tok::KwBool))        name = "bool";
+        else if (eat(Tok::KwVoid))        name = "void";
+        else if (eat(Tok::KwF64))         name = "f64";
+        else if (eat(Tok::KwF32))         name = "f32";
+        else if (eat(Tok::KwFull))        name = "full";
+        else if (eat(Tok::KwValt))        name = "valt";
+        else if (eat(Tok::KwStr))         name = "str";
         else fail("expected a type (int / bool / f32 / f64 / full / valt / str / void)");
-        (void)eat(Tok::Amp);        // `T&` reference marker (treated as a copy)
-        if (ty == JType::Void && !allow_void) fail("void is only a return type");
-        return ty;
+
+        if (name == "mpit")
+            fail_at(start, "'mpit' is not a type; write 'valt' and use "
+                           "$Core::mpit::* for the memory manager");
+        // Pointer modifier: either written after the token (`int*`) or carried
+        // by an alias (`$typename ptr = full*`).
+        bool star = false;
+        if (at(Tok::Star)) { take(); star = true; }
+        while (!name.empty() && (name.back() == '*' || name.back() == '&')) {
+            if (name.back() == '*') star = true;
+            name.pop_back();
+        }
+        bool amp = eat(Tok::Amp);
+        if (is_const_ref) *is_const_ref = is_const && amp;
+        if (name == "tab_valt" && star) {
+            last_type_name_.clear();
+            return JType::TabValtPtr;    // holds a pool handle; '*' reads first slot
+        }
+        const JType base = builtin_by_name(name);
+        last_type_name_.clear();
+        if (star) {
+            // Independent pointer type: C-style &x / *p, 64-bit address.
+            // `valt*` may point into a pool block; other T* point at stack slots.
+            last_type_name_ = (base == JType::Error) ? name : std::string(jtype_name(base));
+            if (base == JType::Void && !allow_void)
+                fail_at(start, "void is only a return type");
+            return JType::Ptr;
+        }
+        if (base != JType::Error) {
+            if (base == JType::Void && !allow_void)
+                fail_at(start, "void is only a return type");
+            return base;
+        }
+        last_type_name_ = name;
+        return JType::Obj;
     }
 
     // A node remembers where it STARTED, so diagnostics point at the
     // construct, not at whichever token happened to fail last.
     static DiagPos here_of(const Token& t) { return DiagPos{t.line, t.col}; }
     DiagPos here() const { return here_of(cur()); }
+
+    // -----------------------------------------------------------------------
+    // Unified `~>` compound list + sp_logic object instantiation
+    // -----------------------------------------------------------------------
+    // Every `~>` receiver has the sp_logic attribute: it accepts arguments in
+    // a compound `[...]` list whose concrete protocol is defined by @logic.
+    // Items first live in a compiler-internal universal temporary (the
+    // "compiler-side mpit"); materialise_sp_logic resolves them to direct
+    // CALLs or image metadata and the temporary is optimised away.
+    JComplexItem parse_complex_item() {
+        const DiagPos l = here();
+        JComplexItem it;
+        it.line = l.line; it.col = l.col;
+        if (at(Tok::StrLit)) {
+            it.kind = JComplexItem::Kind::Str;
+            it.text = take().text;
+            return it;
+        }
+        if (at(Tok::LBrace)) {
+            it.kind = JComplexItem::Kind::Brace;
+            take();
+            while (!at(Tok::RBrace) && !at(Tok::End)) {
+                const std::string bname = expect(Tok::Ident, "binding name").text;
+                if (eat(Tok::Colon))
+                    it.binds.emplace_back(
+                        bname, expect(Tok::Ident, "slot name").text);
+                else
+                    it.names.push_back(bname);
+                if (eat(Tok::Assign)) {
+                    std::string raw;
+                    while (!at(Tok::Comma) && !at(Tok::RBrace) && !at(Tok::End))
+                        raw += take().text;
+                    it.names.push_back(bname + "=" + raw);
+                }
+                if (!eat(Tok::Comma)) break;
+            }
+            expect(Tok::RBrace, "'}' in compound list bindings");
+            return it;
+        }
+        if (at(Tok::Lt)) {
+            it.kind = JComplexItem::Kind::Angle;
+            take();
+            it.type = parse_type(false);
+            if (it.type == JType::Obj) it.type_name = last_type_name_;
+            expect(Tok::Gt, "'>' after the compound list type");
+            return it;
+        }
+        if (at(Tok::Hash)) {
+            it.kind = JComplexItem::Kind::Cond;
+            it.conds = parse_conds();
+            return it;
+        }
+        if (at(Tok::Ident) && cur().text == "typename" &&
+            peek().kind == Tok::Ident) {
+            it.kind = JComplexItem::Kind::TypeParam;
+            take();
+            it.type_param = take().text;
+            return it;
+        }
+        if (at(Tok::IntLit)) {
+            it.kind = JComplexItem::Kind::Int;
+            it.ival = take().ival;
+            return it;
+        }
+        if (at(Tok::KwTrue) || at(Tok::KwFalse)) {
+            it.kind = JComplexItem::Kind::Bool;
+            it.bval = take().kind == Tok::KwTrue;
+            return it;
+        }
+        if (at(Tok::LBracket)) {
+            it.kind = JComplexItem::Kind::Nested;
+            take();
+            while (!at(Tok::RBracket) && !at(Tok::End)) {
+                it.nested.push_back(parse_complex_item());
+                if (!eat(Tok::Comma)) break;
+            }
+            expect(Tok::RBracket, "']' in nested compound list");
+            return it;
+        }
+        // `tag(10)` (v0.1 contract) is a compile-time dispatch sequence.
+        if (at(Tok::Ident) && cur().text == "tag" &&
+            peek().kind == Tok::LParen) {
+            take(); take();
+            it.kind = JComplexItem::Kind::Int;
+            it.text = "tag";
+            it.ival = expect(Tok::IntLit, "seq in tag(...)").ival;
+            expect(Tok::RParen, "')' in tag(...)");
+            return it;
+        }
+        // Identifier / keyword / qualified `$Core::Object::member` name.
+        it.kind = JComplexItem::Kind::Ident;
+        if (eat(Tok::Dollar)) it.text = "$";
+        it.text += take().text;
+        while (at(Tok::Colon) && p_ + 1 < t_.size() &&
+               t_[p_ + 1].kind == Tok::Colon) {
+            take(); take();
+            it.text += "::";
+            if (at(Tok::Ident)) it.text += take().text;
+        }
+        return it;
+    }
+
+    JComplexList parse_complex_list() {
+        const DiagPos l = here();
+        expect(Tok::TildeArrow, "'~>' cross-segment argument list");
+        expect(Tok::LBracket, "'[' after ~>");
+        JComplexList out;
+        out.line = l.line; out.col = l.col;
+        while (!at(Tok::RBracket) && !at(Tok::End)) {
+            out.items.push_back(parse_complex_item());
+            if (!eat(Tok::Comma)) break;
+        }
+        expect(Tok::RBracket, "']' after ~> compound list");
+        return out;
+    }
+
+    void materialise_sp_logic(JSpLogic::Owner owner, const std::string& name,
+                              const JComplexList& list,
+                              const std::string& op = "",
+                              JType ty = JType::Error,
+                              const std::string& ty_name = "",
+                              const std::vector<JCond>& conds = {}) {
+        JSpLogic sl;
+        sl.owner = owner;
+        sl.owner_name = name;
+        sl.args = list;
+        sl.line = list.line;
+        sl.op = op;
+        sl.logic_type = ty;
+        sl.logic_type_name = ty_name;
+        sl.conds = conds;
+        sp_logics_.push_back(std::move(sl));
+    }
+
+    static JContract contract_from_complex(const JComplexList& list) {
+        JContract c;
+        for (const auto& it : list.items) {
+            using K = JComplexItem::Kind;
+            if (it.kind == K::Brace) {
+                for (const auto& kv : it.binds) c.v2_binds.push_back(kv);
+                for (const auto& n : it.names) {
+                    if (n.find('=') == std::string::npos) c.bindings.push_back(n);
+                }
+                if (!c.v2_binds.empty() && c.v2_root.empty() &&
+                    !c.ret_type.empty()) {
+                    c.v2_root = c.ret_type;
+                    c.ret_type.clear();
+                }
+            } else if (it.kind == K::Str) {
+                c.v2_tag = it.text;
+            } else if (it.kind == K::Int) {
+                if (c.seq < 0) c.seq = it.ival;
+            } else if (it.kind == K::Ident) {
+                const std::string& s = it.text;
+                if (s == "void" || s == "int" || s == "bool") {
+                    c.ret_type = s;
+                } else if (c.v2_root.empty() && !c.v2_binds.empty()) {
+                    c.v2_root = s;
+                } else {
+                    c.ret_type = s;
+                }
+            }
+        }
+        return c;
+    }
+
+    static std::pair<std::string, JType> logic_from_complex(
+        const JComplexList& list, std::string* type_name = nullptr) {
+        std::string op;
+        JType ty = JType::Error;
+        if (type_name) type_name->clear();
+        for (const auto& it : list.items) {
+            using K = JComplexItem::Kind;
+            if (it.kind == K::Str && op.empty()) op = it.text;
+            else if (it.kind == K::Angle) {
+                ty = it.type;
+                if (type_name && it.type == JType::Obj) *type_name = it.type_name;
+            } else if (it.kind == K::Ident) {
+                const JType b = builtin_by_name(it.text);
+                if (b != JType::Error) ty = b;
+            }
+        }
+        return {op, ty};
+    }
 
     static ExprPtr mk(ExprKind k, DiagPos p) {
         auto e = std::make_unique<Expr>();
@@ -574,130 +783,67 @@ private:
         return e;
     }
 
-    // v0.1.0 符号篇 6: `~> [ ... ]` is a CONTRACT list, not a function body.
-    // Items are a declared return type, tag(seq), or {bindings}.
+    // All `~>` forms now go through parse_complex_list(); these adapters
+    // interpret the unified sp_logic argument list into the existing IR-facing
+    // structs without changing any semantics.
     JContract parse_contract() {
-        JContract c;
-        expect(Tok::TildeArrow, "'~>' contract");
-        expect(Tok::LBracket, "'[' after ~>");
-        while (!at(Tok::RBracket)) {
-            if (at(Tok::LBrace)) {
-                take();
-                while (!at(Tok::RBrace) && !at(Tok::End)) {
-                    const std::string bname = expect(Tok::Ident, "binding name").text;
-                    if (eat(Tok::Colon)) {
-                        // change v2: `{param: slot}` — this parameter reads that
-                        // slot of the root object.
-                        c.v2_binds.emplace_back(
-                            bname, expect(Tok::Ident, "slot name").text);
-                    } else {
-                        c.bindings.push_back(bname);
-                    }
-                    if (eat(Tok::Assign)) {
-                        // Skip the binding expression (e.g. input[0]).
-                        while (!at(Tok::Comma) && !at(Tok::RBrace) &&
-                               !at(Tok::End)) take();
-                    }
-                    if (!eat(Tok::Comma)) break;
-                }
-                expect(Tok::RBrace, "'}' in contract bindings");
-                // `[Root, {param: slot}, "tag"]`: the first item was Root, not a
-                // return type -- move it once a `:` binding proves the form.
-                if (!c.v2_binds.empty() && c.v2_root.empty() &&
-                    !c.ret_type.empty()) {
-                    c.v2_root = c.ret_type;
-                    c.ret_type.clear();
-                }
-            } else if (at(Tok::StrLit)) {
-                c.v2_tag = take().text;               // change v2 tag
-            } else if (at(Tok::IntLit)) {
-                if (c.seq < 0) c.seq = take().ival;   // bare seq in a contract
-                else take();
-            } else if (at(Tok::KwVoid) || at(Tok::KwInt) || at(Tok::KwBool)) {
-                c.ret_type = take().text;
-            } else {
-                const Token& id = expect(Tok::Ident, "contract item");
-                if (id.text == "tag" && eat(Tok::LParen)) {
-                    c.seq = expect(Tok::IntLit, "seq in tag(...)").ival;
-                    expect(Tok::RParen, "')' in tag(...)");
-                } else if (c.v2_root.empty() && !c.v2_binds.empty()) {
-                    c.v2_root = id.text;    // `~> [Root, {..}, "tag"]` has no ret type
-                } else {
-                    c.ret_type = id.text;   // e.g. `t` (dynamic tag parameter)
-                }
-            }
-            if (!eat(Tok::Comma)) break;
-        }
-        expect(Tok::RBracket, "']' after contract");
-        return c;
+        return contract_from_complex(parse_complex_list());
     }
 
-    // `~> [">", {a, b}, <str>];` -- the @logic binding form (see Logic示例).
-    std::pair<std::string, JType> parse_logic_contract() {
-        expect(Tok::TildeArrow, "'~>' logic binding");
-        expect(Tok::LBracket, "'[' after ~>");
-        const Token& op = expect(Tok::StrLit, "operator name");
-        std::string name = op.text;
-        JType ty = JType::Error;
-        if (eat(Tok::Comma)) {
-            if (at(Tok::LBrace)) {
-                take();
-                while (!at(Tok::RBrace) && !at(Tok::End)) take();
-                expect(Tok::RBrace, "'}' in logic bindings");
-            }
-            if (eat(Tok::Comma)) {
-                if (eat(Tok::Lt)) {              // <str>
-                    ty = parse_type(false);
-                    expect(Tok::Gt, "'>' after the logic type");
-                } else if (at(Tok::KwInt) || at(Tok::KwBool) ||
-                           at(Tok::KwValt) || at(Tok::KwStr) ||
-                           at(Tok::KwF64) || at(Tok::KwF32) || at(Tok::KwFull)) {
-                    ty = parse_type(false);
-                }
-            }
-        }
-        expect(Tok::RBracket, "']' after the logic binding");
+    // `~> ["<op>", {params}, <type>]` (Logic示例.jms).
+    std::pair<std::string, JType> parse_logic_contract(
+        std::string* type_name = nullptr) {
+        JComplexList list = parse_complex_list();
         eat(Tok::Semi);
-        return {name, ty};
+        return logic_from_complex(list, type_name);
     }
 
     // `~> [$Core::SystemMainWindow::init_program, #ifdef(___windows___)]`
-    // The target's LAST `::` segment is the member; everything before it names
-    // the object. A bare object (no member) is the `@add` form.
-    JHook parse_hook(bool is_edit, size_t line) {
-        JHook h;
-        h.is_edit = is_edit;
-        h.line = line;
-        expect(Tok::TildeArrow, "'~>' hook");
-        expect(Tok::LBracket, "'[' after '~>'");
-        const bool dollar = eat(Tok::Dollar);
-        std::vector<std::string> parts;
-        parts.push_back(expect(Tok::Ident, "object name").text);
-        while (eat(Tok::Colon)) {
-            eat(Tok::Colon);
-            if (at(Tok::Ident)) parts.push_back(take().text);
-        }
-        // `$Namespace::Object[::member]`: the object is ALWAYS the first two
-        // segments, so `$Core::SystemMainWindow` is an object and
-        // `$Core::SystemMainWindow::init_program` is one of its members.
-        std::string obj;
-        size_t used = 0;
-        if (dollar && parts.size() >= 2) {
-            obj = "$" + parts[0] + "::" + parts[1];
-            used = 2;
-        } else {
-            obj = (dollar ? "$" : "") + parts[0];
-            used = 1;
-        }
-        for (size_t i = used; i < parts.size(); ++i) {
-            if (!h.member.empty()) h.member += "::";
-            h.member += parts[i];
-        }
-        h.object = obj;
-        if (eat(Tok::Comma) && at(Tok::Hash)) h.conds = parse_conds();
-        expect(Tok::RBracket, "']' after the hook target");
+    struct HookParts {
+        JHook hook;
+        JComplexList list;
+    };
+    HookParts parse_hook(bool is_edit, size_t line) {
+        JComplexList list = parse_complex_list();
         eat(Tok::Semi);
-        return h;
+        HookParts hp;
+        hp.hook.is_edit = is_edit;
+        hp.hook.line = line;
+        for (const auto& it : list.items) {
+            if (it.kind == JComplexItem::Kind::Cond) hp.hook.conds = it.conds;
+            else if (it.kind == JComplexItem::Kind::Ident) {
+                const std::string& s = it.text;
+                const bool dollar = !s.empty() && s[0] == '$';
+                std::vector<std::string> parts;
+                size_t at0 = dollar ? 1 : 0;
+                while (at0 < s.size()) {
+                    const size_t sep = s.find("::", at0);
+                    if (sep == std::string::npos) {
+                        parts.push_back(s.substr(at0));
+                        break;
+                    }
+                    parts.push_back(s.substr(at0, sep - at0));
+                    at0 = sep + 2;
+                }
+                if (parts.empty()) continue;
+                std::string obj;
+                size_t used = 0;
+                if (dollar && parts.size() >= 2) {
+                    obj = "$" + parts[0] + "::" + parts[1];
+                    used = 2;
+                } else {
+                    obj = (dollar ? "$" : "") + parts[0];
+                    used = 1;
+                }
+                hp.hook.object = obj;
+                for (size_t i = used; i < parts.size(); ++i) {
+                    if (!hp.hook.member.empty()) hp.hook.member += "::";
+                    hp.hook.member += parts[i];
+                }
+            }
+        }
+        hp.list = list;
+        return hp;
     }
 
     // `#ifdef(sym)` and `#if(sym >= n)`, joined by `&&`. `#` marks a RUNTIME
@@ -773,13 +919,11 @@ private:
                 take();
                 if (at(Tok::Ident)) pending_qual_ = take().text;
             }
-            // A label the compiler does not know is reported and then ignored,
-            // instead of silently changing nothing.
-            if (!known_label(ann.text))
-                std::fprintf(stderr,
-                             "warning: unknown logic label '@%s' at line %zu "
-                             "(ignored)\n",
-                             ann.text.c_str(), ann.line);
+            // An unknown logic label is a hard error, not a silent warning.
+            if (!known_label(ann.text) && !custom_labels_.count(ann.text))
+                fail_at({ann.line, ann.col},
+                        "unknown logic label '@" + ann.text +
+                        "' (no built-in or $label-declared handler)");
             if (ann.text == "entry") pending_entry_ = true;
             if (ann.text == "templete" || ann.text == "template") {
                 if (ann.text == "templete")
@@ -840,7 +984,8 @@ private:
         if (!at(Tok::RParen)) {
             for (;;) {
                 DiagPos pl = here();
-                JType pt = parse_type(false);
+                bool cref = false;
+                JType pt = parse_type(false, &cref);
                 // `type[] ts`: the brackets come BEFORE the name, because the
                 // list has no length of its own (unlike `int a[3]`).
                 bool is_typelist = false;
@@ -857,6 +1002,7 @@ private:
                 jp.name = pn.text;
                 jp.line = pl.line;
                 jp.is_typelist = is_typelist;
+                jp.is_const_ref = cref;
                 // Object parameters carry their class name too: without it a
                 // method body cannot resolve `x.field`.
                 if (pt == JType::Param || pt == JType::Obj)
@@ -867,22 +1013,37 @@ private:
         }
         expect(Tok::RParen, "')'");
         JContract pre;
-        if (at(Tok::TildeArrow)) pre = parse_contract();   // @Lchange form
+        if (at(Tok::TildeArrow)) {                         // @Lchange form
+            JComplexList list = parse_complex_list();
+            materialise_sp_logic(JSpLogic::Owner::Change, f.name, list);
+            pre = contract_from_complex(list);
+        }
         f.body = parse_block();
         if (at(Tok::TildeArrow) && (pending_edit_ || pending_add_)) {
             // `~> [target, conditions]`: a pre-start patch, not a contract.
+            HookParts hp = parse_hook(pending_edit_, line.line);
             f.has_hook = true;
-            f.hook = parse_hook(pending_edit_, line.line);
+            f.hook = std::move(hp.hook);
             hooks_.push_back(f.hook);
+            materialise_sp_logic(JSpLogic::Owner::Hook,
+                                 f.hook.object + "::" + f.hook.member,
+                                 hp.list, "", JType::Error, "", f.hook.conds);
             pending_edit_ = false;
             pending_add_ = false;
         } else if (at(Tok::TildeArrow) && f.is_logic) {      // @logic binding
-            auto lc = parse_logic_contract();
-            if (lc.second == JType::Obj) f.logic_type_name = last_type_name_;
+            JComplexList list = parse_complex_list();
+            eat(Tok::Semi);
+            std::string ty_name;
+            auto lc = logic_from_complex(list, &ty_name);
             f.logic_op = lc.first;
             f.logic_type = lc.second;
+            f.logic_type_name = ty_name;
+            materialise_sp_logic(JSpLogic::Owner::Logic, f.name, list,
+                                 f.logic_op, f.logic_type, f.logic_type_name);
         } else if (at(Tok::TildeArrow)) {                  // @root/@change form
-            JContract post = parse_contract();
+            JComplexList list = parse_complex_list();
+            materialise_sp_logic(JSpLogic::Owner::Change, f.name, list);
+            JContract post = contract_from_complex(list);
             if (pre.seq < 0) pre.seq = post.seq;
             if (pre.ret_type.empty()) pre.ret_type = post.ret_type;
             if (pre.bindings.empty()) pre.bindings = post.bindings;
@@ -901,6 +1062,8 @@ private:
         // scope's namespace untouched when it returns.
         const std::string  ns_save    = current_ns_;
         const auto         funcs_save = ns_funcs_;
+        const auto         consts_save = consts_;
+        const bool         logic_save = logic_ns_;
         expect(Tok::LBrace, "'{'");
         std::vector<StmtPtr> body;
         while (!at(Tok::RBrace)) {
@@ -910,6 +1073,8 @@ private:
         take();  // '}'
         current_ns_  = ns_save;
         ns_funcs_    = funcs_save;
+        consts_      = consts_save;
+        logic_ns_    = logic_save;
         return body;
     }
 
@@ -1449,11 +1614,11 @@ private:
             e->a = parse_unary();
             return e;
         }
-        if (at(Tok::Minus) || at(Tok::Bang)) {
+        if (at(Tok::Minus) || at(Tok::Bang) || at(Tok::Amp)) {
             DiagPos l = here();
             Tok k = take().kind;
             auto e = mk(ExprKind::Unary, l);
-            e->op = k == Tok::Minus ? "-" : "!";
+            e->op = k == Tok::Minus ? "-" : (k == Tok::Bang ? "!" : "&");
             e->a = parse_unary();
             return e;
         }
@@ -1473,6 +1638,7 @@ private:
             }
         }
         ExprPtr acc;
+        size_t expr_idx = 0;
         for (size_t i = 0; i < parts.size(); ++i) {
             if (i % 2 == 0) {                       // literal text segment
                 ExprPtr seg = mk(ExprKind::StrLit, here_of(tok));
@@ -1482,8 +1648,13 @@ private:
                 cat->op = "$cat"; cat->a = std::move(acc); cat->b = std::move(seg);
                 acc = std::move(cat);
             } else {                                // ${expr} source segment
-                ExprPtr val = lex_and_parse_expr(parts[i], tok.line);
-                ExprPtr fmt = mk(ExprKind::Binary, here_of(tok));
+                const DiagPos pos = expr_idx < tok.interp_pos.size()
+                    ? DiagPos{tok.interp_pos[expr_idx].first,
+                              tok.interp_pos[expr_idx].second}
+                    : DiagPos{tok.line, 1};
+                ++expr_idx;
+                ExprPtr val = lex_and_parse_expr(parts[i], pos);
+                ExprPtr fmt = mk(ExprKind::Binary, pos);
                 fmt->op = "$fmt"; fmt->a = std::move(acc); fmt->b = std::move(val);
                 acc = std::move(fmt);
             }
@@ -1491,12 +1662,28 @@ private:
         return acc ? std::move(acc) : mk(ExprKind::StrLit, here_of(tok));
     }
 
-    // Parse a single interpolation expression (identifier / integer / f64)
-    // from its source spelling using the same lexer + expression parser.
-    ExprPtr lex_and_parse_expr(const std::string& src, size_t /*line*/) {
+    // `${expr}` is parsed in the ENCLOSING lexical scope (consts, $typename
+    // aliases, $namespace, using namespace logic) with real source positions.
+    ExprPtr lex_and_parse_expr(const std::string& src, DiagPos pos) {
         auto toks = lex_jms(src);
-        Parser p(toks);
-        return p.parse_expr();
+        for (auto& t : toks) {
+            if (t.line == 1) t.col += pos.col - 1;
+            t.line += pos.line - 1;
+        }
+        Parser p(toks, features_);
+        p.consts_ = consts_;
+        p.alias_ = alias_;
+        p.current_ns_ = current_ns_;
+        p.ns_funcs_ = ns_funcs_;
+        p.logic_ns_ = logic_ns_;
+        p.in_template_ = in_template_;
+        p.tparams_ = tparams_;
+        p.custom_labels_ = custom_labels_;
+        p.used_ = used_;
+        if (p.at(Tok::End)) fail_at(pos, "empty ${} interpolation");
+        ExprPtr e = p.parse_expr();
+        used_ = p.used_;
+        return e;
     }
 
     // `p.x` / `p.move(3)` / `a[i]` bind tighter than any binary operator.
@@ -1525,6 +1712,15 @@ private:
                     m->a = std::move(e);
                     e = std::move(m);
                 }
+                continue;
+            }
+            if (at(Tok::PlusPlus)) {
+                DiagPos pl = here();
+                take();
+                auto u = mk(ExprKind::Unary, pl);
+                u->op = "post++";
+                u->a = std::move(e);
+                e = std::move(u);
                 continue;
             }
             break;
@@ -1560,7 +1756,9 @@ private:
         }
         if (at(Tok::FullLit)) {
             auto e = mk(ExprKind::FullLit, l);
-            e->ival = take().ival;             // parsed as f64, converted at runtime
+            auto t = take();
+            e->ival  = t.ival;                 // Q64.64 integer / high half
+            e->ival2 = t.ival2;                // Q64.64 fraction / low half
             return e;
         }
         if (at(Tok::KwTrue) || at(Tok::KwFalse)) {
@@ -1659,6 +1857,7 @@ private:
         }
         if (at(Tok::Ident)) {
             std::string name = take().text;
+            bool implicit_logic = false;
             // `game::damage(...)`: an explicit qualification.
             if (name != "auto" && at(Tok::Colon) && p_ + 1 < t_.size() &&
                 t_[p_ + 1].kind == Tok::Colon) {
@@ -1669,8 +1868,9 @@ private:
                 name = current_ns_ + "::" + name;
             } else if (logic_ns_ && at(Tok::LParen)) {
                 // With `using namespace logic`, a bare CALL tries the function
-                // operators first; codegen falls back to a plain function if
-                // no binding matches. Variables are untouched.
+                // operators first (C/C++ unqualified lookup); codegen falls
+                // back to an ordinary function if no binding matches.
+                implicit_logic = true;
                 name = "logic::" + name;
             }
             // change 篇: `f[3](x)` calls the @change/@Lchange overload
@@ -1685,6 +1885,7 @@ private:
                 take();  // '('
                 auto e = mk(ExprKind::Call, l);
                 e->name = name; e->dispatch_seq = seq;
+                e->implicit_logic_ns = implicit_logic;
                 if (!at(Tok::RParen)) {
                     for (;;) {
                         e->args.push_back(parse_expr());
@@ -1720,14 +1921,18 @@ private:
                 }
                 expect(Tok::RParen, "')' after the constructor arguments");
                 // Allocation form: `~> [frag]` (default) or `~> [nofrag]`.
-                if (eat(Tok::TildeArrow)) {
-                    expect(Tok::LBracket, "'[' after ~>");
-                    const Token& mode =
-                        expect(Tok::Ident, "frag or nofrag after 'new ... ~>'");
-                    if (mode.text == "nofrag") e->new_frag = false;
-                    else if (mode.text == "frag") e->new_frag = true;
-                    else fail("allocation form must be 'frag' or 'nofrag'");
-                    expect(Tok::RBracket, "']' after the allocation form");
+                if (at(Tok::TildeArrow)) {
+                    JComplexList list = parse_complex_list();
+                    materialise_sp_logic(JSpLogic::Owner::New, e->name, list);
+                    bool seen = false;
+                    for (const auto& it : list.items) {
+                        if (it.kind != JComplexItem::Kind::Ident) continue;
+                        if (it.text == "nofrag") { e->new_frag = false; seen = true; }
+                        else if (it.text == "frag") { e->new_frag = true; seen = true; }
+                    }
+                    if (!seen)
+                        fail_at({list.line, list.col},
+                                "allocation form must be 'frag' or 'nofrag'");
                 }
                 return e;
             }
@@ -1735,6 +1940,7 @@ private:
                 take();
                 auto e = mk(ExprKind::Call, l);
                 e->name = name;
+                e->implicit_logic_ns = implicit_logic;
                 if (!at(Tok::RParen)) {
                     for (;;) {
                         e->args.push_back(parse_expr());

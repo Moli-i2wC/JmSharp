@@ -1875,6 +1875,62 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 slot_ref(f, in.dst) = b->data[off];
                 break;
             }
+            case IR_ADDR_OF: {
+                const uint64_t disp = static_cast<uint64_t>(in.imm);
+                if (disp + 8 > stack_area_.size() * sizeof(int64_t))
+                    fk(EK_RANGE, "ADDR_OF out of bounds");
+                slot_ref(f, in.dst) = static_cast<int64_t>(
+                    reinterpret_cast<uintptr_t>(stack_area_.data() +
+                                                disp / sizeof(int64_t)));
+                break;
+            }
+            case IR_POOL_ADDR: {
+                int64_t why = EK_NONE;
+                MemoryPool::Block* b =
+                    (in.flags & 0x0F)
+                        ? pool_.get_typed(slot_val(f, in.src1), in.flags & 0x0F, why)
+                        : pool_.get(slot_val(f, in.src1));
+                if (why == EK_TYPE)
+                    fk(EK_TYPE, "POOL_ADDR on a handle of the wrong type");
+                if (!b) fk(EK_HANDLE, "POOL_ADDR on invalid handle");
+                const int64_t idx = in.imm < 0 ? slot_val(f, in.src2) : in.imm;
+                if (idx < 0 || (idx + 1) * 8 > static_cast<int64_t>(b->size))
+                    fk(EK_RANGE, "POOL_ADDR out of bounds");
+                slot_ref(f, in.dst) = static_cast<int64_t>(
+                    reinterpret_cast<uintptr_t>(b->data + idx * 8));
+                break;
+            }
+            case IR_ADDR_LOAD: {
+                const uintptr_t addr = static_cast<uintptr_t>(slot_val(f, in.src1));
+                if (!addr) fk(EK_HANDLE, "ADDR_LOAD on null pointer");
+                int64_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const void*>(addr), sizeof(v));
+                slot_ref(f, in.dst) = v;
+                break;
+            }
+            case IR_ADDR_STORE: {
+                const uintptr_t addr = static_cast<uintptr_t>(slot_val(f, in.src1));
+                if (!addr) fk(EK_HANDLE, "ADDR_STORE on null pointer");
+                const int64_t v = slot_val(f, in.dst);
+                std::memcpy(reinterpret_cast<void*>(addr), &v, sizeof(v));
+                break;
+            }
+            case IR_STORE_BYTE: {
+                int64_t why = EK_NONE;
+                MemoryPool::Block* b =
+                    (in.flags & 0x0F)
+                        ? pool_.get_typed(slot_val(f, in.src1), in.flags & 0x0F, why)
+                        : pool_.get(slot_val(f, in.src1));
+                if (why == EK_TYPE)
+                    fk(EK_TYPE, "STORE_BYTE on a handle of the wrong type");
+                if (!b) fk(EK_HANDLE, "STORE_BYTE on invalid handle");
+                const size_t off =
+                    in.imm < 0 ? static_cast<size_t>(slot_val(f, in.src2))
+                               : static_cast<size_t>(in.imm);
+                if (off >= b->size) fk(EK_RANGE, "byte index out of bounds");
+                b->data[off] = static_cast<uint8_t>(slot_val(f, in.dst) & 0xFF);
+                break;
+            }
             case IR_STORE: {
                 int64_t why = EK_NONE;
                 MemoryPool::Block* b =

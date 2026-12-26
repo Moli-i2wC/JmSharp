@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstring>
 #include <cctype>
 #include <map>
@@ -68,6 +69,9 @@ struct VarInfo {
     // `type[]` / `type ts[2]`: descriptors, no storage. The list lives here and
     // in the specialisation key, never in a register or a pool block.
     bool     is_typelist = false;
+    bool     is_const_ref = false;   // `const T&`: read-only alias in this body
+    bool     addressed = false;      // `&x` taken: lives in the stack area
+    int64_t  addr_disp = 0;          // byte displacement in stack_area_
     std::vector<std::string> tlist;
 };
 struct FuncSig {
@@ -504,6 +508,9 @@ private:
     const bool     wide_;
     std::vector<Label>  labels_;
     std::vector<std::pair<size_t, size_t>> loops_;  // (continue, break) labels
+    struct SwitchCtx { size_t done; size_t loop_depth; };
+    std::vector<SwitchCtx> switches_;
+    std::map<std::string, int64_t> addr_disp_;  // variables whose address is taken
     // Active try blocks: exit label + the loop depth they were opened at, so
     // `break` inside a catch exits the try instead of an outer loop.
     // Does this statement (or anything nested) contain `again(wundo)`? A try
@@ -517,6 +524,30 @@ private:
             if (!st->else_body.empty() && contains_wundo(st->else_body)) return true;
         }
         return false;
+    }
+
+    // Find scalar locals whose address is taken (`&x`) so they are placed in
+    // the contiguous stack area and IR_ADDR_OF can hand out a real address.
+    static void scan_addr_expr(const Expr& e, std::unordered_set<std::string>& out) {
+        if (e.kind == ExprKind::Unary && e.op == "&" && e.a &&
+            e.a->kind == ExprKind::Var)
+            out.insert(e.a->name);
+        if (e.a) scan_addr_expr(*e.a, out);
+        if (e.b) scan_addr_expr(*e.b, out);
+        for (const auto& x : e.args) if (x) scan_addr_expr(*x, out);
+    }
+    static void scan_addr_stmt(const Stmt& s, std::unordered_set<std::string>& out) {
+        if (s.expr) scan_addr_expr(*s.expr, out);
+        if (s.index) scan_addr_expr(*s.index, out);
+        for (const auto& x : s.array_init) if (x) scan_addr_expr(*x, out);
+        if (s.init) scan_addr_stmt(*s.init, out);
+        if (s.update) scan_addr_stmt(*s.update, out);
+        for (const auto& x : s.body) if (x) scan_addr_stmt(*x, out);
+        for (const auto& x : s.else_body) if (x) scan_addr_stmt(*x, out);
+    }
+    static void collect_addressed(const std::vector<StmtPtr>& body,
+                                  std::unordered_set<std::string>& out) {
+        for (const auto& s : body) if (s) scan_addr_stmt(*s, out);
     }
 
     struct TryCtx { size_t exit_label; size_t loop_depth; };
@@ -1436,7 +1467,19 @@ private:
                 return false;
         }
     }
+    void require_mutable(const std::string& name, DiagPos p) const {
+        auto it = vars_.find(name);
+        if (it != vars_.end() && it->second.is_const_ref)
+            err(p, ec::kType,
+                "assignment to read-only const reference '" + name + "'");
+    }
     void store_var(const VarInfo& vi, Val v, size_t line) {
+        if (vi.addressed) {
+            auto st = make_inst(IR_STACK_STORE, R(v.reg), 0, 0, vi.addr_disp);
+            st.flags = 1;                 // static byte displacement
+            emit(st);
+            return;
+        }
         if (vi.frame) {
             emit(make_inst(IR_SPILL, 0, R(v.reg), 0, vi.slot));
             if (vi.type == JType::Full)
@@ -1597,9 +1640,12 @@ private:
                 return {d, JType::Float32};
             }
             case ExprKind::FullLit: {
+                // Exact decimal -> Q64.64 was done in the lexer: hi in ival,
+                // fraction bits in ival2. Emitting both halves avoids the f64
+                // round-trip (0.1full used to become 0.10000000000000001full).
                 int d = full_temp(e.line);
-                emit_mov_imm(d, e.ival, true);   // f64 bits; convert at runtime
-                emit(make_inst(IR_FULL_FROM_F64, R(d), R(d), 0, 0));
+                emit_mov_imm(d, e.ival, true);
+                emit_mov_imm(d + 1, e.ival2, true);
                 next_temp_ = d + 2;
                 return {d, JType::Full};
             }
@@ -1851,6 +1897,15 @@ private:
                 auto it = vars_.find(e.name);
                 if (it == vars_.end())
                     err({e.line, e.col}, ec::kUndecl, "undeclared variable '" + e.name + "'");
+                if (it->second.addressed) {
+                    int d = temp(e.line);
+                    auto ld = make_inst(IR_STACK_LOAD, R(d), 0, 0,
+                                        it->second.addr_disp);
+                    ld.flags = 1;
+                    emit(ld);
+                    next_temp_ = d + 1;
+                    return {d, it->second.type, it->second.cls};
+                }
                 if (!it->second.frame) {
                     // Register slot: a read emits NOTHING and consumes NO
                     // temporary. Consumers that need to write allocate a fresh
@@ -1876,22 +1931,118 @@ private:
                 return {d, it->second.type, it->second.cls};
             }
             case ExprKind::Unary: {
-                Val a = eval(*e.a, base);
-                // `*it` / `++it` on an object: a function operator resolved
-                // through @logic, compiled to a direct CALL.
-                if ((e.op == "*" || e.op == "++") && a.type == JType::Obj) {
-                    const std::string* fn = nullptr;
-                    auto ct = class_logic_.find(a.cls);
-                    if (ct != class_logic_.end()) {
-                        auto ot = ct->second.find(e.op);
-                        if (ot != ct->second.end()) fn = &ot->second;
+                // Logic-function operators (`&x`, `*p`, `++x`, `x++`): resolved
+                // at compile time into direct CALLs, inline arithmetic, or
+                // typed-address IR. No runtime dispatch.
+                if (e.op == "&") {
+                    if (e.a->kind == ExprKind::Var) {
+                        auto it = vars_.find(e.a->name);
+                        if (it == vars_.end() || !it->second.addressed ||
+                            it->second.type == JType::Full)
+                            err({e.line, e.col}, ec::kOper,
+                                "address-of needs a stack-addressed scalar variable");
+                        int d = temp(e.line);
+                        emit(make_inst(IR_ADDR_OF, R(d), 0, 0,
+                                       it->second.addr_disp));
+                        next_temp_ = d + 1;
+                        return {d, JType::Ptr, jtype_name(it->second.type)};
                     }
-                    if (!fn)
-                        err({e.line, e.col}, ec::kOper,
-                            "operator " + e.op + " is not defined for class '" +
-                            a.cls + "' (no @logic binding)");
-                    Val r = emit_logic_call1(*fn, a, e.line);
-                    return r;
+                    if (e.a->kind == ExprKind::Index) {
+                        Val b = eval(*e.a->a, base);
+                        require_type(b.type, JType::Valt, {e.line, e.col},
+                                     "address-of pool element");
+                        Val ix = eval(*e.a->b, base);
+                        require_type(ix.type, JType::Int, {e.line, e.col},
+                                     "address-of pool element");
+                        int d = temp(e.line);
+                        emit(make_inst(IR_POOL_ADDR, R(d), R(b.reg), R(ix.reg), -1));
+                        next_temp_ = d + 1;
+                        return {d, JType::Ptr, "valt"};
+                    }
+                    err({e.line, e.col}, ec::kOper,
+                        "address-of needs a variable or a valt subscript");
+                }
+                Val a = eval(*e.a, base);
+                if (e.op == "*") {
+                    if (a.type == JType::Ptr || a.type == JType::TabValtPtr) {
+                        int d = temp(e.line);
+                        if (a.type == JType::TabValtPtr) {
+                            // `tab_valt*` holds a pool handle directly; '*'
+                            // reads the first slot (read-only pool info).
+                            auto ld = make_inst(IR_LOAD, R(d), R(a.reg), 0, 0);
+                            ld.flags = HT_INT;
+                            emit(ld);
+                            next_temp_ = d + 1;
+                            return {d, JType::Int};
+                        }
+                        auto ld = make_inst(IR_ADDR_LOAD, R(d), R(a.reg), 0, 0);
+                        JType vt = JType::Int;
+                        if (a.cls == "str") { ld.flags = HT_STR; vt = JType::Str; }
+                        else if (a.cls == "valt") { ld.flags = HT_INT; vt = JType::Valt; }
+                        emit(ld);
+                        next_temp_ = d + 1;
+                        return {d, vt, a.cls};
+                    }
+                    if (a.type == JType::Obj) {
+                        const std::string* fn = nullptr;
+                        auto ct = class_logic_.find(a.cls);
+                        if (ct != class_logic_.end()) {
+                            auto ot = ct->second.find(e.op);
+                            if (ot != ct->second.end()) fn = &ot->second;
+                        }
+                        if (!fn)
+                            err({e.line, e.col}, ec::kOper,
+                                "operator '*' is not defined for class '" +
+                                a.cls + "' (no @logic binding)");
+                        return emit_logic_call1(*fn, a, e.line);
+                    }
+                    err({e.line, e.col}, ec::kOper,
+                        "unary '*' expects a pointer or an object with @logic binding");
+                }
+                if (e.op == "++" || e.op == "post++") {
+                    if (a.type == JType::Obj) {
+                        const std::string* fn = nullptr;
+                        auto ct = class_logic_.find(a.cls);
+                        if (ct != class_logic_.end()) {
+                            auto ot = ct->second.find(e.op);
+                            if (ot != ct->second.end()) fn = &ot->second;
+                        }
+                        if (!fn)
+                            err({e.line, e.col}, ec::kOper,
+                                "operator '" + e.op + "' is not defined for class '" +
+                                a.cls + "' (no @logic binding)");
+                        return emit_logic_call1(*fn, a, e.line);
+                    }
+                    if (a.type == JType::Int) {
+                        // Built-in implicit @logic for int, folded at compile
+                        // time: prefix returns the new value, "post++" returns
+                        // the old one.
+                        if (e.a->kind != ExprKind::Var)
+                            err({e.line, e.col}, ec::kOper,
+                                "unary '" + e.op + "' needs a variable");
+                        require_mutable(e.a->name, {e.line, e.col});
+                        auto it = vars_.find(e.a->name);
+                        if (it == vars_.end())
+                            err({e.line, e.col}, ec::kUndecl,
+                                "unary '" + e.op + "' on undeclared '" +
+                                e.a->name + "'");
+                        int old = -1;
+                        if (e.op == "post++") {
+                            old = temp(e.line);
+                            emit(make_inst(IR_MOV_REG, R(old), R(a.reg), 0, 0));
+                        }
+                        const int d = dest_of(a, e.line);
+                        auto inc = make_inst(IR_ADD, R(d), R(a.reg), 0, 1);
+                        inc.flags = 1;                 // immediate RHS = 1
+                        emit(inc);
+                        store_var(it->second, {d, JType::Int}, e.line);
+                        next_temp_ = d + 1;
+                        return e.op == "post++" ? Val(old, JType::Int)
+                                                : Val(d, JType::Int);
+                    }
+                    err({e.line, e.col}, ec::kOper,
+                        "unary '" + e.op + "' has no @logic binding for " +
+                        std::string(jtype_name(a.type)));
                 }
                 if (e.op == "-") {
                     // The source must be captured BEFORE choosing the
@@ -3078,30 +3229,33 @@ private:
         // dispatch slot.
         if (e.name.rfind("logic::", 0) == 0 && e.dispatch_seq < 0) {
             const std::string op = e.name.substr(7);
-            if (e.args.size() != 1)
-                err({e.line, e.col}, ec::kArgs,
-                    "logic::" + op + " expects exactly one argument");
-            Val a = eval(*e.args[0], base);
+            // C/C++ unqualified lookup: `using namespace logic` only adds
+            // one-argument @logic candidates alongside ordinary functions.
+            // The arity restriction applies to @logic bindings, never before
+            // ordinary function lookup.
+            Val a;
             const std::string* fn = nullptr;
-            if (a.type == JType::Obj) {
-                auto ct = class_logic_.find(a.cls);
-                if (ct != class_logic_.end()) {
-                    auto ot = ct->second.find(op);
-                    if (ot != ct->second.end()) fn = &ot->second;
+            if (e.args.size() == 1) {
+                a = eval(*e.args[0], base);
+                if (a.type == JType::Obj) {
+                    auto ct = class_logic_.find(a.cls);
+                    if (ct != class_logic_.end()) {
+                        auto ot = ct->second.find(op);
+                        if (ot != ct->second.end()) fn = &ot->second;
+                    }
+                } else {
+                    auto lt = logic_.find(op);
+                    if (lt != logic_.end()) fn = &lt->second;
                 }
-            } else {
-                auto lt = logic_.find(op);
-                if (lt != logic_.end()) fn = &lt->second;
             }
             if (!fn) {
-                // `using namespace logic` prefixes every bare call, so a name
-                // with no binding falls back to an ordinary function.
                 auto plain = sigs_.find(op);
                 if (plain == sigs_.end())
                     err({e.line, e.col}, ec::kOper,
                         "no @logic binding for function operator '" + op +
                         "' on '" +
-                        (a.type == JType::Obj ? a.cls : std::string("scalar")) +
+                        (e.args.size() == 1 && a.type == JType::Obj
+                             ? a.cls : std::string("scalar")) +
                         "', and no function of that name");
                 // Ordinary call, same marshalling as a written one.
                 std::vector<uint32_t> parked;
@@ -3715,7 +3869,12 @@ private:
                 v = coerce(v, decl, {s.line, s.col},
                            "initialiser of '" + s.name + "'");
                 VarInfo vi = alloc_var(decl, s.line);
-                vi.cls = (decl == JType::Obj) ? s.type_name : std::string();
+                vi.cls = (decl == JType::Obj || decl == JType::Ptr)
+                             ? s.type_name : std::string();
+                if (auto ad = addr_disp_.find(s.name); ad != addr_disp_.end()) {
+                    vi.addressed = true;
+                    vi.addr_disp = ad->second;
+                }
                 vars_[s.name] = vi;
                 store_var(vi, v, s.line);
                 // Remember a literal initialiser: the bounded-loop proof needs
@@ -3778,6 +3937,7 @@ private:
                 }
                 if (it == vars_.end())
                     err({s.line, s.col}, ec::kUndecl, "assignment to undeclared variable '" + s.name + "'");
+                require_mutable(s.name, {s.line, s.col});
                 // Self-assignment writes the result into the variable's own
                 // slot; `x = x + 1` then costs one LEA instead of LEA + MOV.
                 // Assign straight into the variable's own slot: `x = x + 1`
@@ -3800,7 +3960,7 @@ private:
                     if (fi >= 0) {
                         if (cur_class_->fields[fi].type != JType::Valt)
                             err({s.line, s.col}, ec::kType,
-                                "indexed assignment needs an valt field; '" +
+                                "indexed assignment needs a valt field; '" +
                                 s.name + "' is " +
                                 jtype_name(cur_class_->fields[fi].type));
                         const int hreg = temp(s.line);
@@ -3840,9 +4000,61 @@ private:
                 }
                 if (it == vars_.end())
                     err({s.line, s.col}, ec::kUndecl, "index assignment to undeclared '" + s.name + "'");
+                require_mutable(s.name, {s.line, s.col});
+                if (it->second.type == JType::Str) {
+                    // `s[i] = <one-char str>` writes one byte in place; the
+                    // string's length is unchanged and out-of-range is caught.
+                    const int hreg = [&]() -> int {
+                        if (!it->second.frame && !it->second.addressed)
+                            return static_cast<int>(it->second.slot);
+                        int d = temp(s.line);
+                        if (it->second.addressed) {
+                            auto ld = make_inst(IR_STACK_LOAD, R(d), 0, 0,
+                                                it->second.addr_disp);
+                            ld.flags = 1;
+                            emit(ld);
+                        } else {
+                            emit(make_inst(IR_RELOAD, R(d), 0, 0,
+                                           it->second.slot));
+                        }
+                        next_temp_ = d + 1;
+                        return d;
+                    }();
+                    const uint32_t hs = spill_value(hreg);
+                    if (s.index->kind == ExprKind::IntLit && s.index->ival >= 0) {
+                        Val v = eval(*s.expr, temp_base_);
+                        require_type(v.type, JType::Str, {s.line, s.col},
+                                     "string indexed assignment");
+                        const int ch = temp(s.line);
+                        emit(make_inst(IR_LOAD_BYTE, R(ch), R(v.reg), 0, 0));
+                        const int rh = reload_value(hs, s.line);
+                        auto st = make_inst(IR_STORE_BYTE, R(ch), R(rh), 0,
+                                            s.index->ival);
+                        st.flags = HT_STR;
+                        emit(st);
+                    } else {
+                        Val idx = eval(*s.index, temp_base_);
+                        require_type(idx.type, JType::Int, {s.line, s.col},
+                                     "subscript");
+                        const uint32_t si = spill_value(idx.reg);
+                        Val v = eval(*s.expr, temp_base_);
+                        require_type(v.type, JType::Str, {s.line, s.col},
+                                     "string indexed assignment");
+                        const uint32_t sv = spill_value(v.reg);
+                        const int rv = reload_value(sv, s.line);
+                        const int ch = temp(s.line);
+                        emit(make_inst(IR_LOAD_BYTE, R(ch), R(rv), 0, 0));
+                        const int rh = reload_value(hs, s.line);
+                        const int ri = reload_value(si, s.line);
+                        auto st = make_inst(IR_STORE_BYTE, R(ch), R(rh), R(ri), -1);
+                        st.flags = HT_STR;
+                        emit(st);
+                    }
+                    break;
+                }
                 if (it->second.type != JType::Valt)
                     err({s.line, s.col}, ec::kType,
-                        "indexed assignment needs an valt base; '" + s.name +
+                        "indexed assignment needs a valt or str base; '" + s.name +
                         "' is " + jtype_name(it->second.type));
                 const bool stack_wr = is_stack_var(s.name);
                 if (stack_wr) {
@@ -3988,6 +4200,7 @@ private:
                     next_temp_ = temp_base_;
                 }
                 const size_t l_done = new_label();
+                switches_.push_back({l_done, loops_.size()});
                 emit_jump(IR_JUMP, 0, l_else);
                 for (size_t i = 0; i < s.body.size(); ++i) {
                     mark(bodies[i]);
@@ -3997,6 +4210,7 @@ private:
                 mark(l_else);
                 gen_scoped(s.else_body);
                 mark(l_done);
+                switches_.pop_back();
                 break;
             }
             case StmtKind::Read: {
@@ -4011,6 +4225,7 @@ private:
                     if (it == vars_.end())
                         err({s.line, s.col}, ec::kUndecl,
                             "cin >> undeclared variable '" + s.name + "'");
+                    require_mutable(s.name, {s.line, s.col});
                     vi = it->second;
                 }
                 switch (vi.type) {
@@ -4040,6 +4255,8 @@ private:
             case StmtKind::MemberAssign: {
                 // `p.x = v`: the object handle is parked while the value is
                 // evaluated, so the value's temporaries cannot clobber it.
+                if (s.index->a && s.index->a->kind == ExprKind::Var)
+                    require_mutable(s.index->a->name, {s.line, s.col});
                 Val b = eval(*s.index->a, temp_base_);
                 const JClass* c = class_of(b.cls);
                 if (!c) err({s.line, s.col}, ec::kType,
@@ -4495,7 +4712,13 @@ private:
             case StmtKind::Break: {
                 const size_t depth =
                     tries_.empty() ? 0 : tries_.back().loop_depth;
-                if (!loops_.empty() && loops_.size() > depth) {
+                // `break` inside a switch case jumps past the switch, not to
+                // an enclosing loop (C/C++ semantics).
+                if (!switches_.empty() &&
+                    switches_.back().loop_depth >= depth &&
+                    loops_.size() <= switches_.back().loop_depth) {
+                    emit_jump(IR_JUMP, 0, switches_.back().done);
+                } else if (!loops_.empty() && loops_.size() > depth) {
                     emit_jump(IR_JUMP, 0, loops_.back().second);
                 } else if (!tries_.empty()) {
                     // `break` inside a catch leaves the try and continues after.
@@ -4515,9 +4738,18 @@ private:
     }
 
     // Conservative reachability: does this statement GUARANTEE a return?
-    // Only `return` and an if/else whose both branches guarantee one count.
-    // Loops never count (they may not run, or may not exit), so this analysis
-    // can reject a function that falls off the end, but never accepts one.
+    // A `while (true)` / `for (;;)` with no `break` never falls through, so it
+    // counts; all other loops still do not. This can only reject a function
+    // that falls off the end, never accept one that can return implicitly.
+    static bool contains_break(const std::vector<StmtPtr>& body) {
+        for (const auto& x : body) {
+            if (!x) continue;
+            if (x->kind == StmtKind::Break) return true;
+            if (contains_break(x->body) || contains_break(x->else_body))
+                return true;
+        }
+        return false;
+    }
     static bool definitely_returns(const Stmt& s) {
         switch (s.kind) {
             case StmtKind::Return: return true;
@@ -4530,6 +4762,11 @@ private:
                 };
                 return block_returns(s.body) && block_returns(s.else_body);
             }
+            case StmtKind::While:
+                return s.expr && s.expr->kind == ExprKind::BoolLit &&
+                       s.expr->bval && !contains_break(s.body);
+            case StmtKind::For:
+                return !s.expr && !contains_break(s.body);
             default: return false;
         }
     }
@@ -4573,6 +4810,95 @@ private:
         }
     }
 
+    static std::string conds_text(const std::vector<JCond>& conds) {
+        std::string s;
+        for (size_t i = 0; i < conds.size(); ++i) {
+            if (i) s += " && ";
+            const JCond& c = conds[i];
+            if (c.kind == JCond::Kind::Defined)
+                s += "#ifdef(" + c.sym + ")";
+            else
+                s += "#if(" + c.sym + c.op + std::to_string(c.value) + ")";
+        }
+        return s;
+    }
+
+    static std::string complex_item_text(const JComplexItem& it) {
+        using K = JComplexItem::Kind;
+        switch (it.kind) {
+            case K::Str: return "\"" + it.text + "\"";
+            case K::Brace: {
+                std::string s = "{";
+                bool first = true;
+                for (const auto& n : it.names) {
+                    if (!first) s += ",";
+                    s += n; first = false;
+                }
+                for (const auto& kv : it.binds) {
+                    if (!first) s += ",";
+                    s += kv.first + ":" + kv.second; first = false;
+                }
+                return s + "}";
+            }
+            case K::Angle:
+                return "<" + (it.type == JType::Obj
+                                  ? it.type_name
+                                  : std::string(jtype_name(it.type))) + ">";
+            case K::Cond: return conds_text(it.conds);
+            case K::TypeParam: return "typename " + it.type_param;
+            case K::Int:
+                return it.text == "tag" ? "tag(" + std::to_string(it.ival) + ")"
+                                        : std::to_string(it.ival);
+            case K::Bool: return it.bval ? "true" : "false";
+            case K::Nested: {
+                std::string s = "[";
+                for (size_t i = 0; i < it.nested.size(); ++i) {
+                    if (i) s += ", ";
+                    s += complex_item_text(it.nested[i]);
+                }
+                return s + "]";
+            }
+            case K::Ident: return it.text;
+        }
+        return {};
+    }
+
+    static std::string complex_text(const JComplexList& list) {
+        std::string s = "[";
+        for (size_t i = 0; i < list.items.size(); ++i) {
+            if (i) s += ", ";
+            s += complex_item_text(list.items[i]);
+        }
+        return s + "]";
+    }
+
+    // A sp_logic belongs to class `cls` when its owner is that class (Env /
+    // Template) or its compound list explicitly references it via <ClassName>,
+    // $Core::ClassName[::...] or a bare ClassName identifier.
+    static bool sp_logic_for_class(const JSpLogic& sl, const std::string& cls) {
+        if ((sl.owner == JSpLogic::Owner::Env ||
+             sl.owner == JSpLogic::Owner::Template) &&
+            sl.owner_name == cls)
+            return true;
+        const std::string qualified = "$Core::" + cls;
+        auto item_hits = [&](const JComplexItem& it, auto& self) -> bool {
+            using K = JComplexItem::Kind;
+            if (it.kind == K::Angle)
+                return it.type == JType::Obj && it.type_name == cls;
+            if (it.kind == K::Ident)
+                return it.text == cls || it.text == qualified ||
+                       it.text.compare(0, qualified.size() + 2, qualified + "::") == 0;
+            if (it.kind == K::Nested) {
+                for (const auto& n : it.nested)
+                    if (self(n, self)) return true;
+            }
+            return false;
+        };
+        for (const auto& it : sl.args.items)
+            if (item_hits(it, item_hits)) return true;
+        return false;
+    }
+
     // One complete description per emitted class. Ids are assigned in name
     // order, so the same source always produces byte-identical `.cls` files.
     void build_class_descs() {
@@ -4605,6 +4931,13 @@ private:
             bool pad = d.tail_pad != 0;
             for (const auto& fd : d.fields) pad = pad || fd.pad_before != 0;
             if (pad) d.flags |= CLASS_HAS_PADDING;
+            // JCLS v2: carry the sp_logic attributes attached to this class so
+            // an external main program can compile against a library class.
+            // Empty sp_logics keeps emitting JCLS v1 for old loaders.
+            for (const auto& sl : m_.sp_logics) {
+                if (sp_logic_for_class(sl, c->name))
+                    d.sp_logics.emplace_back(sl.owner_name, complex_text(sl.args));
+            }
             out_.classes.push_back(std::move(d));
         }
     }
@@ -4648,6 +4981,16 @@ private:
                 const int64_t d = stack_total_;
                 stack_vars_[kv.first] = {sid++, d};
                 stack_total_ += ((kv.second + 7) & ~7LL);
+            }
+        }
+        addr_disp_.clear();
+        {
+            std::unordered_set<std::string> taken;
+            collect_addressed(f.body_ref ? *f.body_ref : f.body, taken);
+            for (const auto& name : taken) {
+                if (stack_vars_.count(name) || addr_disp_.count(name)) continue;
+                addr_disp_[name] = stack_total_;
+                stack_total_ += 8;
             }
         }
         ret_type_ = resolve_param(f.ret, f.ret_name, fn_name_, f.line);
@@ -4718,9 +5061,16 @@ private:
             // back to a frame slot otherwise. Holder slots are above the call
             // window, so these copies can never clobber a pending argument.
             VarInfo vi = alloc_var(ptype, f.line);
+            vi.is_const_ref = f.params[i].is_const_ref;
             // An object parameter carries its class name; without it the body
-            // cannot resolve `p.field`.
-            if (ptype == JType::Obj) vi.cls = f.params[i].type_name;
+            // cannot resolve `p.field`. A pointer carries its pointee name.
+            if (ptype == JType::Obj || ptype == JType::Ptr)
+                vi.cls = f.params[i].type_name;
+            if (auto ad = addr_disp_.find(f.params[i].name);
+                ad != addr_disp_.end()) {
+                vi.addressed = true;
+                vi.addr_disp = ad->second;
+            }
             vars_[f.params[i].name] = vi;
             store_var(vi, {arg_reg, ptype}, f.line);
             arg_reg += pair ? 2 : 1;

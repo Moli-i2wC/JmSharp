@@ -417,6 +417,8 @@ bool rv_supports_opcode(uint8_t op) {
         case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
         case IR_CALL: case IR_RET: case IR_RET_VOID:
         case IR_STACK_AREA: case IR_STACK_LOAD: case IR_STACK_STORE:
+        case IR_ADDR_OF: case IR_POOL_ADDR: case IR_ADDR_LOAD:
+        case IR_ADDR_STORE: case IR_STORE_BYTE:
         case IR_TABLE_ADD: case IR_TABLE_JUMP:
             return true;
         default:

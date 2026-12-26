@@ -292,6 +292,16 @@ enum IROpcode : uint8_t {
     // check, so byte access gets its own instruction. src1 = handle, imm or
     // src2 = byte offset; flags = expected HandleType (0 = legacy).
     IR_LOAD_BYTE = 0xB6,
+    // Pointer / typed-address operations (C-style &x / *p). Pointers are
+    // encoded int64 pseudo-addresses so the handle sandbox stays intact:
+    //   0x1000_0000_0000_0000 | (stack_id << 32) | byte_disp   (stack slot)
+    //   0x2000_0000_0000_0000 | (pool_index << 16) | slot_idx  (pool slot)
+    // `tab_valt*` holds a pool handle directly; '*' reads slot 0 of it.
+    IR_ADDR_OF    = 0xC0,       // dst = address of stack slot: src1=stack_id, imm=disp
+    IR_POOL_ADDR  = 0xC1,       // dst = address of pool slot: src1=handle, imm>=0 or src2 (imm=-1)
+    IR_ADDR_LOAD  = 0xC2,       // dst = 64-bit value at address src1; flags=expected HandleType
+    IR_ADDR_STORE = 0xC3,       // dst = value, src1 = address; flags=expected HandleType
+    IR_STORE_BYTE = 0xC4,       // dst = byte value, src1 = str handle, imm>=0 or src2 (imm=-1)
 
     IR_STR_LIT = 0xB0,
 
@@ -680,6 +690,10 @@ struct ClassDesc {
     uint16_t    flags = 0;         // ClassFlags
     std::vector<ClassFieldDesc> fields;
     uint32_t    tail_pad = 0;
+    // JCLS v2 extension: sp_logic attributes carried by this class so a
+    // library's consumer can compile against them. Empty => written as v1,
+    // which older loaders read unchanged.
+    std::vector<std::pair<std::string, std::string>> sp_logics;
 };
 
 // A symbol this module calls but does not define. `virtual_index` is the
@@ -995,6 +1009,11 @@ inline const char* opcode_name(uint8_t op) {
         case IR_STACK_STORE: return "STACK_STORE";
         case IR_STACK_AREA: return "STACK_AREA";
         case IR_LOAD_BYTE: return "LOAD_BYTE";
+        case IR_ADDR_OF: return "ADDR_OF";
+        case IR_POOL_ADDR: return "POOL_ADDR";
+        case IR_ADDR_LOAD: return "ADDR_LOAD";
+        case IR_ADDR_STORE: return "ADDR_STORE";
+        case IR_STORE_BYTE: return "STORE_BYTE";
         case IR_FREE: return "FREE";
         case IR_TABLE_JUMP: return "TABLE_JUMP";
         case IR_TABLE_ADD: return "TABLE_ADD";

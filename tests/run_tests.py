@@ -12,6 +12,7 @@ import os
 import json
 import re
 import subprocess
+import struct
 import sys
 import time
 
@@ -531,13 +532,14 @@ def run_typename_check():
     bad = BUILD / "_unknown_label.jms"
     bad.write_text("@entri\nclass X { @main int main() { return 3; } };\n",
                    encoding="utf-8")
-    r = invoke(["build", str(bad), str(BUILD / "_unknown_label.msrt")])
-    if "unknown logic label" not in (r.stdout + r.stderr):
-        raise AssertionError("a misspelt label must warn: %s"
+    r = invoke(["build", str(bad), str(BUILD / "_unknown_label.msrt")],
+               expect_ok=False)
+    if r.returncode == 0 or "unknown logic label" not in (r.stdout + r.stderr):
+        raise AssertionError("a misspelt label must be rejected: %s"
                              % (r.stdout + r.stderr))
     src.unlink(missing_ok=True)
     bad.unlink(missing_ok=True)
-    print("  $typename aliases        OK  (chain resolves, label warning)")
+    print("  $typename aliases        OK  (chain resolves, label is a hard error)")
     return 1
 
 
@@ -2959,6 +2961,142 @@ def invoke(args, expect_ok=True, stdin=None, env=None):
     return r
 
 
+def run_syntax_fix_guards():
+    """Regression guards for the 21 syntax-audit findings (JMS_SYNTAX_AUDIT.html).
+
+    Positive cases check the exact expected runtime result; negative cases
+    check the diagnostic text and that compilation is rejected.
+    """
+    d = BUILD / "syntax_fix"
+    d.mkdir(exist_ok=True)
+    n = 0
+
+    def ok(name, src, want):
+        nonlocal n
+        s = d / (name + ".jms")
+        o = d / (name + ".msrt")
+        s.write_text(src.strip() + "\n", encoding="utf-8")
+        invoke(["build", str(s), str(o)])
+        out = invoke(["run", str(o)]).stdout
+        m = re.search(r"result\s*=\s*(-?\d+)", out)
+        if not m or int(m.group(1)) != want:
+            raise AssertionError("syntax fix %s: expected %d, got %s" %
+                                 (name, want, out.strip()))
+        n += 1
+
+    def bad(name, src, diag):
+        nonlocal n
+        s = d / (name + ".jms")
+        o = d / (name + ".msrt")
+        s.write_text(src.strip() + "\n", encoding="utf-8")
+        r = invoke(["build", str(s), str(o)], expect_ok=False)
+        if r.returncode == 0 or diag not in (r.stdout + r.stderr):
+            raise AssertionError("syntax fix %s: expected diagnostic %r, got %s" %
+                                 (name, diag, (r.stdout + r.stderr).strip()))
+        n += 1
+
+    # 01: const block scope + shadowing; leak is rejected
+    ok("const_shadow",
+       "int main() { const N = 1; { const N = 2; return N; } return 0; }", 2)
+    bad("const_leak", "int main() { { const N = 7; } return N; }",
+        "undeclared variable 'N'")
+    # 02: using namespace logic is block-scoped; arity falls back to functions
+    ok("using_logic_scope", """
+int add(int a, int b) { return a + b; }
+int main() { { using namespace logic; } return add(2, 3); }
+""", 5)
+    # 03: $typename valt / chained aliases / $typename double
+    ok("typename_valt", """
+$typename myv = valt;
+$typename D = double;
+int main() { myv p = alloc(2); D x = 1.5; return alen(p) + to_int(x); }
+""", 3)
+    # 04: string interpolation inherits consts and real diagnostic line
+    ok("interp_const", """
+int main() { const N = 5; str s = `v=${N}`; return len(s); }
+""", 3)
+    # 05: prefix/postfix ++ on ints (compile-time folded)
+    ok("plusplus_int", """
+int main() {
+    int i = 0; ++i; i++;
+    for (; i < 5; i++) { }
+    return i;
+}
+""", 5)
+    # 06: #field numeric diagnostics include line/col
+    bad("ffi_bad_number", """
+#useFFI({ { abi: "c", lib: "ffi_sample" } })
+#field c bad xyz 8 i64
+int main() { return 1; }
+""", "invalid offset 'xyz'")
+    # 07: mpit is rejected in every type position
+    bad("mpit_param", "mpit f(mpit p) { return p; } int main() { return 1; }",
+        "'mpit' is not a type")
+    bad("mpit_local", "int main() { mpit p = alloc(2); return alen(p); }",
+        "'mpit' is the runtime kernel's memory manager")
+    # 10: const T& is a real read-only reference
+    bad("const_ref_write", "void f(const int& x) { x = 9; } "
+        "int main() { int a = 1; f(a); return a; }",
+        "assignment to read-only const reference 'x'")
+    # 12: switch break
+    ok("switch_break", """
+int main() {
+    int x = 1;
+    switch (x) { case 1: { break; }, else: { return 0; } }
+    return 1;
+}
+""", 1)
+    # 13: unknown @label is a hard error
+    bad("unknown_label", "@entyr\nint main() { return 7; }", "unknown logic label")
+    # 14: scientific notation + exact decimal -> Q64.64
+    ok("sci_and_full", """
+int main() {
+    f64 x = 1e5;
+    full a = 0.1full;
+    full b = 0.10000000000000001full;
+    if (a == b) { return 0; }
+    if (!(to_f64(1.5full) == 1.5)) { return 0; }
+    return to_int(x) / 100000;
+}
+""", 1)
+    # 15: str indexed assignment writes one byte
+    ok("str_index_write", """
+int main() { str s = "abc"; s[0] = "A"; if (s[0] == 65) { return 1; } return 0; }
+""", 1)
+    # 16: independent pointer types parse and work
+    ok("pointer_types", """
+int main() {
+    int x = 7;
+    int* p = &x;
+    return *p;
+}
+""", 7)
+    # sp_logic: unified ~> compound list + JCLS v2 export/parse round trip
+    lib = d / "sp_logic_lib.jms"
+    bd = d / "bundle"
+    bd.mkdir(exist_ok=True)
+    lib.write_text("""
+class Pair { int a; int b; }
+@logic
+int pair_eq(Pair x, Pair y) { if (x.a == y.a) { return 1; } return 0; } ~> ["==", {x, y}, <Pair>];
+""".strip() + "\n", encoding="utf-8")
+    cli = [str(BIN), "-build", str(lib), str(bd), "--lib"]
+    r = subprocess.run(cli, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("sp_logic library build failed: %s" % (r.stdout + r.stderr))
+    cls = bd / "classes" / "Pair.cls"
+    if not cls.is_file():
+        raise AssertionError("JCLS v2 class file was not emitted")
+    raw = cls.read_bytes()
+    if raw[:4] != b"JCLS" or struct.unpack_from("<I", raw, 4)[0] != 2:
+        raise AssertionError("expected JCLS v2 with sp_logic section")
+    if b'["==", {x,y}, <Pair>]' not in raw:
+        raise AssertionError("sp_logic attribute missing from Pair.cls")
+    n += 1
+    print("  syntax audit fixes          OK  (%d checks)" % n)
+    return n
+
+
 def main():
     global BIN
     ap = argparse.ArgumentParser(description="JMS end-to-end regression tests")
@@ -3103,7 +3241,8 @@ def main():
                + run_riscv64_dispatch_emu_check()
                + run_multiarch_holder_emu_check()
                + run_lsp_layer_check()
-               + run_backend_plugin_abi_check())
+               + run_backend_plugin_abi_check()
+               + run_syntax_fix_guards())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 
