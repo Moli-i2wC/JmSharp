@@ -142,6 +142,9 @@ jobs:
           ./build/jms build examples/lang_change_v2.jms build/lang_change_v2.msrt >/dev/null
           python3 tests/bench/arm64_dispatch_emu_check.py ./build/jms build/lang_change_v2.msrt 42
           python3 tests/bench/riscv64_dispatch_emu_check.py ./build/jms build/lang_change_v2.msrt 42
+          # P2 callee-saved holder slots (r8..r15) across inline CALL/DISPATCH.
+          python3 tests/bench/multiarch_holder_emu_check.py ./build/jms build/lang_change_v2.msrt arm64 110
+          python3 tests/bench/multiarch_holder_emu_check.py ./build/jms build/lang_change_v2.msrt riscv64 110
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |

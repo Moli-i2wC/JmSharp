@@ -483,10 +483,37 @@
     与 caller-save 恢复、ARM64 热路径跳转目标与冷 resolver 负值判断、
     RISC-V `bgeu` 操作数顺序。
 
+## ARM64 / RISC-V 被调保存 holder 槽位修复（2026-12-26，ARM64 r42 / RISC-V r7）
+- 真机 CI 诊断：Linux ARM64 与 macOS arm64 上 `lang_change_v2` 的
+  `native` 返回 `844424930131970 (0x3000000000002)`、`steps = 4`，而
+  `template` 返回 `110`、`steps = 45`；x86 双引擎均为 `110`、`steps = 4`。
+- 根因：编译器将 IR 槽位 `>= kHolderBase (8)` 视为被调函数保存的 holder
+  （`main` 在两次 `CALL Damage$result` 之间把 `loaded` 放在 r9）。x86 上
+  8/9 落在 callee-saved GPR（r14/r15），10..15 落在按调用分层的帧槽；
+  而 ARM64/RISC-V 后端将所有 IR 槽位映射到全局 `ctx->regs[]`，内联
+  `CALL`/`DISPATCH` 进入 `Damage$result` 后其 `MOV_REG r9 <- r0` 直接
+  覆盖了调用方 `main` 的 r9，导致最终返回对象句柄而非 `110`。
+- 修复：
+  - `backend_arm64.cpp`（r41→r42）：新增 `a64_holder_mask`，函数序言在
+    硬件栈保存该函数引用的 r8..r15（底部 64 字节、16 字节对齐，使用 x1
+    作暂存以免破坏入参 x0 与返回值 x0），每个 epilogue（含 `IR_RET`、
+    `IR_RET_VOID` 与共享错误块）对称恢复。
+  - `backend_riscv.cpp`（r6→r7）：`rv_holder_mask` + `rv_prologue` /
+    `rv_epilogue` 同样在栈上保存/恢复被引用的 r8..r15（用 t0 暂存，
+    不破坏 a0 入参与返回值）。
+- 回归守护：新增 `tests/bench/multiarch_holder_emu_check.py`，把全部函数的
+  真实发射字节按 `execute_program` 方式链接并打 BL/JAL 补丁，在 Unicorn
+  中从 C++ entry 完整执行 `lang_change_v2`（合成 `$load/$unload`、
+  `POOL_ALLOC` 与 flat dispatch 表），断言 `result = 110`、零错误、两次
+  `IR_DISPATCH` 走热路径且 `service_step` 恰好 4 次。接入
+  `tests/run_tests.py` 的 `run_multiarch_holder_emu_check()` 与 Linux x64 CI。
+- 本地全量回归：`95 examples + 129 guards passed`。
+
 ## 状态
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
 布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
 RISC-V 阶段 11/12/13/14/15 最小发射器、内联 CALL、DIV/REM、移位、栈数组、
-堆 LOAD/STORE 与 TABLE_ADD/TABLE_JUMP 已闭环；x86 r40 / ARM64 r41 /
-RISC-V r6 的跨平台内联 `IR_DISPATCH` 亦已闭环。
+堆 LOAD/STORE 与 TABLE_ADD/TABLE_JUMP 已闭环；x86 r40 / ARM64 r42 /
+RISC-V r7 的跨平台内联 `IR_DISPATCH` 与 ARM64/RISC-V 被调保存 holder
+槽位语义亦已闭环。

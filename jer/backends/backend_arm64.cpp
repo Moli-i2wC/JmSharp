@@ -38,32 +38,74 @@ constexpr uint64_t a64BlockStride = sizeof(MemoryPool::Block);
 // alignment at public interfaces and callee-saved x19/x20/x29/x30 preserved.
 constexpr uint8_t A64_CTX = 19, A64_FRAME = 20;
 
+// IR slots >= kHolderBase (8) are variable holders. On x86 they live in
+// callee-saved GPRs (r14/r15) or per-call frame layers, so a callee never
+// clobbers the caller's holder. ARM64 keeps every IR slot in the single
+// global ctx->regs[] array, so an inline BL CALL / BLR DISPATCH would let
+// the callee overwrite the caller's live r8..r15. Save the holder slots
+// referenced by this function on the hardware stack in its prologue and
+// restore them in every epilogue, giving the same callee-saved semantics.
+uint16_t a64_holder_mask(const LoadedFunction& fn) {
+    uint16_t mask = 0;
+    for (const IRInst& in : fn.insts) {
+        const uint8_t ops[3] = {
+            static_cast<uint8_t>(reg_index(in.dst)),
+            static_cast<uint8_t>(reg_index(in.src1)),
+            static_cast<uint8_t>(reg_index(in.src2))
+        };
+        for (int k = 0; k < 3; ++k) {
+            // DISPATCH.src1 holds the di immediate, POOL_ALLOC.src1 the class.
+            if ((k == 1) && (in.opcode == IR_DISPATCH ||
+                             in.opcode == IR_POOL_ALLOC)) continue;
+            if (ops[k] >= 8) mask |= static_cast<uint16_t>(1u << ops[k]);
+        }
+    }
+    return mask;
+}
+
 // Only the C++ entry receives (ctx, frame_base) in x0/x1. Inline BL CALL
 // targets inherit x19/x20 from their caller, so reloading them would destroy
 // the live context. They still save x29/x30 because BL clobbers LR.
-void a64_prologue(a64::Code& e, bool is_entry) {
+// When holder_mask != 0 the bottom 64 bytes of the frame hold the saved
+// holder slots (8 x 8 bytes, 16-byte aligned), above which sit x19/x20 and
+// x29/x30.
+void a64_prologue(a64::Code& e, bool is_entry, uint16_t holder_mask) {
+    const int32_t extra = holder_mask ? 64 : 0;
+    const int32_t base = (is_entry ? 32 : 16) + extra;
+    e.emit(a64::subi(31, 31, static_cast<uint16_t>(base)));
+    e.emit(a64::stp_u(29, 30, 31, base - 16));
     if (is_entry) {
-        e.emit(a64::subi(31, 31, 32));                // sub sp,sp,#32
-        e.emit(a64::stp_u(29, 30, 31, 16));           // stp x29,x30,[sp,#16]
-        e.emit(a64::stp_u(A64_CTX, A64_FRAME, 31, 0));// stp x19,x20,[sp]
+        e.emit(a64::stp_u(A64_CTX, A64_FRAME, 31, extra));
         // NOTE: `add x19,x0,x0` would DOUBLE x0 (2*ctx)! A64 mov-from-reg
         // uses the zero register as second source: add x19, x0, xzr.
         e.emit(a64::addreg(A64_CTX, 0, 31));          // x19 = x0 + 0 = ctx
         e.emit(a64::addreg(A64_FRAME, 1, 31));        // x20 = x1 + 0 = frame
-    } else {
-        e.emit(a64::subi(31, 31, 16));                // sub sp,sp,#16
-        e.emit(a64::stp_u(29, 30, 31, 0));            // stp x29,x30,[sp]
+    }
+    int idx = 0;
+    for (uint8_t i = 8; i < SLOT_COUNT; ++i) {
+        if (!(holder_mask & (1u << i))) continue;
+        // x1 is scratch here: x0 carries the incoming argument on non-entry
+        // calls and must stay intact until the callee's first IR_LOAD.
+        e.emit(a64::ldr_u(1, A64_CTX, kRegOff + i * 8));
+        e.emit(a64::str_u(1, 31, idx * 8));
+        ++idx;
     }
 }
-void a64_epilogue(a64::Code& e, bool is_entry) {
-    if (is_entry) {
-        e.emit(a64::ldp_u(A64_CTX, A64_FRAME, 31, 0));// ldp x19,x20,[sp]
-        e.emit(a64::ldp_u(29, 30, 31, 16));           // ldp x29,x30,[sp,#16]
-        e.emit(a64::addi(31, 31, 32));                // add sp,sp,#32
-    } else {
-        e.emit(a64::ldp_u(29, 30, 31, 0));            // ldp x29,x30,[sp]
-        e.emit(a64::addi(31, 31, 16));                // add sp,sp,#16
+void a64_epilogue(a64::Code& e, bool is_entry, uint16_t holder_mask) {
+    int idx = 0;
+    for (uint8_t i = 8; i < SLOT_COUNT; ++i) {
+        if (!(holder_mask & (1u << i))) continue;
+        // x0 holds the return value here; restore holders via x1.
+        e.emit(a64::ldr_u(1, 31, idx * 8));
+        e.emit(a64::str_u(1, A64_CTX, kRegOff + i * 8));
+        ++idx;
     }
+    const int32_t extra = holder_mask ? 64 : 0;
+    const int32_t base = (is_entry ? 32 : 16) + extra;
+    if (is_entry)
+        e.emit(a64::ldp_u(A64_CTX, A64_FRAME, 31, extra));
+    e.emit(a64::ldp_u(29, 30, 31, base - 16));
+    e.emit(a64::addi(31, 31, static_cast<uint16_t>(base)));
     e.emit(a64::RET);
 }
 // Inline CALL: x20 is the current frame layer base. Check it against
@@ -441,8 +483,9 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
     const bool inline_load = !std::getenv("JMS_NO_INLINE_LOAD");
     const bool inline_store = !has_wundo && !std::getenv("JMS_NO_INLINE_STORE");
 
+    const uint16_t holder_mask = a64_holder_mask(fn);
     a64::Code e;
-    a64_prologue(e, is_entry);
+    a64_prologue(e, is_entry, holder_mask);
     std::vector<size_t> error_fixups;
     std::vector<std::pair<size_t, uint32_t>> call_patches;
     // Phase 4: map each IR pc to the word index of its first emitted insn,
@@ -578,12 +621,12 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
             case IR_RET:
                 a64_load_slot(e, s1);                       // x0 = result
                 e.emit(a64::str_u(0, A64_CTX, a64ResultOff)); // ctx->result
-                a64_epilogue(e, is_entry);
+                a64_epilogue(e, is_entry, holder_mask);
                 break;
             case IR_RET_VOID:
                 e.emit(a64::movz(0, 0, 0));
                 e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
-                a64_epilogue(e, is_entry);
+                a64_epilogue(e, is_entry, holder_mask);
                 break;
             case IR_CALL: {
                 const uint32_t callee = static_cast<uint32_t>(in.imm);
@@ -821,7 +864,7 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
     ir_word[fn.insts.size()] = e.here();
     e.emit(a64::movz(0, 0, 0));
     e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
-    a64_epilogue(e, is_entry);
+    a64_epilogue(e, is_entry, holder_mask);
     for (const auto& fx : branch_fixups) {
         const size_t target = (fx.target_pc >= 0 &&
                                static_cast<size_t>(fx.target_pc) <= fn.insts.size())
@@ -858,7 +901,7 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
         e.emit(a64::str_u(0, A64_CTX, a64ErrorOff, false));   // str w0,[x19+error]
         e.emit(a64::movz(0, 0, 0));
         e.emit(a64::str_u(0, A64_CTX, a64ResultOff));
-        a64_epilogue(e, is_entry);
+        a64_epilogue(e, is_entry, holder_mask);
         for (size_t at : error_fixups) e.patch_cbz(at, err);
     }
 
@@ -887,10 +930,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT | JBF_AARCH64;
     std::memcpy(info.platform_id, "A64_", 4);
     std::memcpy(info.platform_fp, arm64_desc().platform_fp.data(), 16);
-    info.translator_rev = 41;
+    info.translator_rev = 42;
     info.name = "arm64/AAPCS64";
     info.subset_name = "AArch64 deterministic subset";
-    info.revision = "r41";
+    info.revision = "r42";
     return info;
 }
 

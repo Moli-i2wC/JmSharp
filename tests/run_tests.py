@@ -2813,6 +2813,37 @@ def run_riscv64_dispatch_emu_check():
     return 1
 
 
+def run_multiarch_holder_emu_check():
+    """P2: full linked code-page holder preservation on ARM64 and RISC-V.
+
+    IR slots >= 8 are callee-saved on x86 but live in the single global
+    ctx->regs[] array on ARM64/RISC-V. Run the whole lang_change_v2 program
+    from its C++ entry (two CALLs into Damage$result, each with an inline
+    IR_DISPATCH) in Unicorn to catch caller-slot clobbering that a
+    single-function dispatch test cannot see.
+    """
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "holder emu")
+        return 0
+    img = BUILD / "lang_change_v2.msrt"
+    invoke(["build", str(EXAMPLES / "lang_change_v2.jms"), str(img)])
+    for arch in ("arm64", "riscv64"):
+        r = subprocess.run(
+            [sys.executable,
+             str(ROOT / "tests" / "bench" / "multiarch_holder_emu_check.py"),
+             str(BIN), str(img), arch, "110"],
+            capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AssertionError("%s holder emu check failed: %s\n%s"
+                                 % (arch, r.stdout, r.stderr[-300:]))
+        print("  %-24s OK  (callee-saved holders, Unicorn)"
+              % ("%s holder emu" % arch))
+    return 2
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -3051,6 +3082,7 @@ def main():
                + run_inline_dispatch_check()
                + run_arm64_dispatch_emu_check()
                + run_riscv64_dispatch_emu_check()
+               + run_multiarch_holder_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

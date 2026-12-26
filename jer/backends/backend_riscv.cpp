@@ -91,27 +91,67 @@ struct RvFix {
     bool is_j;
 };
 
+// IR slots >= 8 are variable holders: x86 keeps them in callee-saved GPRs or
+// per-call frame layers, but RV64 keeps every IR slot in the single global
+// ctx->regs[] array. Save the holder slots referenced by this function on the
+// hardware stack in its prologue and restore them in every epilogue so an
+// inline CALL / DISPATCH callee cannot clobber the caller's live holders.
+uint16_t rv_holder_mask(const LoadedFunction& fn) {
+    uint16_t mask = 0;
+    for (const IRInst& in : fn.insts) {
+        const uint8_t ops[3] = {
+            static_cast<uint8_t>(reg_index(in.dst)),
+            static_cast<uint8_t>(reg_index(in.src1)),
+            static_cast<uint8_t>(reg_index(in.src2))
+        };
+        for (int k = 0; k < 3; ++k) {
+            if ((k == 1) && (in.opcode == IR_DISPATCH ||
+                             in.opcode == IR_POOL_ALLOC)) continue;
+            if (ops[k] >= 8) mask |= static_cast<uint16_t>(1u << ops[k]);
+        }
+    }
+    return mask;
+}
+
 // Only the C++ entry receives (ctx, frame_base) in a0/a1. Inline CALL
 // targets inherit s0/s1 from their caller, so reloading them would destroy
 // the live frame layer. They still save ra/s0/s1 because CALL clobbers RA.
-Code rv_prologue(bool is_entry) {
+// When holder_mask != 0 the bottom 64 bytes of the frame hold the saved
+// holder slots (8 x 8 bytes, 16-byte aligned).
+Code rv_prologue(bool is_entry, uint16_t holder_mask) {
+    const int32_t extra = holder_mask ? 64 : 0;
     Code e;
-    e.emit(rv64::addi(RV_SP, RV_SP, -32));
-    e.emit(rv64::sd(RV_RA, RV_SP, 24));
-    e.emit(rv64::sd(RV_S0, RV_SP, 16));
-    e.emit(rv64::sd(RV_S1, RV_SP, 8));
+    e.emit(rv64::addi(RV_SP, RV_SP, -(32 + extra)));
+    e.emit(rv64::sd(RV_RA, RV_SP, 24 + extra));
+    e.emit(rv64::sd(RV_S0, RV_SP, 16 + extra));
+    e.emit(rv64::sd(RV_S1, RV_SP, 8 + extra));
     if (is_entry) {
         e.emit(rv64::addi(RV_S0, RV_A0, 0));
         e.emit(rv64::addi(RV_S1, RV_A1, 0));
     }
+    int idx = 0;
+    for (uint8_t i = 8; i < SLOT_COUNT; ++i) {
+        if (!(holder_mask & (1u << i))) continue;
+        e.emit(rv64::ld(RV_T0, RV_S0, static_cast<int32_t>(slot_off(i))));
+        e.emit(rv64::sd(RV_T0, RV_SP, idx * 8));
+        ++idx;
+    }
     return e;
 }
 
-void rv_epilogue(Code& e) {
-    e.emit(rv64::ld(RV_S1, RV_SP, 8));
-    e.emit(rv64::ld(RV_S0, RV_SP, 16));
-    e.emit(rv64::ld(RV_RA, RV_SP, 24));
-    e.emit(rv64::addi(RV_SP, RV_SP, 32));
+void rv_epilogue(Code& e, uint16_t holder_mask) {
+    int idx = 0;
+    for (uint8_t i = 8; i < SLOT_COUNT; ++i) {
+        if (!(holder_mask & (1u << i))) continue;
+        e.emit(rv64::ld(RV_T0, RV_SP, idx * 8));
+        e.emit(rv64::sd(RV_T0, RV_S0, static_cast<int32_t>(slot_off(i))));
+        ++idx;
+    }
+    const int32_t extra = holder_mask ? 64 : 0;
+    e.emit(rv64::ld(RV_S1, RV_SP, 8 + extra));
+    e.emit(rv64::ld(RV_S0, RV_SP, 16 + extra));
+    e.emit(rv64::ld(RV_RA, RV_SP, 24 + extra));
+    e.emit(rv64::addi(RV_SP, RV_SP, 32 + extra));
     e.emit(rv64::ret());
 }
 
@@ -397,7 +437,8 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
     const bool inline_load = !std::getenv("JMS_NO_INLINE_LOAD");
     const bool inline_store = !has_wundo && !std::getenv("JMS_NO_INLINE_STORE");
 
-    Code e = rv_prologue(is_entry);
+    const uint16_t holder_mask = rv_holder_mask(fn);
+    Code e = rv_prologue(is_entry, holder_mask);
     std::vector<size_t> ir_word(fn.insts.size() + 1, 0);
     struct RvTableFix {
         size_t table_word;
@@ -750,12 +791,12 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
             case IR_RET:
                 rv_load_slot(e, s1, RV_A0);
                 e.emit(rv64::sd(RV_A0, RV_S0, kResultOff));
-                rv_epilogue(e);
+                rv_epilogue(e, holder_mask);
                 break;
             case IR_RET_VOID:
                 e.emit(rv64::addi(RV_A0, RV_ZERO, 0));
                 e.emit(rv64::sd(RV_ZERO, RV_S0, kResultOff));
-                rv_epilogue(e);
+                rv_epilogue(e, holder_mask);
                 break;
             default:
                 // Everything else uses the exact service slow path.
@@ -785,7 +826,7 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
         e.emit(rv64::addi(RV_T0, RV_ZERO, 2));
         e.emit(rv64::sw(RV_T0, RV_S0, kErrorOff));
         e.emit(rv64::sd(RV_ZERO, RV_S0, kResultOff));
-        rv_epilogue(e);
+        rv_epilogue(e, holder_mask);
         for (size_t at : error_fixups) e.patch_b(at, err);
     }
 
@@ -809,10 +850,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT;
     std::memcpy(info.platform_id, "RV64", 4);
     std::memcpy(info.platform_fp, riscv_desc().platform_fp.data(), 16);
-    info.translator_rev = 6;
+    info.translator_rev = 7;
     info.name = "riscv64/LP64D";
     info.subset_name = "RV64I/M deterministic subset";
-    info.revision = "r6";
+    info.revision = "r7";
     return info;
 }
 const JmsBackendInfo kInfo = make_info();
