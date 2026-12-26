@@ -156,9 +156,21 @@ target_include_directories(jms_jer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_par
 target_link_libraries(jms_jer PUBLIC jms_core jms_common jms_libffi
     ${JMS_BACKEND_LIBS})
 
-# Unified CLI: build / dump / run / trace / selftest.
+# Pipe Layer: self-developed cross-platform named-pipe IPC (Windows Named Pipe
+# / POSIX Unix domain socket), framing with JMP1 + CRC32.
+add_library(jms_pipe STATIC pipe/pipe.cpp)
+target_link_libraries(jms_pipe PUBLIC jms_core)
+
+# LSP Layer: independent analysis layer producing the compact JLSF short file,
+# bridged over the Pipe Layer. It reads the front end but is not linked into
+# the runtime (JER).
+add_library(jms_lsp STATIC
+    lsp/lsp_short.cpp lsp/lsp_layer.cpp lsp/lsp_bridge.cpp)
+target_link_libraries(jms_lsp PUBLIC jms_jdk jms_pipe)
+
+# Unified CLI: build / dump / run / trace / selftest / lsp-*.
 add_executable(jms cli/main.cpp)
-target_link_libraries(jms PRIVATE jms_jdk jms_jer ${CMAKE_DL_LIBS})
+target_link_libraries(jms PRIVATE jms_jdk jms_jer jms_lsp jms_pipe ${CMAKE_DL_LIBS})
 if(JMS_LIBFFI_DLL)
     add_custom_command(TARGET jms POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

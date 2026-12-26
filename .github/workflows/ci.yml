@@ -145,6 +145,8 @@ jobs:
           # P2 callee-saved holder slots (r8..r15) across inline CALL/DISPATCH.
           python3 tests/bench/multiarch_holder_emu_check.py ./build/jms build/lang_change_v2.msrt arm64 110
           python3 tests/bench/multiarch_holder_emu_check.py ./build/jms build/lang_change_v2.msrt riscv64 110
+          # LSP Layer: JLSF v1 short file + self-developed cross-platform pipe.
+          python3 tests/lsp_layer_check.py ./build/jms examples/lang_change_v2.jms
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |

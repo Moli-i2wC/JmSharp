@@ -4,6 +4,9 @@
 #include "jer/disasm.h"
 #include "jer/runtime.h"
 #include "jer/backend_registry.h"
+#include "lsp/lsp_layer.h"
+#include "lsp/lsp_short.h"
+#include "lsp/lsp_bridge.h"
 #include "common/archive.h"
 #include "common/classfile.h"
 
@@ -89,6 +92,15 @@ int usage(bool ok) {
        << "  jms bench <file.msrt> [--engine=native|template] [--iters=N] [--warmup=M]\n"
        << "            [--json]                     in-process timing (no startup cost)\n"
        << "  jms backends                           list ABI v1 JER backend plugins\n"
+       << "  jms lsp-gen <in.jms> <out.jlsf> [--no-diag]\n"
+       << "                                         LSP Layer: emit JLSF v1 short file\n"
+       << "  jms lsp-query <in.jlsf> <kind> [line] [col]\n"
+       << "                                         query definition/references/hover/\n"
+       << "                                         completion/documentSymbol/diagnostics\n"
+       << "  jms lsp-bridge [--pipe=jms-lsp] [--once]\n"
+       << "                                         LSP JSON-RPC bridge over JMS Pipe Layer\n"
+       << "  jms lsp-bridge --client [--pipe=jms-lsp]\n"
+       << "                                         bridge stdio <-> named pipe (JMP1 frames)\n"
        << "  jms selftest                           built-in end-to-end smoke test\n";
     return ok ? 0 : 1;
 }
@@ -1196,6 +1208,103 @@ int cmd_backends() {
     return backend_selftest_all() ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// LSP Layer commands: generate / query JLSF short files, run the LSP proxy.
+// ---------------------------------------------------------------------------
+int cmd_lsp_gen(int argc, char** argv) {
+    if (argc < 3) {
+        std::cerr << "usage: jms lsp-gen <in.jms> [-o <out.jlsf>] [--no-diag]\n";
+        return 1;
+    }
+    std::string in = argv[2], out;
+    lsp::AnalyzeOptions opts;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-o" && i + 1 < argc) out = argv[++i];
+        else if (a.rfind("--out=", 0) == 0) out = a.substr(6);
+        else if (a == "--no-diag") opts.compile_diagnostics = false;
+        else if (a.empty() || a[0] != '-') out = a;
+        else {
+            std::cerr << "unknown lsp-gen option: " << a << "\n";
+            return 1;
+        }
+    }
+    if (out.empty()) {
+        const auto dot = in.rfind('.');
+        out = (dot == std::string::npos ? in : in.substr(0, dot)) + ".jlsf";
+    }
+    const std::string source = read_text(in);
+    lsp::ShortFile sf;
+    std::string err;
+    if (!lsp::analyze_jms_source(source, in, sf, opts, &err)) {
+        std::cerr << "lsp-gen failed: " << err << "\n";
+        return 1;
+    }
+    const auto bytes = lsp::serialize_short(sf);
+    std::ofstream f(out, std::ios::binary);
+    if (!f) {
+        std::cerr << "cannot write: " << out << "\n";
+        return 1;
+    }
+    f.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    if (!f.good()) {
+        std::cerr << "write failed: " << out << "\n";
+        return 1;
+    }
+    std::cout << out << "  " << lsp::short_file_stats_json(sf, bytes.size()) << "\n";
+    return 0;
+}
+
+int cmd_lsp_query(int argc, char** argv) {
+    if (argc < 4) {
+        std::cerr << "usage: jms lsp-query <in.jlsf> <kind> [line] [col]\n";
+        return 1;
+    }
+    std::ifstream f(argv[2], std::ios::binary);
+    if (!f) {
+        std::cerr << "cannot open: " << argv[2] << "\n";
+        return 1;
+    }
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)),
+                                     std::istreambuf_iterator<char>());
+    lsp::ShortFile sf;
+    std::string err;
+    if (!lsp::parse_short(bytes, sf, &err)) {
+        std::cerr << "lsp-query failed: " << err << "\n";
+        return 1;
+    }
+    const uint32_t line = argc > 4 ? static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 10)) : 1;
+    const uint32_t col  = argc > 5 ? static_cast<uint32_t>(std::strtoul(argv[5], nullptr, 10)) : 1;
+    std::cout << lsp::query_short_json(sf, argv[3], line, col) << "\n";
+    return 0;
+}
+
+int cmd_lsp_bridge(int argc, char** argv) {
+    lsp::BridgeConfig cfg;
+    bool client = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a.rfind("--pipe=", 0) == 0) cfg.name = a.substr(7);
+        else if (a.rfind("--name=", 0) == 0) cfg.name = a.substr(7);
+        else if (a == "--client") client = true;
+        else if (a == "--once") cfg.once = true;
+        else if (a == "--no-diag") cfg.compile_diagnostics = false;
+        else {
+            std::cerr << "unknown lsp-bridge option: " << a << "\n";
+            return 1;
+        }
+    }
+    std::string err;
+    const int rc = client ? lsp::run_lsp_pipe_client(cfg.name, &err)
+                          : lsp::run_lsp_bridge(cfg, &err);
+    if (rc != 0) {
+        std::cerr << "lsp-bridge failed: " << err << "\n";
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1214,8 +1323,12 @@ int main(int argc, char** argv) {
         if (cmd == "native")   return cmd_native(argc, argv);
         if (cmd == "bench")    return cmd_bench(argc, argv);
         if (cmd == "stress")   return cmd_stress(argc, argv);
-        if (cmd == "backends") return cmd_backends();
-        if (cmd == "selftest") return cmd_selftest();
+        if (cmd == "backends")  return cmd_backends();
+        if (cmd == "lsp-gen")   return cmd_lsp_gen(argc, argv);
+        if (cmd == "lsp-query") return cmd_lsp_query(argc, argv);
+        if (cmd == "lsp-bridge" || cmd == "lsp-proxy")
+            return cmd_lsp_bridge(argc, argv);
+        if (cmd == "selftest")  return cmd_selftest();
         std::cerr << "unknown command: " << cmd << "\n";
         return usage(false);
     } catch (const std::exception& e) {

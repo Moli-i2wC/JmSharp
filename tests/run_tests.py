@@ -2844,6 +2844,25 @@ def run_multiarch_holder_emu_check():
     return 2
 
 
+def run_lsp_layer_check():
+    """LSP Layer: JLSF v1 short file + self-developed cross-platform pipe.
+
+    Generates and queries the compact short file, checks CRC32 corruption
+    rejection, then drives a full LSP JSON-RPC session (initialize, didOpen,
+    definition, references, hover, completion, documentSymbol, semanticTokens,
+    jms/shortFile.binary, shutdown/exit) over JMP1 named-pipe frames.
+    """
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "lsp_layer_check.py"),
+         str(BIN), str(EXAMPLES / "lang_change_v2.jms")],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("lsp layer/pipe check failed: %s\n%s"
+                             % (r.stdout[-600:], r.stderr[-600:]))
+    print(r.stdout.strip())
+    return 1
+
+
 def run_backend_plugin_abi_check():
     """JER/compiler separation: frozen C ABI v1 + IR protocol v6 negotiation.
 
@@ -3083,6 +3102,7 @@ def main():
                + run_arm64_dispatch_emu_check()
                + run_riscv64_dispatch_emu_check()
                + run_multiarch_holder_emu_check()
+               + run_lsp_layer_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

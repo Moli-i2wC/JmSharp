@@ -22,7 +22,8 @@ SRCS=(
   common/classfile.cpp jer/runtime.cpp jer/ffi.cpp jer/native.cpp jer/filesys.cpp
   jer/backend_registry.cpp jer/backends/rwx.cpp jer/backends/backend_x64.cpp
   jer/backends/backend_arm64.cpp jer/backends/backend_riscv.cpp
-  jer/archive.cpp jer/disasm.cpp jdk/superalloc.cpp jdk/recur_opt.cpp jdk/stack_array.cpp jdk/range_opt.cpp cli/main.cpp
+  jer/archive.cpp jer/disasm.cpp jdk/superalloc.cpp jdk/recur_opt.cpp jdk/stack_array.cpp jdk/range_opt.cpp
+  pipe/pipe.cpp lsp/lsp_short.cpp lsp/lsp_layer.cpp lsp/lsp_bridge.cpp cli/main.cpp
 )
 OBJDIR=$(mktemp -d)
 trap 'rm -rf "$OBJDIR"' EXIT
