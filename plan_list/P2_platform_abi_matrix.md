@@ -512,6 +512,39 @@
   Windows MSVC），ARM64 真机 `native == template == 110` 与
   `JMS_NO_INLINE_DISPATCH=1` 回退检查均通过。
 
+## 全维度极致验证与文档收口（2026-12-26）
+- **干净全量构建与回归**：`JOBS=8 ./build.sh` 从零构建 `build/jms.exe`（RC=0）；
+  `python3 tests/run_tests.py --bin build/jms.exe` 得
+  `95 examples + 129 guards passed`。
+- **云端 10 轮四维基准**（`workflow_dispatch` run `51910313667`，提交 `d040f47`，
+  Linux x64 / SysV，逐轮同轮校准、每轮清 UMP 缓存；证据
+  `docs/bench/CLEAN_LINUX_2026-12-26_10rounds.txt`）：
+  | 维度 | best JMS/C | median JMS/C |
+  |---|---|---|
+  | arith | 80.3% | 91.4% |
+  | branch | 87.0% | 90.1% |
+  | sparse | 153.7% | 161.0% |
+  | calls | 493.1% | 527.5% |
+  四个维度全部达到 70%+ 目标；arith 从此前 r30 的 82.7% 推到中位 91.4%，
+  branch 从 83.9% 推到 87.0–90.1%，sparse 稳定超过 C，calls 为 C 的约 5 倍。
+- **云端全平台 CI**：`51910313667` 五个 job 全绿（Linux x64 native SysV、
+  Linux ARM64、macOS arm64、Windows MSVC、Linux x64 10 轮基准）；
+  `51908872644`（`a9dccc0`）与 `51909268827`（`d040f47`）亦全绿。
+- **本地全 suite 证据**（`docs/bench/LOCAL_2026-12-26_suites.json`，
+  `--suite=all --rounds=10 --json`，全部 RC=0）：
+  `abi.parity=true`；`footprint.arith` 映像 339 B / 机器码 425 B
+  （`gcc -O2` 二进制 77404 B）；`io-demote` 全部布尔断言为真；
+  `platform` 默认 ARM64/RISC-V 显式拒绝、五项旧回退 +
+  `JMS_NO_INLINE_DISPATCH` 全部 `result=120`。
+  另附 `docs/bench/LOCAL_2026-12-26_4d_10rounds.txt`（10 轮四维对比 +
+  冷编译时间 11.26–15.19x + `tests/bench.py --check --soft`）。
+  `docs/benchmarks.json` 保留为历史软基线（`--soft` 不设门禁），
+  当前结论以本节的干净 10 轮证据为准。
+- **文档收口**：`plan_list/README.md` 的 P2 状态更新为 done；
+  `README.md` 顶部补当前进度指引（第 10–12 节保留为历史记录）；
+  `tests/bench/platform_probe.py` 补齐 `JMS_NO_INLINE_DISPATCH` 回退与
+  opt-in 发射器说明。白皮书正文按「规范不妥协」原则未改。
+
 ## 状态
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
@@ -519,4 +552,4 @@
 RISC-V 阶段 11/12/13/14/15 最小发射器、内联 CALL、DIV/REM、移位、栈数组、
 堆 LOAD/STORE 与 TABLE_ADD/TABLE_JUMP 已闭环；x86 r40 / ARM64 r42 /
 RISC-V r7 的跨平台内联 `IR_DISPATCH` 与 ARM64/RISC-V 被调保存 holder
-槽位语义亦已闭环。
+槽位语义亦已闭环。全维度 10 轮云端基准、全 suite 与文档收口完成。

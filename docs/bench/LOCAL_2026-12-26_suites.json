@@ -1,0 +1,202 @@
+{
+  "suite": "all",
+  "rounds": 10,
+  "results": {
+    "core": {
+      "suite": "core",
+      "rounds": 10,
+      "raw": "round 1:  calib 10.468 ms   arith C 15.852 JMS 3.990   branch C 1.128 JMS 13.024   sparse C 5.433 JMS 15.208   calls C 91.514 JMS 0.247\nround 2:  calib 3.597 ms   arith C 6.092 JMS 3.999   branch C 1.256 JMS 3.955   sparse C 2.139 JMS 4.171   calls C 0.419 JMS 0.229\nround 3:  calib 3.618 ms   arith C 6.229 JMS 7.774   branch C 1.095 JMS 3.653   sparse C 2.276 JMS 5.036   calls C 0.405 JMS 0.242\nround 4:  calib 3.977 ms   arith C 5.954 JMS 7.490   branch C 1.069 JMS 5.765   sparse C 2.237 JMS 4.771   calls C 0.497 JMS 0.228\nround 5:  calib 3.653 ms   arith C 6.139 JMS 5.362   branch C 1.450 JMS 2.346   sparse C 2.350 JMS 6.243   calls C 0.457 JMS 0.239\nround 6:  calib 3.595 ms   arith C 5.682 JMS 3.914   branch C 1.091 JMS 2.217   sparse C 2.358 JMS 4.268   calls C 0.433 JMS 0.227\nround 7:  calib 3.487 ms   arith C 5.841 JMS 4.151   branch C 1.094 JMS 2.374   sparse C 2.424 JMS 4.138   calls C 0.409 JMS 0.230\nround 8:  calib 4.001 ms   arith C 5.693 JMS 4.179   branch C 1.183 JMS 2.485   sparse C 2.329 JMS 5.008   calls C 0.387 JMS 0.245\nround 9:  calib 3.524 ms   arith C 5.894 JMS 5.397   branch C 1.191 JMS 2.176   sparse C 2.354 JMS 4.748   calls C 0.388 JMS 0.296\nround 10:  calib 3.768 ms   arith C 6.152 JMS 4.944   branch C 1.507 JMS 2.266   sparse C 2.368 JMS 4.492   calls C 0.415 JMS 0.239\n\nper-round ratio (C and JMS measured in the SAME round):\n  round 1:  load 3.00x!   arith 397.2%   branch   8.7%   sparse  35.7%   calls 36990.3%\n  round 2:  load 1.03x    arith 152.3%   branch  31.8%   sparse  51.3%   calls 183.0%\n  round 3:  load 1.04x    arith  80.1%   branch  30.0%   sparse  45.2%   calls 167.6%\n  round 4:  load 1.14x    arith  79.5%   branch  18.5%   sparse  46.9%   calls 218.4%\n  round 5:  load 1.05x    arith 114.5%   branch  61.8%   sparse  37.6%   calls 191.5%\n  round 6:  load 1.03x    arith 145.2%   branch  49.2%   sparse  55.3%   calls 190.7%\n  round 7:  load 1.00x    arith 140.7%   branch  46.1%   sparse  58.6%   calls 178.1%\n  round 8:  load 1.15x    arith 136.2%   branch  47.6%   sparse  46.5%   calls 158.2%\n  round 9:  load 1.01x    arith 109.2%   branch  54.7%   sparse  49.6%   calls 131.1%\n  round 10:  load 1.08x    arith 124.4%   branch  66.5%   sparse  52.7%   calls 173.4%\n\nbest (min per-round ratio):\n  case           C ms     JMS ms    JMS/C   median\n  arith         5.954      7.490    79.5%   136.2%  (native)\n  branch        1.128     13.024     8.7%    47.6%  (native)\n  sparse        5.433     15.208    35.7%    49.6%  (native)\n  calls         0.388      0.296   131.1%   183.0%  (native)\n\nnote: '!' marks a round pulled by background load; n/a = outside the native subset. `median` shows the spread: a wide gap between it and the best means the case is load-sensitive (arith, which carries a 20-40 cycle IDIV, is the usual one).\n"
+    },
+    "ffi-blackbox": {
+      "suite": "ffi-blackbox",
+      "rounds": 10,
+      "library": "ffi_sample.dll",
+      "cold": {
+        "p50_us": 1046.55,
+        "min_us": 999.8,
+        "mean_us": 1639.97,
+        "sd_us": 1744.1
+      },
+      "warm": {
+        "p50_us": 103.35,
+        "min_us": 64.6,
+        "mean_us": 112.82,
+        "sd_us": 27.718
+      },
+      "amortized": {
+        "p50_us": 275.833,
+        "min_us": 250.95,
+        "mean_us": 385.162,
+        "sd_us": 299.591
+      },
+      "cold_over_warm": 10.13,
+      "c_baseline": {
+        "suite": "ffi-blackbox-c",
+        "cold_us": 0.004,
+        "warm_us": 0.003,
+        "amortized_us": 0.003,
+        "result": 7.0,
+        "phases_us": [
+          0.004,
+          0.003,
+          0.003,
+          0.003,
+          0.003,
+          0.003
+        ]
+      },
+      "jms_noop_warm_us": 83,
+      "ffi_boundary_warm_us": 20.35,
+      "ffi_boundary_clamped": false,
+      "ffi_boundary_over_c_warm": 6783.33,
+      "jms_warm_over_c_warm": 34450.0,
+      "jms_amortized_over_c_warm": 91944.5,
+      "note": "COLD=first execute() of a fresh JER (dlopen/dlsym/cif setup paid once); WARM=second execute() of the same JER (cached); AMORTIZED=mean of all 6 calls. C baseline calls the same DLL function through a raw pointer; JMS no-op is the same JER without an FFI call, so ffi_boundary_warm_us = warm - noop isolates the FFI cost. Cold/Warm are measured at least twice per round by design. This is the real FFI boundary cost -- unrelated to the fib(24) compile-time rewrite behind the calls dimension."
+    },
+    "io-demote": {
+      "suite": "io-demote",
+      "rounds": 10,
+      "demote_us": {
+        "p50": 1.4,
+        "p99": 4.2
+      },
+      "load_us": {
+        "p50": 1.4,
+        "p99": 1.6
+      },
+      "data_nullptr_after_demote": true,
+      "handle_stable": true,
+      "demote_idempotent": true,
+      "pin_blocks_demote": true,
+      "strict_cold_access_reports_error": true,
+      "strict_load_recovers": true,
+      "disk_flash": false,
+      "flash_write_ops": 0,
+      "flash_read_ops": 0,
+      "flash_write_bytes": 0,
+      "flash_read_bytes": 0,
+      "note": "JMS_FLASH_DISK=1 enables real files; default keeps the RAM-only FLASH container"
+    },
+    "platform": {
+      "suite": "platform",
+      "matrix": {
+        "win64": {
+          "emitter": true,
+          "unresolved_line": "platform=x86-64/win64  budget=8  fp=5838365F0000001A0001010800000000  translated=3  unresolved=0  static_thunks=0  inline_calls=3"
+        },
+        "sysv": {
+          "emitter": true,
+          "unresolved_line": "platform=x86-64/sysv  budget=8  fp=5838365F0000001A0000010800000000  translated=3  unresolved=0  static_thunks=0  inline_calls=3"
+        },
+        "arm64": {
+          "emitter": false,
+          "unresolved_line": "platform=arm64 (no emitter yet)  budget=8  fp=4136345F0000001A0000010800000000  translated=0  unresolved=3  static_thunks=0  inline_calls=0"
+        },
+        "riscv": {
+          "emitter": false,
+          "unresolved_line": "platform=riscv64 (no emitter yet)  budget=8  fp=525636340000001A0000010800000000  translated=0  unresolved=3  static_thunks=0  inline_calls=0"
+        }
+      },
+      "native_refusal": {
+        "arm64": {
+          "refused": true
+        },
+        "riscv": {
+          "refused": true
+        }
+      },
+      "runtime_fallbacks": {
+        "JMS_NO_INLINE_LOAD": {
+          "ok": true,
+          "result": "result = 120"
+        },
+        "JMS_NO_INLINE_STORE": {
+          "ok": true,
+          "result": "result = 120"
+        },
+        "JMS_NO_INLINE_DISPATCH": {
+          "ok": true,
+          "result": "result = 120"
+        },
+        "JMS_NO_DIV32": {
+          "ok": true,
+          "result": "result = 120"
+        },
+        "JMS_NO_CALL_STACK": {
+          "ok": true,
+          "result": "result = 120"
+        },
+        "JMS_NO_UMP": {
+          "ok": true,
+          "result": "result = 120"
+        }
+      },
+      "known_broken": {
+        "JMS_OLD_ABI": "legacy diagnostic toggle: it re-enables the pre-CALL sync-in that clobbers argument registers; NOT a supported fallback. Use --engine=template instead."
+      },
+      "template_result": "engine = template",
+      "note": "By default only x86-64 win64/sysv have emitters; ARM64/RISC-V explicitly refuse native execution (INV-1, TRACK_UNRESOLVED). Opt-in emitters JMS_ARM64_EMITTER=1 / JMS_RISCV_EMITTER=1 enable AArch64/RV64 machine code; see plan_list/P2. Build-time fallbacks (JMS_NO_WIDE_REGS / JMS_NO_TABLE_ADD / JMS_NO_STACK_ARRAY / JMS_NO_RANGE_OPT / JMS_NO_RECUR_OPT / JMS_NO_SUPERALLOC) require rebuilding the image and are covered by tests/run_tests.py."
+    },
+    "abi": {
+      "suite": "abi",
+      "cases": {
+        "ffi_variadic": {
+          "template": "result = 1",
+          "native": "result = 1"
+        },
+        "ffi_struct": {
+          "template": "result = 1",
+          "native": "result = 1"
+        },
+        "ffi_marshal": {
+          "template": "result = 1",
+          "native": "result = 1"
+        },
+        "ffi_callback": {
+          "template": "result = 1",
+          "native": "result = 1"
+        },
+        "ffi_cb_struct": {
+          "template": "result = 1",
+          "native": "result = 1"
+        },
+        "ffi_layout": {
+          "template": "result = 1",
+          "native": "result = 1"
+        },
+        "ffi_intrusive": {
+          "template": "result = 1",
+          "native": "result = 1"
+        }
+      },
+      "parity": true,
+      "note": "Engine parity on real libffi calls: varargs, struct by value, union, mixed f64/f32/i32 and reverse callbacks."
+    },
+    "footprint": {
+      "suite": "footprint",
+      "cases": {
+        "arith": {
+          "jms_image_bytes": 339,
+          "jms_native_code_bytes": 425,
+          "c_binary_bytes": 77404
+        },
+        "branch": {
+          "jms_image_bytes": 464,
+          "jms_native_code_bytes": 783,
+          "c_binary_bytes": 77404
+        },
+        "sparse": {
+          "jms_image_bytes": 971,
+          "jms_native_code_bytes": 1529,
+          "c_binary_bytes": 77422
+        },
+        "calls": {
+          "jms_image_bytes": 507,
+          "jms_native_code_bytes": 621,
+          "c_binary_bytes": 77916
+        }
+      },
+      "note": "Static sizes: .msrt image, emitted native code, gcc -O2 binary. All deterministic; lower is better. RSS is host-specific and reported separately in CI."
+    }
+  }
+}

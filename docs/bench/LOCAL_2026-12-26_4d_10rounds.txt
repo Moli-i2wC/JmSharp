@@ -1,0 +1,63 @@
+round 1:  calib 3.811 ms   arith C 5.182 JMS 3.960   branch C 1.130 JMS 1.931   sparse C 2.227 JMS 3.209   calls C 0.467 JMS 0.228
+round 2:  calib 3.762 ms   arith C 5.460 JMS 3.781   branch C 1.089 JMS 1.908   sparse C 2.215 JMS 3.924   calls C 0.232 JMS 0.270
+round 3:  calib 3.786 ms   arith C 5.847 JMS 4.314   branch C 1.222 JMS 1.835   sparse C 2.259 JMS 2.997   calls C 0.385 JMS 0.233
+round 4:  calib 3.468 ms   arith C 5.487 JMS 3.476   branch C 1.193 JMS 1.794   sparse C 2.214 JMS 4.210   calls C 0.232 JMS 0.184
+round 5:  calib 3.517 ms   arith C 4.856 JMS 5.771   branch C 1.062 JMS 2.274   sparse C 2.165 JMS 3.956   calls C 0.419 JMS 0.221
+round 6:  calib 3.934 ms   arith C 6.540 JMS 5.548   branch C 1.455 JMS 3.949   sparse C 2.195 JMS 6.879   calls C 0.397 JMS 0.153
+round 7:  calib 3.889 ms   arith C 6.171 JMS 4.372   branch C 1.134 JMS 1.617   sparse C 3.080 JMS 3.358   calls C 0.450 JMS 0.188
+round 8:  calib 4.011 ms   arith C 5.573 JMS 5.347   branch C 1.086 JMS 1.735   sparse C 2.167 JMS 4.022   calls C 0.423 JMS 0.241
+round 9:  calib 3.570 ms   arith C 6.269 JMS 3.694   branch C 0.979 JMS 1.673   sparse C 2.772 JMS 4.603   calls C 0.320 JMS 0.224
+round 10:  calib 3.490 ms   arith C 4.837 JMS 3.522   branch C 1.039 JMS 1.455   sparse C 2.129 JMS 2.558   calls C 0.279 JMS 0.145
+
+per-round ratio (C and JMS measured in the SAME round):
+  round 1:  load 1.10x    arith 130.9%   branch  58.5%   sparse  69.4%   calls 204.9%
+  round 2:  load 1.08x    arith 144.4%   branch  57.1%   sparse  56.5%   calls  86.0%
+  round 3:  load 1.09x    arith 135.5%   branch  66.6%   sparse  75.4%   calls 165.2%
+  round 4:  load 1.00x    arith 157.8%   branch  66.5%   sparse  52.6%   calls 126.4%
+  round 5:  load 1.01x    arith  84.1%   branch  46.7%   sparse  54.7%   calls 189.8%
+  round 6:  load 1.13x    arith 117.9%   branch  36.8%   sparse  31.9%   calls 258.8%
+  round 7:  load 1.12x    arith 141.1%   branch  70.1%   sparse  91.7%   calls 239.7%
+  round 8:  load 1.16x    arith 104.2%   branch  62.6%   sparse  53.9%   calls 175.8%
+  round 9:  load 1.03x    arith 169.7%   branch  58.5%   sparse  60.2%   calls 142.8%
+  round 10:  load 1.01x    arith 137.3%   branch  71.4%   sparse  83.2%   calls 192.5%
+
+best (min per-round ratio):
+  case           C ms     JMS ms    JMS/C   median
+  arith         4.856      5.771    84.1%   137.3%  (native)
+  branch        1.455      3.949    36.8%    62.6%  (native)
+  sparse        2.195      6.879    31.9%    60.2%  (native)
+  calls         0.232      0.270    86.0%   189.8%  (native)
+
+note: '!' marks a round pulled by background load; n/a = outside the native subset. `median` shows the spread: a wide gap between it and the best means the case is load-sensitive (arith, which carries a 20-40 cycle IDIV, is the usual one).
+
+compile time (min of 10 cold runs, ms):
+  case        gcc -O2  jms build    JMS/gcc
+  arith         462.9       35.7     12.97x
+  branch        487.6       39.4     12.39x
+  sparse        396.5       35.2     11.26x
+  calls         530.5       34.9     15.19x
+
+WARNING: p50 outside 3.0x baseline:
+  arith/native: baseline 28.9 us, now 3601.9 us (x124.63)
+  loop/template: baseline 4.8 us, now 21.8 us (x4.54)
+  loop/native: baseline 32.1 us, now 203.1 us (x6.33)
+  lang_f32/native: baseline 45.1 us, now 296.9 us (x6.58)
+  hot_int/native: baseline 1289.9 us, now 183.9 us (x0.14)
+linearity check: 10 -> 110 iterations cost x10.8 (startup excluded)
+
+case           engine        p50_us     p95_us   steps/op    ns/step
+branch         template     83580.1    83580.1    3000007       27.9
+branch         native        1628.1     1628.1          0        0.0
+sparse         template    193801.0   193801.0    6945075       27.9
+sparse         native        2820.9     2820.9          3   940300.0
+calls          template        19.9       20.5        173      115.0
+calls          native         142.2      152.2         23     6182.6
+arith          native        3601.9     3739.8          0        0.0
+loop           template        21.8       29.2         68      320.6
+loop           native         203.1      526.4         21     9671.4
+core_calls     template        18.7       24.1         57      328.1
+core_calls     native          85.0      176.5          0        0.0
+lang_f32       template        33.3       36.1         86      387.2
+lang_f32       native         296.9      549.1         16    18556.2
+hot_int        template      7459.6     7606.2     400005       18.6
+hot_int        native         183.9      206.9          0        0.0

@@ -54,7 +54,8 @@ tpl = subprocess.run([str(exe), "run", str(img), "--engine=template"],
 # Runtime fallbacks for old/special environments. Each must keep the same
 # observable result as the default native path on an emitter platform.
 FALLBACKS = ("JMS_NO_INLINE_LOAD", "JMS_NO_INLINE_STORE",
-             "JMS_NO_DIV32", "JMS_NO_CALL_STACK", "JMS_NO_UMP")
+             "JMS_NO_INLINE_DISPATCH", "JMS_NO_DIV32",
+             "JMS_NO_CALL_STACK", "JMS_NO_UMP")
 fallbacks = {}
 for name in FALLBACKS:
     fenv = dict(env)
@@ -77,8 +78,11 @@ print(json.dumps({"suite": "platform", "matrix": matrix,
                   },
                   "template_result": tpl.stdout.strip().splitlines()[-1]
                                      if tpl.stdout.strip() else "",
-                  "note": "Only x86-64 win64/sysv have emitters. ARM64/RISC-V "
-                          "are explicit refusals; see plan_list/P2. "
+                  "note": "By default only x86-64 win64/sysv have emitters; "
+                          "ARM64/RISC-V explicitly refuse native execution "
+                          "(INV-1, TRACK_UNRESOLVED). Opt-in emitters "
+                          "JMS_ARM64_EMITTER=1 / JMS_RISCV_EMITTER=1 enable "
+                          "AArch64/RV64 machine code; see plan_list/P2. "
                           "Build-time fallbacks (JMS_NO_WIDE_REGS / "
                           "JMS_NO_TABLE_ADD / JMS_NO_STACK_ARRAY / "
                           "JMS_NO_RANGE_OPT / JMS_NO_RECUR_OPT / "

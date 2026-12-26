@@ -6,6 +6,11 @@
 > 接口、语法与映像格式**随时可能变动**。
 >
 > 用法速查与完整细节见 `res/USAGE.md`；预发布说明见 `docs/PRE_RELEASE_v0.1.0.md`。
+>
+> **当前进度（2026-12-26）**：下方第 10–12 节为对应阶段的历史记录；最新的多平台
+> 机器码/ABI 状态、内联发射与四平台 CI 结论见 `plan_list/P2_platform_abi_matrix.md`，
+> 实测证据见 `docs/bench/CLEAN_LINUX_2026-12-26_10rounds.txt` 与
+> `docs/bench/LOCAL_2026-12-26_suites.json`。
 
 # JmSharp — JMS 最小架构实现（标准执行框架）
 
