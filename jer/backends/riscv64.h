@@ -86,6 +86,15 @@ inline uint32_t srli(uint8_t rd, uint8_t rs1, uint8_t sh) {
 inline uint32_t srai(uint8_t rd, uint8_t rs1, uint8_t sh) {
     return i(0x400u | (sh & 63), rs1, 5, rd, OP_IMM);
 }
+inline uint32_t sllv(uint8_t rd, uint8_t rs1, uint8_t rs2) {
+    return r(0x00, rs2, rs1, 1, rd, OP);
+}
+inline uint32_t srlv(uint8_t rd, uint8_t rs1, uint8_t rs2) {
+    return r(0x00, rs2, rs1, 5, rd, OP);
+}
+inline uint32_t srav(uint8_t rd, uint8_t rs1, uint8_t rs2) {
+    return r(0x20, rs2, rs1, 5, rd, OP);
+}
 inline uint32_t lui(uint8_t rd, uint32_t imm20) {
     return u(imm20, rd, OP_LUI);
 }
@@ -124,6 +133,9 @@ inline uint32_t ld(uint8_t rd, uint8_t rs1, int32_t off) {
 }
 inline uint32_t lw(uint8_t rd, uint8_t rs1, int32_t off) {
     return i(off, rs1, 2, rd, OP_LOAD);
+}
+inline uint32_t lbu(uint8_t rd, uint8_t rs1, int32_t off) {
+    return i(off, rs1, 4, rd, OP_LOAD);
 }
 inline uint32_t sw(uint8_t rs2, uint8_t rs1, int32_t off) {
     return s(off, rs2, rs1, 2, OP_STORE);

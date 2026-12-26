@@ -77,6 +77,8 @@ if "AND" in ops: expect_groups.append(("and",))
 if "OR" in ops: expect_groups.append(("or",))
 if "XOR" in ops or "NOT" in ops: expect_groups.append(("xor", "not"))
 if "ICMP" in ops: expect_groups.append(("slt",))
+if "SHL" in ops: expect_groups.append(("slli", "sll"))
+if "SHR" in ops: expect_groups.append(("srai", "sra"))
 for group in expect_groups:
     if not any(w in mnemonics for w in group):
         print(json.dumps({"suite": "riscv64-emu",

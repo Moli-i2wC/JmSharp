@@ -2521,6 +2521,7 @@ def run_riscv64_emu_check():
     cases = [
         ("tests/bench/riscv64_min.jms", "riscv64_min.msrt", None),
         ("tests/bench/riscv64_bitops.msa", "riscv64_bitops.msrt", None),
+        ("tests/bench/arm64_shift.jms", "riscv64_shift.msrt", None),
         ("tests/bench/riscv64_service.jms", "riscv64_service.msrt", "--service"),
     ]
     for src, img, flag in cases:
@@ -2618,6 +2619,79 @@ def run_riscv64_div_emu_check():
                                  % (name, r.stdout, r.stderr[-300:]))
     print("  %-24s OK  (inline div/rem, zero/overflow cold arm, Unicorn)"
           % "riscv64 div emu")
+    return 1
+
+
+def run_riscv64_stack_emu_check():
+    """RISC-V phase 14: inline bounded stack arrays + SHL/SHR."""
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "riscv64 stack emu")
+        return 0
+    src = ROOT / "tests" / "bench" / "arm64_stack.jms"
+    img = BUILD / "riscv64_stack.msrt"
+    b = invoke(["build", str(src), str(img)], expect_ok=False)
+    if b.returncode != 0:
+        raise AssertionError("riscv64 stack emu build failed: %s\n%s"
+                             % (src, b.stderr[-200:]))
+    d = invoke(["dump", str(img)]).stdout
+    if "STACK_LOAD" not in d or "STACK_STORE" not in d:
+        raise AssertionError("riscv64 stack emu needs STACK_LOAD/STACK_STORE")
+    t = invoke(["run", str(img), "--engine=template", "--platform=riscv"])
+    m = re.search(r"result = (-?\d+)", t.stdout)
+    if not m:
+        raise AssertionError("riscv64 stack emu template failed: %s" % t.stdout[-300:])
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "bench" / "riscv64_stack_emu_check.py"),
+         str(BIN), str(img), m.group(1)],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("riscv64 stack emu check failed: %s\n%s%s"
+                             % (src, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline STACK_LOAD/STORE + SHL/SHR, Unicorn)"
+          % "riscv64 stack emu")
+    return 1
+
+
+def run_riscv64_heap_emu_check():
+    """RISC-V phase 14: inline heap LOAD/STORE static+dyn + OOB fallback."""
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "riscv64 heap emu")
+        return 0
+    src = ROOT / "tests" / "bench" / "arm64_heap.jms"
+    img = BUILD / "riscv64_heap.msrt"
+    b = invoke(["build", str(src), str(img)], expect_ok=False)
+    if b.returncode != 0:
+        raise AssertionError("riscv64 heap emu build failed: %s\n%s"
+                             % (src, b.stderr[-200:]))
+    d = invoke(["dump", str(img)]).stdout
+    if "LOAD" not in d or "STORE" not in d:
+        raise AssertionError("riscv64 heap emu needs heap LOAD/STORE")
+    t = invoke(["run", str(img), "--engine=template", "--platform=riscv"])
+    m = re.search(r"result = (-?\d+)", t.stdout)
+    if not m:
+        raise AssertionError("riscv64 heap emu template failed: %s" % t.stdout[-300:])
+    check = ROOT / "tests" / "bench" / "riscv64_heap_emu_check.py"
+    r = subprocess.run([sys.executable, str(check), str(BIN), str(img), m.group(1)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("riscv64 heap emu check failed: %s\n%s%s"
+                             % (src, r.stdout, r.stderr[-300:]))
+    oob = ROOT / "tests" / "bench" / "arm64_heap_oob.jms"
+    oobimg = BUILD / "riscv64_heap_oob.msrt"
+    invoke(["build", str(oob), str(oobimg)])
+    r = subprocess.run([sys.executable, str(check), str(BIN), str(oobimg), "--oob"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("riscv64 heap oob emu check failed: %s\n%s%s"
+                             % (oob, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline heap LOAD/STORE static+dyn, OOB fallback, Unicorn)"
+          % "riscv64 heap emu")
     return 1
 
 
@@ -2853,6 +2927,8 @@ def main():
                + run_riscv64_emu_check()
                + run_riscv64_call_emu_check()
                + run_riscv64_div_emu_check()
+               + run_riscv64_stack_emu_check()
+               + run_riscv64_heap_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

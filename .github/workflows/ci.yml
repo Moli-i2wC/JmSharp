@@ -126,6 +126,15 @@ jobs:
           python3 tests/bench/riscv64_div_emu_check.py ./build/jms build/riscv64_div_zero.msrt --error
           ./build/jms build tests/bench/arm64_div_ovf.jms build/riscv64_div_ovf.msrt >/dev/null
           python3 tests/bench/riscv64_div_emu_check.py ./build/jms build/riscv64_div_ovf.msrt --error
+          # P2 phase 14: inline stack arrays + SHL/SHR + heap LOAD/STORE.
+          ./build/jms build tests/bench/arm64_shift.jms build/riscv64_shift.msrt >/dev/null
+          python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_shift.msrt -1197
+          ./build/jms build tests/bench/arm64_stack.jms build/riscv64_stack.msrt >/dev/null
+          python3 tests/bench/riscv64_stack_emu_check.py ./build/jms build/riscv64_stack.msrt 168
+          ./build/jms build tests/bench/arm64_heap.jms build/riscv64_heap.msrt >/dev/null
+          python3 tests/bench/riscv64_heap_emu_check.py ./build/jms build/riscv64_heap.msrt 40
+          ./build/jms build tests/bench/arm64_heap_oob.jms build/riscv64_heap_oob.msrt >/dev/null
+          python3 tests/bench/riscv64_heap_emu_check.py ./build/jms build/riscv64_heap_oob.msrt --oob
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |

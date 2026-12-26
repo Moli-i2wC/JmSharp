@@ -396,6 +396,24 @@
   `run_riscv64_div_emu_check`（121 guards）、Linux x64 CI；
   `riscv64_service.jms` 在 `JMS_NO_INLINE_DIV=1` 下继续覆盖 service ABI。
 
+## RISC-V 阶段 14：移位、栈数组与堆 LOAD/STORE（2026-12-26，r4）
+- `jer/backends/riscv64.h` 补 `sllv/srlv/srav`、`lbu`；
+  `jer/backends/backend_riscv.cpp`：
+  - `IR_SHL`/`IR_SHR`：JMS 语义（计数 <0 或 ≥64 得 0；SHR 算术右移），
+    立即数走 `slli/srai`，动态计数用 `sltiu` 范围判断 + `sllv/srav`。
+  - `IR_STACK_AREA`/`STACK_LOAD`/`STACK_STORE`：经
+    `ctx->load_desc.stack_base` + 帧层槽位偏移，编译期有界数组直接索引，
+    常量偏移折入 12 位 `ld/sd`。
+  - `IR_LOAD`/`IR_STORE`：复用 x86/ARM64 的
+    `ctx.load_desc.blocks_base` 与 `MemoryPool::Block` 布局（12 位偏移
+    静态断言覆盖），检查句柄、RAM 状态与 32 位边界，失败跳 service
+    冷路径以保留精确错误与 FLASH 重载；`JMS_NO_INLINE_LOAD/STORE` 与
+    write-undo `TRY_BEGIN` 回退。`translator_rev` r3→r4。
+- 新增 `tests/bench/riscv64_stack_emu_check.py`、`riscv64_heap_emu_check.py`，
+  复用 `arm64_shift.jms`/`arm64_stack.jms`/`arm64_heap.jms`/
+  `arm64_heap_oob.jms`；接入 `run_riscv64_stack_emu_check`、
+  `run_riscv64_heap_emu_check`（123 guards）与 Linux x64 CI。
+
 ## Linux SysV CI 显式插件崩溃修复（2026-12-26）
 - 现象：三平台 CI 中 Linux x64 SysV 回归在 `backend ABI v1` 守护失败，
   新诊断注解显示 `jms backends` 在 `JMS_BACKEND_PLUGIN` 指向不存在的
@@ -413,5 +431,6 @@
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
 布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
-RISC-V 阶段 11/12/13 最小发射器、内联 CALL 与内联 DIV/REM 已闭环；
-`IR_DISPATCH` 内联与 RISC-V 后续阶段（内存、表跳转等）仍是后续大工程。
+RISC-V 阶段 11/12/13/14 最小发射器、内联 CALL、DIV/REM、移位、栈数组与
+堆 LOAD/STORE 已闭环；`IR_DISPATCH` 内联与 RISC-V `TABLE_ADD`/`TABLE_JUMP`
+仍是后续大工程。

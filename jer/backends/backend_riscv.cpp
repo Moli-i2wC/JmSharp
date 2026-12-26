@@ -19,7 +19,8 @@ using rv64::Code;
 constexpr uint8_t RV_ZERO = 0, RV_RA = 1, RV_SP = 2;
 constexpr uint8_t RV_S0 = 8, RV_S1 = 9;
 constexpr uint8_t RV_A0 = 10, RV_A1 = 11, RV_A2 = 12, RV_A3 = 13;
-constexpr uint8_t RV_T0 = 5, RV_T1 = 6, RV_T2 = 7, RV_T3 = 28;
+constexpr uint8_t RV_T0 = 5, RV_T1 = 6, RV_T2 = 7;
+constexpr uint8_t RV_T3 = 28, RV_T4 = 29, RV_T5 = 30, RV_T6 = 31;
 
 constexpr int32_t kRegOff = static_cast<int32_t>(backend_support::kRegOff);
 constexpr int32_t kResultOff = static_cast<int32_t>(offsetof(NativeContext, result));
@@ -28,6 +29,25 @@ constexpr int32_t kSelfOff = static_cast<int32_t>(offsetof(NativeContext, servic
 constexpr int32_t kStepOff = static_cast<int32_t>(offsetof(NativeContext, service_step));
 constexpr int32_t kFrameLimitOff =
     static_cast<int32_t>(offsetof(NativeContext, load_desc.frame_limit));
+constexpr int32_t kStackBaseOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc.stack_base));
+constexpr int32_t kLDBaseOff =
+    static_cast<int32_t>(offsetof(NativeContext, load_desc.blocks_base));
+constexpr int32_t kBDataOff =
+    static_cast<int32_t>(offsetof(MemoryPool::Block, data));
+constexpr int32_t kBSizeOff =
+    static_cast<int32_t>(offsetof(MemoryPool::Block, size));
+constexpr int32_t kBStateOff =
+    static_cast<int32_t>(offsetof(MemoryPool::Block, state));
+constexpr int64_t kBlockStride = static_cast<int64_t>(sizeof(MemoryPool::Block));
+
+// All layout offsets must fit RV64's signed 12-bit ld/sd immediate.
+static_assert(kRegOff >= -2048 && kRegOff <= 2047, "RV64 kRegOff");
+static_assert(kStackBaseOff >= -2048 && kStackBaseOff <= 2047, "RV64 stack_base");
+static_assert(kLDBaseOff >= -2048 && kLDBaseOff <= 2047, "RV64 blocks_base");
+static_assert(kBDataOff >= -2048 && kBDataOff <= 2047, "RV64 Block.data");
+static_assert(kBSizeOff >= -2048 && kBSizeOff <= 2047, "RV64 Block.size");
+static_assert(kBStateOff >= -2048 && kBStateOff <= 2047, "RV64 Block.state");
 
 size_t slot_off(uint8_t slot) {
     return static_cast<size_t>(kRegOff + slot * 8);
@@ -89,6 +109,90 @@ uint32_t frame_stride(const LoadedMsrt& m) {
     return (stride + 7u) & ~7u;
 }
 
+void rv_load_slot(Code& e, uint8_t slot, uint8_t rd);
+void rv_store_slot(Code& e, uint8_t slot, uint8_t rs);
+void rv_mov_imm(Code& e, uint8_t rd, int64_t imm);
+
+// v2 super-binding stack array: compile-time-proven bounded local array.
+// Returns true when the byte offset is folded into the ld/sd immediate.
+bool rv_stack_addr(Code& e, const IRInst& in) {
+    e.emit(rv64::ld(RV_T3, RV_S0, kStackBaseOff));
+    if (!(in.flags & 1)) {
+        rv_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), RV_T0);
+        e.emit(rv64::add(RV_T3, RV_T3, RV_T0));
+    }
+    if (in.imm >= 0 && in.imm <= 2047 && (in.imm % 8) == 0) return true;
+    rv_mov_imm(e, RV_T0, in.imm);
+    e.emit(rv64::add(RV_T3, RV_T3, RV_T0));
+    return false;
+}
+
+// ---- Inline heap LOAD / STORE ---------------------------------------------
+// Mirrors x86/ARM64 using the same ctx.load_desc + MemoryPool::Block layout
+// (covered by the triple layout fingerprints). Failed checks jump to the
+// fixed service call site for exact errors and FLASH reload.
+// Scratch: t0=handle/result, t1=dynamic off, t2=Block*, t3=size/state,
+// t4=index/need, t5=data, t6=STORE value.
+void rv_heap_block(Code& e, std::vector<size_t>& fails) {
+    e.emit(rv64::slli(RV_T0, RV_T0, 32));
+    e.emit(rv64::srli(RV_T0, RV_T0, 32));       // t0 = low32(handle)
+    const size_t zero = e.here();
+    e.emit(rv64::beq(RV_T0, RV_ZERO, 0));       // handle == 0 -> slow
+    fails.push_back(zero);
+    e.emit(rv64::addi(RV_T4, RV_T0, -1));       // idx = handle - 1
+    rv_mov_imm(e, RV_T3, kBlockStride);
+    e.emit(rv64::mul(RV_T4, RV_T4, RV_T3));     // idx * sizeof(Block)
+    e.emit(rv64::ld(RV_T2, RV_S0, kLDBaseOff)); // blocks_base
+    e.emit(rv64::add(RV_T2, RV_T2, RV_T4));     // Block*
+    e.emit(rv64::lbu(RV_T3, RV_T2, kBStateOff));
+    const size_t cold = e.here();
+    e.emit(rv64::bne(RV_T3, RV_ZERO, 0));       // state != RAM -> slow
+    fails.push_back(cold);
+}
+
+void rv_heap_bounds(Code& e, const IRInst& in, std::vector<size_t>& fails) {
+    e.emit(rv64::lw(RV_T3, RV_T2, kBSizeOff));  // t3 = Block.size (uint32)
+    if (in.imm < 0) {
+        e.emit(rv64::slli(RV_T4, RV_T1, 32));
+        e.emit(rv64::srli(RV_T4, RV_T4, 32));   // low32(off)
+        e.emit(rv64::addi(RV_T4, RV_T4, 8));    // need = off + 8 (32-bit)
+    } else {
+        rv_mov_imm(e, RV_T4, static_cast<int64_t>(uint32_t(in.imm + 8)));
+    }
+    const size_t oob = e.here();
+    e.emit(rv64::bgtu(RV_T4, RV_T3, 0));        // need > size -> slow
+    fails.push_back(oob);
+    e.emit(rv64::ld(RV_T5, RV_T2, kBDataOff));  // data pointer
+    if (in.imm < 0) e.emit(rv64::add(RV_T5, RV_T5, RV_T1));
+}
+
+bool rv_inline_heap_load(Code& e, const IRInst& in,
+                         std::vector<size_t>& fails) {
+    const bool dyn = (in.imm < 0);
+    if (!dyn && (in.imm > 2047 || (in.imm % 8) != 0)) return false;
+    rv_load_slot(e, static_cast<uint8_t>(reg_index(in.src1)), RV_T0);
+    if (dyn) rv_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), RV_T1);
+    rv_heap_block(e, fails);
+    rv_heap_bounds(e, in, fails);
+    e.emit(rv64::ld(RV_T0, RV_T5, dyn ? 0 : static_cast<int32_t>(in.imm)));
+    rv_store_slot(e, static_cast<uint8_t>(reg_index(in.dst)), RV_T0);
+    return true;
+}
+
+bool rv_inline_heap_store(Code& e, const IRInst& in,
+                          std::vector<size_t>& fails) {
+    const bool dyn = (in.imm < 0);
+    if (!dyn && (in.imm > 2047 || (in.imm % 8) != 0)) return false;
+    rv_load_slot(e, static_cast<uint8_t>(reg_index(in.src1)), RV_T0);
+    rv_load_slot(e, static_cast<uint8_t>(reg_index(dyn ? in.dst : in.src2)),
+                 RV_T6);
+    if (dyn) rv_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), RV_T1);
+    rv_heap_block(e, fails);
+    rv_heap_bounds(e, in, fails);
+    e.emit(rv64::sd(RV_T6, RV_T5, dyn ? 0 : static_cast<int32_t>(in.imm)));
+    return true;
+}
+
 void rv_load_slot(Code& e, uint8_t slot, uint8_t rd = RV_T0) {
     e.emit(rv64::ld(rd, RV_S0, static_cast<int32_t>(slot_off(slot))));
 }
@@ -118,9 +222,11 @@ bool rv_supports_opcode(uint8_t op) {
         case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
         case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
         case IR_AND: case IR_OR: case IR_XOR: case IR_NEG: case IR_NOT:
+        case IR_SHL: case IR_SHR:
         case IR_ICMP: case IR_SPILL: case IR_RELOAD:
         case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
         case IR_CALL: case IR_RET: case IR_RET_VOID:
+        case IR_STACK_AREA: case IR_STACK_LOAD: case IR_STACK_STORE:
             return true;
         default:
             return false;
@@ -132,6 +238,14 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
                                              bool is_entry) {
     if (func_index >= m.functions.size()) return nullptr;
     const LoadedFunction& fn = m.functions[func_index];
+    // Inline STORE skips the service handler's write-undo logging; functions
+    // with a write-logging try must keep all STOREs on the service path.
+    bool has_wundo = false;
+    for (const auto& x : fn.insts)
+        if (x.opcode == IR_TRY_BEGIN && (x.flags & 1)) { has_wundo = true; break; }
+    const bool inline_load = !std::getenv("JMS_NO_INLINE_LOAD");
+    const bool inline_store = !has_wundo && !std::getenv("JMS_NO_INLINE_STORE");
+
     Code e = rv_prologue(is_entry);
     std::vector<size_t> ir_word(fn.insts.size() + 1, 0);
     std::vector<RvFix> branch_fixups;
@@ -224,6 +338,76 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
                 }
                 error_fixups.push_back(rv_service_call(
                     e, func_index, static_cast<uint32_t>(pc)));
+                break;
+            }
+            case IR_SHL: case IR_SHR: {
+                // JMS semantics: count < 0 or >= 64 yields 0; otherwise
+                // SHL is logical left and SHR is arithmetic right.
+                const bool shl = (in.opcode == IR_SHL);
+                rv_load_slot(e, s1, RV_T0);
+                if (imm) {
+                    if (in.imm < 0 || in.imm >= 64)
+                        e.emit(rv64::addi(RV_T0, RV_ZERO, 0));
+                    else
+                        e.emit(shl ? rv64::slli(RV_T0, RV_T0,
+                                                static_cast<uint8_t>(in.imm))
+                                   : rv64::srai(RV_T0, RV_T0,
+                                                static_cast<uint8_t>(in.imm)));
+                } else {
+                    rv_load_slot(e, s2, RV_T1);
+                    e.emit(rv64::sltiu(RV_T2, RV_T1, 64));
+                    const size_t zero_br = e.here();
+                    e.emit(rv64::beq(RV_T2, RV_ZERO, 0));
+                    e.emit(shl ? rv64::sllv(RV_T0, RV_T0, RV_T1)
+                               : rv64::srav(RV_T0, RV_T0, RV_T1));
+                    const size_t skip = e.here();
+                    e.emit(rv64::jal(RV_ZERO, 0));
+                    e.patch_b(zero_br, e.here());
+                    e.emit(rv64::addi(RV_T0, RV_ZERO, 0));
+                    e.patch_j(skip, e.here());
+                }
+                rv_store_slot(e, d, RV_T0);
+                break;
+            }
+            case IR_LOAD: case IR_STORE: {
+                const bool can_inline = (in.opcode == IR_LOAD) ? inline_load
+                                                               : inline_store;
+                std::vector<size_t> fails;
+                bool ok = false;
+                if (can_inline) {
+                    ok = (in.opcode == IR_LOAD)
+                       ? rv_inline_heap_load(e, in, fails)
+                       : rv_inline_heap_store(e, in, fails);
+                }
+                if (ok) {
+                    const size_t skip = e.here();
+                    e.emit(rv64::jal(RV_ZERO, 0));
+                    const size_t slow = e.here();
+                    error_fixups.push_back(rv_service_call(
+                        e, func_index, static_cast<uint32_t>(pc)));
+                    e.patch_j(skip, e.here());
+                    for (size_t at : fails) e.patch_b(at, slow);
+                } else {
+                    error_fixups.push_back(rv_service_call(
+                        e, func_index, static_cast<uint32_t>(pc)));
+                }
+                break;
+            }
+            case IR_STACK_AREA:
+                e.emit(rv64::addi(RV_ZERO, RV_ZERO, 0));
+                break;
+            case IR_STACK_LOAD: {
+                const bool folded = rv_stack_addr(e, in);
+                e.emit(rv64::ld(RV_T0, RV_T3,
+                                folded ? static_cast<int32_t>(in.imm) : 0));
+                rv_store_slot(e, d, RV_T0);
+                break;
+            }
+            case IR_STACK_STORE: {
+                rv_load_slot(e, d, RV_T6);
+                const bool folded = rv_stack_addr(e, in);
+                e.emit(rv64::sd(RV_T6, RV_T3,
+                                folded ? static_cast<int32_t>(in.imm) : 0));
                 break;
             }
             case IR_NEG:
@@ -364,10 +548,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT;
     std::memcpy(info.platform_id, "RV64", 4);
     std::memcpy(info.platform_fp, riscv_desc().platform_fp.data(), 16);
-    info.translator_rev = 3;
+    info.translator_rev = 4;
     info.name = "riscv64/LP64D";
     info.subset_name = "RV64I/M deterministic subset";
-    info.revision = "r3";
+    info.revision = "r4";
     return info;
 }
 const JmsBackendInfo kInfo = make_info();
