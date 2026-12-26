@@ -2534,8 +2534,11 @@ def run_riscv64_emu_check():
             if not m:
                 raise AssertionError("riscv64 emu template failed: %s" % t.stdout[-300:])
             want = [m.group(1)]
-        r = subprocess.run([sys.executable, str(check), str(BIN), str(out)] + want,
-                           capture_output=True, text=True)
+        r = subprocess.run(
+            [sys.executable, str(check), str(BIN), str(out)] + want,
+            capture_output=True, text=True,
+            env={**os.environ, "JMS_NO_INLINE_DIV": "1"}
+            if flag == "--service" else None)
         if r.returncode != 0:
             raise AssertionError("riscv64 emu check failed: %s\n%s%s"
                                  % (src, r.stdout, r.stderr[-300:]))
@@ -2576,6 +2579,45 @@ def run_riscv64_call_emu_check():
                              % (r.stdout, r.stderr[-300:]))
     print("  %-24s OK  (inline JAL CALL + SPILL/RELOAD + depth guard, Unicorn)"
           % "riscv64 call emu")
+    return 1
+
+
+def run_riscv64_div_emu_check():
+    """RISC-V phase 13: inline RV64M DIV/REM + zero/overflow cold arm."""
+    try:
+        import capstone  # noqa: F401
+        import unicorn   # noqa: F401
+    except ImportError:
+        print("  %-24s SKIP (pip install capstone unicorn)" % "riscv64 div emu")
+        return 0
+    src = ROOT / "tests" / "bench" / "arm64_div.jms"
+    img = BUILD / "riscv64_div.msrt"
+    invoke(["build", str(src), str(img)])
+    t = invoke(["run", str(img), "--engine=template", "--platform=riscv"])
+    m = re.search(r"result = (-?\d+)", t.stdout)
+    if not m:
+        raise AssertionError("riscv64 div emu template failed: %s" % t.stdout[-300:])
+    expected = m.group(1)
+    check = ROOT / "tests" / "bench" / "riscv64_div_emu_check.py"
+    for extra_env in ({}, {"JMS_NO_INLINE_DIV": "1"}):
+        r = subprocess.run(
+            [sys.executable, str(check), str(BIN), str(img), expected],
+            capture_output=True, text=True, env={**os.environ, **extra_env})
+        if r.returncode != 0:
+            raise AssertionError("riscv64 div emu check%s failed: %s%s"
+                                 % (" (no-inline)" if extra_env else "",
+                                    r.stdout, r.stderr[-300:]))
+    for name in ("arm64_div_zero.jms", "arm64_div_ovf.jms"):
+        eimg = BUILD / ("riscv64_" + pathlib.Path(name).stem + ".msrt")
+        invoke(["build", str(ROOT / "tests" / "bench" / name), str(eimg)])
+        r = subprocess.run(
+            [sys.executable, str(check), str(BIN), str(eimg), "--error"],
+            capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AssertionError("riscv64 div guard %s failed: %s%s"
+                                 % (name, r.stdout, r.stderr[-300:]))
+    print("  %-24s OK  (inline div/rem, zero/overflow cold arm, Unicorn)"
+          % "riscv64 div emu")
     return 1
 
 
@@ -2810,6 +2852,7 @@ def main():
                + run_arm64_div_emu_check()
                + run_riscv64_emu_check()
                + run_riscv64_call_emu_check()
+               + run_riscv64_div_emu_check()
                + run_backend_plugin_abi_check())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0

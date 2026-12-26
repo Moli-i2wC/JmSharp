@@ -49,7 +49,7 @@ md = Cs(CS_ARCH_RISCV, CS_MODE_RISCV64)
 insns = list(md.disasm(code, 0))
 mnemonics = [i.mnemonic for i in insns]
 # capstone emits pseudo-mnemonics (j/jal x0, beqz, mv, neg, sext.w, jr).
-groups = [("lui",), ("addiw", "sext.w"), ("ld",), ("sd",), ("add", "mv"), ("ret",)]
+groups = [("lui", "addi"), ("addi", "addiw", "sext.w"), ("ld",), ("sd",), ("add", "mv"), ("ret",)]
 for group in groups:
     if not any(w in mnemonics for w in group):
         print(json.dumps({"suite": "riscv64-emu",

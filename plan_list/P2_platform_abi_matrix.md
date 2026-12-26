@@ -382,6 +382,20 @@
   `core_calls.msrt`：3 个 JAL 补丁、递归 `fact(5)=120`、深度守卫 error=2），
   接入 `run_riscv64_call_emu_check`（120 guards）与 Linux x64 CI。
 
+## RISC-V 阶段 13：内联 RV64M DIV/REM（2026-12-26，r3）
+- `jer/backends/riscv64.h` 新增 `div`/`rem` 编码；修复 `li64` 低半部
+  用 `addiw` 触发符号扩展的缺陷（如 `INT64_MAX` 低 32 位全 1 时高半部
+  被污染），改为 64 位 `addi` 零扩展低半部 + 高半部 `slli/or`，
+  小常量保留 1–2 条快速路径。
+- `jer/backends/backend_riscv.cpp`：`IR_DIV`/`IR_MOD` 常量除数（非 0/-1）
+  直接 `div`/`rem`；寄存器除数内联 `div`/`rem`，`beqz` 零除数与
+  `INT64_MIN / -1` 守卫跳 service 冷路径以保留精确错误文本；
+  `JMS_NO_INLINE_DIV=1` 回退。`translator_rev` r2→r3。
+- 复用 `arm64_div.jms` / `arm64_div_zero.jms` / `arm64_div_ovf.jms` 与
+  新增 `tests/bench/riscv64_div_emu_check.py`，接入
+  `run_riscv64_div_emu_check`（121 guards）、Linux x64 CI；
+  `riscv64_service.jms` 在 `JMS_NO_INLINE_DIV=1` 下继续覆盖 service ABI。
+
 ## Linux SysV CI 显式插件崩溃修复（2026-12-26）
 - 现象：三平台 CI 中 Linux x64 SysV 回归在 `backend ABI v1` 守护失败，
   新诊断注解显示 `jms backends` 在 `JMS_BACKEND_PLUGIN` 指向不存在的
@@ -399,5 +413,5 @@
 矩阵清单、回退验证、云端 A/B、ARM64 阶段 1/2/3/4/5/6/7/8/9/10、x86 arith
 二指令除法、x86 循环反转 + 累加器合并、JER 后端插件化（ABI v1）与三重
 布局指纹闭环全部完成；Linux SysV 显式插件失败诊断已修复。
-RISC-V 阶段 11/12 最小发射器与内联 CALL 已闭环；`IR_DISPATCH` 内联与
-RISC-V 后续阶段（内联 DIV/MOD/内存/表跳转）仍是后续大工程。
+RISC-V 阶段 11/12/13 最小发射器、内联 CALL 与内联 DIV/REM 已闭环；
+`IR_DISPATCH` 内联与 RISC-V 后续阶段（内存、表跳转等）仍是后续大工程。

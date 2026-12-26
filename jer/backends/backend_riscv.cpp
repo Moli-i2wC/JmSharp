@@ -116,7 +116,7 @@ size_t rv_service_call(Code& e, uint32_t func_index, uint32_t pc) {
 bool rv_supports_opcode(uint8_t op) {
     switch (op) {
         case IR_NOP: case IR_MOV_IMM: case IR_MOV_IMM64: case IR_MOV_REG:
-        case IR_ADD: case IR_SUB: case IR_MUL:
+        case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
         case IR_AND: case IR_OR: case IR_XOR: case IR_NEG: case IR_NOT:
         case IR_ICMP: case IR_SPILL: case IR_RELOAD:
         case IR_JUMP: case IR_BRANCH_TRUE: case IR_BRANCH_FALSE:
@@ -177,6 +177,53 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
                     default: break;
                 }
                 rv_store_slot(e, d);
+                break;
+            }
+            case IR_DIV: case IR_MOD: {
+                // Constant divisor c != 0, c != -1 cannot divide by zero or
+                // overflow INT64_MIN/-1, so DIV/REM are exact over 64 bits.
+                if (in.flags && in.imm != 0 && in.imm != -1) {
+                    rv_load_slot(e, s1, RV_T0);
+                    rv_mov_imm(e, RV_T1, in.imm);
+                    e.emit(in.opcode == IR_DIV
+                           ? rv64::div(RV_T0, RV_T0, RV_T1)
+                           : rv64::rem(RV_T0, RV_T0, RV_T1));
+                    rv_store_slot(e, d);
+                    break;
+                }
+                // Phase 13: register divisor inline DIV/REM. JMS traps on
+                // b == 0 and INT64_MIN / -1, so both go to the service cold
+                // path which preserves the exact error message.
+                if (!in.flags && !std::getenv("JMS_NO_INLINE_DIV")) {
+                    rv_load_slot(e, s1, RV_T0);
+                    rv_load_slot(e, s2, RV_T1);
+                    const size_t zero = e.here();
+                    e.emit(rv64::beq(RV_T1, RV_ZERO, 0));  // b == 0 -> slow
+                    rv_mov_imm(e, RV_T2, INT64_MIN);
+                    const size_t not_min = e.here();
+                    e.emit(rv64::bne(RV_T0, RV_T2, 0));    // a != MIN -> hot
+                    rv_mov_imm(e, RV_T2, -1);
+                    const size_t ovf = e.here();
+                    e.emit(rv64::beq(RV_T1, RV_T2, 0));    // b == -1 -> slow
+                    e.patch_b(not_min, e.here());
+                    e.emit(rv64::div(RV_T2, RV_T0, RV_T1));
+                    if (in.opcode == IR_DIV)
+                        e.emit(rv64::addi(RV_T0, RV_T2, 0));
+                    else
+                        e.emit(rv64::rem(RV_T0, RV_T0, RV_T1));
+                    rv_store_slot(e, d);
+                    const size_t skip = e.here();
+                    e.emit(rv64::jal(RV_ZERO, 0));
+                    const size_t slow = e.here();
+                    e.patch_b(zero, slow);
+                    e.patch_b(ovf, slow);
+                    error_fixups.push_back(rv_service_call(
+                        e, func_index, static_cast<uint32_t>(pc)));
+                    e.patch_j(skip, e.here());
+                    break;
+                }
+                error_fixups.push_back(rv_service_call(
+                    e, func_index, static_cast<uint32_t>(pc)));
                 break;
             }
             case IR_NEG:
@@ -317,10 +364,10 @@ JmsBackendInfo make_info() {
     info.flags = JBF_HAS_EMITTER | JBF_FRAME_RESIDENT;
     std::memcpy(info.platform_id, "RV64", 4);
     std::memcpy(info.platform_fp, riscv_desc().platform_fp.data(), 16);
-    info.translator_rev = 2;
+    info.translator_rev = 3;
     info.name = "riscv64/LP64D";
     info.subset_name = "RV64I/M deterministic subset";
-    info.revision = "r2";
+    info.revision = "r3";
     return info;
 }
 const JmsBackendInfo kInfo = make_info();

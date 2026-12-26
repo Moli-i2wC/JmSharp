@@ -98,6 +98,12 @@ inline uint32_t sub(uint8_t rd, uint8_t rs1, uint8_t rs2) {
 inline uint32_t mul(uint8_t rd, uint8_t rs1, uint8_t rs2) {
     return r(0x01, rs2, rs1, 0, rd, OP);
 }
+inline uint32_t div(uint8_t rd, uint8_t rs1, uint8_t rs2) {
+    return r(0x01, rs2, rs1, 4, rd, OP);
+}
+inline uint32_t rem(uint8_t rd, uint8_t rs1, uint8_t rs2) {
+    return r(0x01, rs2, rs1, 6, rd, OP);
+}
 inline uint32_t and_(uint8_t rd, uint8_t rs1, uint8_t rs2) {
     return r(0x00, rs2, rs1, 7, rd, OP);
 }
@@ -159,22 +165,50 @@ inline uint32_t ret() { return jalr(0, 1, 0); }
 
 // Materialise an arbitrary 64-bit constant into rd (clobbers tmp when the
 // high 32 bits are needed). Uses at most 6 instructions, capstone-verified.
+// NOTE: addiw sign-extends its 32-bit result, so the low half must be built
+// with 64-bit addi when bit 31 is set and the upper half is non-zero.
 inline void li64(std::vector<uint32_t>& w, uint8_t rd, uint8_t tmp, int64_t v) {
-    const uint32_t lo_u = uint32_t(uint64_t(v));
-    const uint32_t hi = uint32_t(uint64_t(v) >> 32);
-    const uint32_t lo_hi = (lo_u + 0x800u) >> 12;
-    const int32_t lo_lo = int32_t(lo_u - (lo_hi << 12));
-    w.push_back(lui(rd, lo_hi & 0xFFFFFu));
-    w.push_back(addiw(rd, rd, lo_lo));
-    const uint32_t sign = (lo_u >> 31) ? 0xFFFFFFFFu : 0u;
-    if (hi != sign) {
-        const uint32_t hi_hi = (hi + 0x800u) >> 12;
-        const int32_t hi_lo = int32_t(hi - (hi_hi << 12));
-        w.push_back(lui(tmp, hi_hi & 0xFFFFFu));
-        w.push_back(addiw(tmp, tmp, hi_lo));
-        w.push_back(slli(tmp, tmp, 32));
-        w.push_back(or_(rd, rd, tmp));
+    const uint64_t bits = uint64_t(v);
+    const uint32_t lo_u = uint32_t(bits);
+    const uint32_t hi_u = uint32_t(bits >> 32);
+    if (hi_u == 0 && lo_u < 0x800u) {
+        w.push_back(addi(rd, 0, int32_t(lo_u)));
+        return;
     }
+    // Sign-extended 32-bit constants need only MOVZ/MOVK-style pair.
+    if (hi_u == (lo_u >> 31 ? 0xFFFFFFFFu : 0u)) {
+        const uint32_t lo_hi = uint32_t((uint64_t(lo_u) + 0x800u) >> 12);
+        w.push_back(lui(rd, lo_hi & 0xFFFFFu));
+        w.push_back(addiw(rd, rd, int32_t(lo_u - (lo_hi << 12))));
+        return;
+    }
+    if (hi_u == 0 && lo_u <= 0x7FFFFFFFu) {
+        const uint32_t hi = (lo_u + 0x800u) >> 12;
+        w.push_back(lui(rd, hi & 0xFFFFFu));
+        w.push_back(addi(rd, rd, int32_t(lo_u - (hi << 12))));
+        return;
+    }
+    // Low 32 bits must be zero-extended in rd: `lui` sign-extends bit 31 into
+    // the upper 32 bits, so clear them with slli/srli 32 after building the
+    // low half (0x800..0xFFF needs a +0x1000 fix-up for addi's signed imm).
+    w.push_back(lui(rd, lo_u >> 12));
+    const int32_t lo12 = int32_t(lo_u & 0xFFFu);
+    if (lo12 < 0x800) {
+        if (lo12) w.push_back(addi(rd, rd, lo12));
+    } else {
+        w.push_back(addi(rd, rd, lo12 - 0x1000));
+        w.push_back(lui(tmp, 1));
+        w.push_back(add(rd, rd, tmp));
+    }
+    w.push_back(slli(rd, rd, 32));
+    w.push_back(srli(rd, rd, 32));
+    // High 32 bits only need their low 32 bits in tmp before slli 32.
+    const uint32_t hi_hi = uint32_t((uint64_t(hi_u) + 0x800u) >> 12);
+    const int32_t hi_lo = int32_t(hi_u - (hi_hi << 12));
+    w.push_back(lui(tmp, hi_hi & 0xFFFFFu));
+    if (hi_lo) w.push_back(addi(tmp, tmp, hi_lo));
+    w.push_back(slli(tmp, tmp, 32));
+    w.push_back(or_(rd, rd, tmp));
 }
 
 struct Code {

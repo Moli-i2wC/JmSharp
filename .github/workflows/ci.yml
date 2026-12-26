@@ -114,11 +114,18 @@ jobs:
           python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_min.msrt 790017
           ./build/jms build tests/bench/riscv64_bitops.msa build/riscv64_bitops.msrt >/dev/null
           python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_bitops.msrt 70
-          ./build/jms build tests/bench/riscv64_service.jms build/riscv64_service.msrt >/dev/null
-          python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_service.msrt --service
+          JMS_NO_INLINE_DIV=1 ./build/jms build tests/bench/riscv64_service.jms build/riscv64_service.msrt >/dev/null
+          JMS_NO_INLINE_DIV=1 python3 tests/bench/riscv64_emu_check.py ./build/jms build/riscv64_service.msrt --service
           # P2 phase 12: inline JAL CALL + frame-layer SPILL/RELOAD + depth guard.
           ./build/jms build examples/core_calls.jms build/core_calls.msrt >/dev/null
           python3 tests/bench/riscv64_call_emu_check.py ./build/jms build/core_calls.msrt 120
+          # P2 phase 13: inline RV64M div/rem + zero/overflow service cold arm.
+          ./build/jms build tests/bench/arm64_div.jms build/riscv64_div.msrt >/dev/null
+          python3 tests/bench/riscv64_div_emu_check.py ./build/jms build/riscv64_div.msrt -19099
+          ./build/jms build tests/bench/arm64_div_zero.jms build/riscv64_div_zero.msrt >/dev/null
+          python3 tests/bench/riscv64_div_emu_check.py ./build/jms build/riscv64_div_zero.msrt --error
+          ./build/jms build tests/bench/arm64_div_ovf.jms build/riscv64_div_ovf.msrt >/dev/null
+          python3 tests/bench/riscv64_div_emu_check.py ./build/jms build/riscv64_div_ovf.msrt --error
 
       - name: Unified benchmark suites (evidence, not a timing gate)
         run: |
