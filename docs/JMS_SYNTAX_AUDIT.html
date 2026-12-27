@@ -399,8 +399,8 @@ if (a == b) { return 1; }   <span class="ok">→ 1（Q64.64 本应能区分 1e-1
 <div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-low">文档 20</span> <code>FEATURES.md</code> 与实测边界</h4>
 <p><code>cit/gen</code> 开关只作用前端、<code>ffi</code> 关掉仍链接桥接层、<code>try</code> 关掉仍保留 <code>JmsError</code> 终止路径，文档已诚实列出；但「编译期开关」与「<code>#ifdef</code> 运行期钩子」共用 <code>#</code> 与 <code>~&gt;</code>，学习成本高。</p><div class="evidence"><b>状态：</b>已同步：§7 明确 #（编译期）与 $ifdef/$if（运行期）的分工及旧写法硬报错。</div></div>
 
-<div class="finding mid"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-low">环境 21</span> 全局 git 代理端口失效（已绕过，未改全局配置）</h4>
-<p><code>C:/Users/Administrator/.gitconfig</code> 中 <code>http.proxy=http://127.0.0.1:50224</code> 已失效，导致 <code>git push/ls-remote</code> 报 <code>Failed to connect ... over proxy 127.0.0.1</code>。本次以 <code>-c http.proxy= -c https.proxy=</code> 直连成功推送 <code>c8d3419</code> 到 <code>origin/master</code>；如需长期稳定，建议把该全局代理清除或随当前环境端口更新。</p></div>
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-low">环境 21</span> 全局 git 代理端口失效</h4>
+<p><code>C:/Users/Administrator/.gitconfig</code> 中 <code>http.proxy=http://127.0.0.1:50224</code> 在 Steam++ 未运行时失效，曾导致 <code>git push/ls-remote</code> 报 <code>Failed to connect ... over proxy 127.0.0.1</code>。</p><div class="evidence"><b>状态：</b>已修复：确认 Steam++ 代理监听端口为 <code>127.0.0.1:50224</code>，全局 git 代理已设为该地址；推送通过（凭据由本机 <code>git-credential-wincred</code> 提供，系统 <code>credential.helper=manager</code> 在该环境读不到已存凭据）。</div></div>
 
 <h2>9. 修复状态与待定项</h2>
 <div class="card">
