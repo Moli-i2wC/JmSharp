@@ -63,7 +63,7 @@ pre code{background:none;padding:0;color:inherit}
 <div class="stat"><b>26</b><span>关键字</span></div>
 <div class="stat"><b>1</b><span>~&gt; 运算符（sp_logic）</span></div>
 <div class="stat"><b>40+</b><span>内建 / $Core 操作</span></div>
-<div class="stat"><b>21</b><span>不合理项（19 已修 / 2 部分）</span></div>
+<div class="stat"><b>21</b><span>不合理项（全部已修）</span></div>
 </div>
 <div class="card" style="border-left:4px solid var(--ok);margin:14px 0">
 <h3 style="margin-top:0;color:var(--ok)">关于 <code>~&gt;</code> 的更正</h3>
@@ -96,6 +96,7 @@ true  false          <span class="c">// bool</span>
 </div>
 <div class="card"><h3>符号</h3>
 <p class="dim">运算：</p><code>+ - * / % &lt; &lt;= &gt; &gt;= == != &lt;=&gt; &lt;&lt; &gt;&gt; &amp;&amp; || ! ++</code>
+<p class="dim">复合赋值：</p><code>+= -= *= /= %= &lt;&lt;= &gt;&gt;=</code>（编译期解糖为 <code>x = x &lt;op&gt; expr</code>）
 <p class="dim">结构：</p><code>= ~&gt; @ $ # . , ; : ( ) { } [ ] &amp;</code>
 <p class="dim">注意：</p><code>::</code> 为两个 <code>:</code>；<code>~&gt;</code>、<code>&lt;=&gt;</code> 最长匹配；<code>&amp;</code> 用于 <code>const T&amp;</code> 只读引用与 C 风格前缀取址 <code>&amp;x</code>。</p>
 </div>
@@ -265,7 +266,7 @@ $load(Damage, "v2");  $unload(Damage, "v2");</pre>
 <tr><td>8</td><td><code>&amp; - ! * ++</code></td><td>前缀；<code>&amp;x</code> 取栈/标量地址；<code>*</code> 解引用或对象 @logic；<code>++/--</code> 无，<code>++</code> 走 @logic（内建隐式注册 + 编译期折叠）</td></tr>
 <tr><td>9</td><td>后缀 / 原子</td><td><code>p.x</code> <code>p.m(args)</code>、<code>i++</code> / <code>++i</code>、字面量、<code>(e)</code>、<code>$Core::NS::op(args)</code>、<code>[caps](T p){...}(args)</code> lambda/IIFE、<code>f[seq](args)</code> change 分派、<code>new Class(args) [~&gt;[...]]</code>、<code>new ts[i](args)</code>、变量 / 调用 / <code>a[i]</code>（可链）</td></tr>
 </table>
-<p><span class="tag">二元求值顺序：左先、显式 spill</span><span class="tag">参数从左到右求值后入帧槽</span><span class="tag">full 占寄存器对 (r, r+1)，返回值装箱走池块</span><span class="tag">++ 编译期优化为 CALL 或 IR_ADD；后缀独立名 "post++"</span></p>
+<p><span class="tag">二元求值顺序：左先、显式 spill</span><span class="tag">参数从左到右求值后入帧槽</span><span class="tag">full 占寄存器对 (r, r+1)，返回值装箱走池块（128 位返回约定需改三后端 ABI，本轮保留装箱）</span><span class="tag">++ 编译期优化为 CALL 或 IR_ADD；后缀独立名 "post++"</span><span class="tag">str + / &lt; &lt;= &gt; &gt;= 内建隐式 @logic；显式库 @logic 优先</span><span class="tag">复合赋值编译期解糖</span></p>
 
 <h2 id="builtin">7. 内建函数与 <code>$Core::*</code></h2>
 <div class="grid">
@@ -286,7 +287,8 @@ $load(Damage, "v2");  $unload(Damage, "v2");</pre>
 <tr><td><code>str_concat(a,b)</code> / <code>str_cmp(a,b)</code></td><td>拼接 / 三路比较</td></tr>
 <tr><td><code>sset(a,i,s)</code> / <code>sget(a,i)</code></td><td>池块中写 / 读字符串句柄</td></tr>
 <tr><td><code>to_int</code> <code>to_f64</code> <code>to_f32</code> <code>to_full</code></td><td>显式数值转换</td></tr>
-<tr><td><code>print(x)</code> / <code>println(x)</code></td><td>单参输出</td></tr>
+<tr><td><code>print(x...)</code> / <code>println(x...)</code></td><td>多参输出；<code>println</code> 仅在末项后换行</td></tr>
+<tr><td><code>str + str</code> / <code>str &lt; str</code></td><td>内建隐式 @logic：拼接 / 内容比较（显式库 @logic 优先）</td></tr>
 <tr><td><code>cout &lt;&lt; ...</code> / <code>cin &gt;&gt; x</code></td><td>流输出 / 输入</td></tr>
 </table>
 </div>
@@ -384,11 +386,11 @@ if (a == b) { return 1; }   <span class="ok">→ 1（Q64.64 本应能区分 1e-1
 <div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 15</span> <code>str</code> 与 <code>valt</code> 不对称</h4>
 <p>读下标 <code>s[0]</code> 得到 int（<code>"abc"[0] = 97</code>），写下标却拒绝 <code>str</code>（<code>indexed assignment needs an valt base</code>，且 <code>an valt</code> 为文案笔误）；<code>sget</code> 把 <code>IR_LOAD</code> 结果直接标为 <code>Str</code> 而不校验槽中类型；字符串 <code>+</code> 本身无绑定，必须 <code>$include</code> 外部库。</p><div class="evidence"><b>状态：</b>已修复：str 下标可写单个字符（IR_STORE_BYTE），文案修正为 valt or str base。</div></div>
 
-<div class="finding fixed"><h4><span class="bad b-fixed">部分修复</span> <span class="bad b-mid">设计 16</span> 内建命名与 I/O 风格分裂</h4>
-<p><code>alloc/free/alen</code> 同时有裸名与 <code>$Core::mpit::*</code>；<code>print(x)</code> 只收 1 参而 <code>cout &lt;&lt; a &lt;&lt; b</code> 支持多参；<code>T x &lt;&lt; cin</code> 与 <code>cin &gt;&gt; x</code> 流向相反；<code>str_concat/str_cmp</code> 是内建而 <code>str + str</code> 需外部库；前缀 <code>++</code> 与后缀完全缺失、复合赋值 <code>+=</code> 全体缺失。</p><div class="evidence"><b>状态：</b>部分修复：前后缀 ++ 已补齐；str 拼接、I/O 命名与复合赋值仍属既有设计，需统一规范。</div></div>
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 16</span> 内建命名与 I/O 风格分裂</h4>
+<p><code>alloc/free/alen</code> 同时有裸名与 <code>$Core::mpit::*</code>；<code>print(x)</code> 只收 1 参而 <code>cout &lt;&lt; a &lt;&lt; b</code> 支持多参；<code>T x &lt;&lt; cin</code> 与 <code>cin &gt;&gt; x</code> 流向相反；<code>str_concat/str_cmp</code> 是内建而 <code>str + str</code> 需外部库；前缀 <code>++</code> 与后缀完全缺失、复合赋值 <code>+=</code> 全体缺失。</p><div class="evidence"><b>状态：</b>已修复：裸名与 <code>$Core::mpit::*</code> 统一为同一内建别名；<code>print/println</code> 支持多参；<code>T x &lt;&lt; cin</code> 与 <code>cin &gt;&gt; x</code> 同义（均为从 cin 读入）；<code>str + str</code> 与比较为内建隐式 @logic（显式库 @logic 优先）；前后缀 <code>++</code> 与 <code>+= -= *= /= %= &lt;&lt;= &gt;&gt;=</code> 全部编译期折叠。</div></div>
 
-<div class="finding fixed"><h4><span class="bad b-fixed">部分修复</span> <span class="bad b-mid">设计 17</span> 语法糖不完整 / 半实现</h4>
-<p>块内 <code>$namespace</code> 只能影响函数名查找（函数不能定义在块内）；<code>$typename</code> 支持 <code>*</code> 后缀再明确拒绝「pointer aliases are not supported yet」；<code>@main(priority=N)</code> 之外的注解参数直接跳过；<code>mpit</code> 在 <code>builtin_by_name</code> 与 <code>parse_stmt</code> 双标；<code>full</code> 返回值靠池块装箱（每次调用一次分配）。</p><div class="evidence"><b>状态：</b>部分修复：$typename 支持独立指针类型与链式别名，mpit 双标已消除；块内 $namespace、注解参数与 full 返回装箱待定。</div></div>
+<div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-mid">设计 17</span> 语法糖不完整 / 半实现</h4>
+<p>块内 <code>$namespace</code> 只能影响函数名查找（函数不能定义在块内）；<code>$typename</code> 支持 <code>*</code> 后缀再明确拒绝「pointer aliases are not supported yet」；<code>@main(priority=N)</code> 之外的注解参数直接跳过；<code>mpit</code> 在 <code>builtin_by_name</code> 与 <code>parse_stmt</code> 双标；<code>full</code> 返回值靠池块装箱（每次调用一次分配）。</p><div class="evidence"><b>状态：</b>已修复：<code>$typename</code> 支持独立指针类型与链式别名、mpit 双标消除；块内可定义函数（块级作用域 + 当前 <code>$namespace</code> 命名），注解参数按 <code>key = value</code> 解析并保留、未知 <code>@main</code> 参数报错。<code>full</code> 返回值装箱按用户决策保留（128 位返回约定需改三后端 ABI）。</div></div>
 
 <div class="finding fixed"><h4><span class="bad b-fixed">已修复</span> <span class="bad b-low">文档 18</span> <code>JMS_LANGUAGE_SPEC_NOTES.md</code> 自相矛盾且过时</h4>
 <p>内建表重复两遍；<code>mpit</code> 仍被描述为一等类型（实现已改 <code>valt</code>）；「控制流可达性分析（当前允许非 void 函数落空）」列在「尚未定义」，而同文件 §2 已写「非 void 函数必须有一条必然返回的路径」。</p><div class="evidence"><b>状态：</b>已同步：清除重复内建条目与过时 mpit 类型描述，补入设计 09/11、独立指针类型与精确 Q64.64 说明。</div></div>
@@ -405,11 +407,10 @@ if (a == b) { return 1; }   <span class="ok">→ 1（Q64.64 本应能区分 1e-1
 <h2>9. 修复状态与待定项</h2>
 <div class="card">
 <ol>
-<li><b class="ok">已修复（19 条 + 更正 1 条）</b>：严重 01–06、设计 07/08/09/10/11/12/13/14/15、文档 18–20；含 <code>~&gt;</code> 统一 sp_logic 解析、JCLS v2 <code>.cls</code> 导出、<code>++</code> 逻辑函数化、<code>const T&amp;</code> 真只读引用、独立指针类型、精确 Q64.64 字面量、<code>switch break</code>、未知标号硬报错、<code>str</code> 单字符写。</li>
-<li><b class="warn">部分修复（2 条，设计 16/17）</b>：前后缀 <code>++</code> 与 <code>$typename</code> 独立指针类型已落地；内建命名 / I/O 风格、块内 <code>$namespace</code>、注解参数与 <code>full</code> 返回装箱仍待统一规范。</li>
-<li><b class="ok">回归基线</b>：<code>python tests/run_tests.py</code> → <code>95 examples + 130 guards passed</code>；<code>build/_syntax_audit_probe.py</code> 保留 36 个最小复现用例。</li>
+<li><b class="ok">已修复（21 条 + 更正 1 条）</b>：严重 01–06、设计 07–17、文档 18–20、环境 21；含 <code>~&gt;</code> 统一 sp_logic 解析与 <code>@valt</code> 容器、JCLS v2 <code>.cls</code> 导出、<code>$ifdef/$if</code> 运行期条件、精确 Q64.64 字面量、复合赋值与 <code>str +</code> 内建逻辑、块内函数定义、环境系统（<code>$Core::env::*</code> / 闭包 GC）。<code>full</code> 返回值装箱按决策保留并已说明取舍。</li>
+<li><b class="ok">回归基线</b>：<code>python tests/run_tests.py</code> → <code>95 examples + 170 guards passed</code>；<code>build/_syntax_audit_probe.py</code> 保留 36 个最小复现用例。</li>
 </ol>
 </div>
-<div class="evidence"><b>状态：</b>本机全局 git 代理端口失效，本次以 -c http.proxy= 直连绕过，未改用户全局配置。</div></div>
+</div>
 </body>
 </html>

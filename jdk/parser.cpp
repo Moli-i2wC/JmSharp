@@ -17,6 +17,7 @@ public:
 
     JModule parse_module() {
         JModule m;
+        module_ = &m;
         m.features_allowed = features_;
         while (!at(Tok::End)) {
             // `$typename name = type;` -- a compile-time alias, no runtime entity.
@@ -88,6 +89,7 @@ public:
     // its methods are ordinary functions and the environment list on the class
     // is the program's environment specification.
     void parse_class(JModule& m) {
+        std::vector<std::pair<std::string, std::string>> class_ann_args;
         while (at(Tok::At) || at(Tok::Dollar)) {
             if (eat(Tok::Dollar)) continue;
             take();                                     // '@'
@@ -141,12 +143,22 @@ public:
                 continue;
             }
             if (at(Tok::LParen)) {
-                int depth = 0;
-                do {
-                    if (at(Tok::LParen)) ++depth;
-                    if (at(Tok::RParen)) --depth;
-                    take();
-                } while (depth > 0 && !at(Tok::End));
+                take();  // '('
+                if (!at(Tok::RParen)) {
+                    for (;;) {
+                        const Token key = expect(Tok::Ident, "annotation argument name");
+                        expect(Tok::Assign, "'=' in annotation argument");
+                        const Token val = cur();
+                        if (val.kind != Tok::IntLit && val.kind != Tok::StrLit &&
+                            val.kind != Tok::Ident && val.kind != Tok::KwTrue &&
+                            val.kind != Tok::KwFalse)
+                            fail("expected a literal in annotation argument '" + key.text + "'");
+                        take();
+                        class_ann_args.emplace_back(ann.text, key.text + "=" + val.text);
+                        if (!eat(Tok::Comma)) break;
+                    }
+                }
+                expect(Tok::RParen, "')' after annotation arguments");
             }
         }
         const Token& kw = expect(Tok::Ident, "class");
@@ -265,6 +277,7 @@ public:
                     // A root is also a class: its slots are fields, and the
                     // dispatcher becomes a method of it.
                     JClass jc;
+                    jc.ann_args = class_ann_args;
                     jc.name = rc.name;
                     jc.fields = fields;
                     JClassField errf;
@@ -316,6 +329,7 @@ public:
             materialise_sp_logic(JSpLogic::Owner::Env, name.text, main_logic);
         } else {
             JClass jc;
+            jc.ann_args = std::move(class_ann_args);
             jc.name = name.text;
             jc.fields = std::move(fields);
             jc.methods = std::move(methods);
@@ -434,6 +448,50 @@ public:
         return i < t_.size() && t_[i].kind == Tok::Ident && t_[i].text == "class";
     }
 
+    // Look ahead for a function DEFINITION inside a block:
+    // `[annotations] type name(...) { ... }`.
+    bool func_ahead() const {
+        size_t i = p_;
+        while (i < t_.size() &&
+               (t_[i].kind == Tok::At || t_[i].kind == Tok::Dollar)) {
+            if (t_[i].kind == Tok::Dollar) { ++i; continue; }
+            ++i;
+            if (i < t_.size() &&
+                (t_[i].kind == Tok::Ident || t_[i].kind == Tok::KwValt)) ++i;
+            if (i + 1 < t_.size() && t_[i].kind == Tok::Colon &&
+                t_[i + 1].kind == Tok::Colon) {
+                i += 2;
+                if (i < t_.size() && t_[i].kind == Tok::Ident) ++i;
+            }
+            if (i < t_.size() && t_[i].kind == Tok::LParen) {
+                int depth = 0;
+                do {
+                    if (t_[i].kind == Tok::LParen) ++depth;
+                    if (t_[i].kind == Tok::RParen) --depth;
+                    ++i;
+                } while (depth > 0 && i < t_.size());
+            }
+        }
+        if (i >= t_.size()) return false;
+        const Tok k = t_[i].kind;
+        if (k != Tok::KwInt && k != Tok::KwBool && k != Tok::KwVoid &&
+            k != Tok::KwF64 && k != Tok::KwF32 && k != Tok::KwFull &&
+            k != Tok::KwValt && k != Tok::KwStr && k != Tok::Ident)
+            return false;
+        ++i;   // first token of the return type
+        // Walk type modifiers / alias names until the token before '(' is the
+        // function name. Stop as soon as `Ident '('` appears.
+        while (i + 1 < t_.size() &&
+               (t_[i].kind == Tok::Star || t_[i].kind == Tok::Amp ||
+                t_[i].kind == Tok::Ident)) {
+            if (t_[i].kind == Tok::Ident && t_[i + 1].kind == Tok::LParen)
+                break;
+            ++i;
+        }
+        return i + 1 < t_.size() && t_[i].kind == Tok::Ident &&
+               t_[i + 1].kind == Tok::LParen;
+    }
+
 private:
     const std::vector<Token>& t_;
     size_t p_ = 0;
@@ -507,6 +565,18 @@ private:
     // the rule stays simple: define before you call, qualify from elsewhere.
     std::string current_ns_;
     std::unordered_set<std::string> ns_funcs_;
+    // Block-local function definitions: visible name -> emitted name. Frames
+    // are pushed/popped by parse_block(), giving true block scope.
+    JModule* module_ = nullptr;
+    std::vector<std::unordered_map<std::string, std::string>> local_funcs_;
+    int block_func_seq_ = 0;
+    std::string resolve_local_func(const std::string& name) const {
+        for (size_t i = local_funcs_.size(); i > 0; --i) {
+            auto it = local_funcs_[i - 1].find(name);
+            if (it != local_funcs_[i - 1].end()) return it->second;
+        }
+        return {};
+    }
     // `using namespace logic;` seen: bare calls may name a function operator.
     bool logic_ns_ = false;
     std::string pending_custom_;      // a `$label`-declared label on this class
@@ -941,6 +1011,7 @@ private:
         DiagPos line = here();
         JChangeKind change = JChangeKind::None;
         pending_valt_ = false;
+        std::vector<std::pair<std::string, std::string>> ann_args_buf;
         while (at(Tok::At) || at(Tok::Dollar)) {
             if (eat(Tok::Dollar)) continue;      // runtime marker: no IR effect
             take();                              // '@'
@@ -952,22 +1023,30 @@ private:
             else if (ann.text == "change") change = JChangeKind::Change;
             else if (ann.text == "Lchange") change = JChangeKind::LChange;
             if (at(Tok::LParen)) {
-                // `@main(priority = 10)` orders entry points; every other
-                // annotation argument list is skipped but must still parse.
-                int depth = 0;
+                // Annotation arguments are parsed and preserved, not silently
+                // discarded. `@main(priority = N)` is the only semantic one.
                 const bool is_main = (ann.text == "main");
-                bool want_priority = false;
-                do {
-                    if (at(Tok::LParen)) ++depth;
-                    if (at(Tok::RParen)) --depth;
-                    if (is_main && at(Tok::Ident) && cur().text == "priority")
-                        want_priority = true;
-                    else if (is_main && want_priority && at(Tok::IntLit)) {
-                        entry_priority_ = static_cast<int>(cur().ival);
-                        want_priority = false;
+                take();  // '('
+                if (!at(Tok::RParen)) {
+                    for (;;) {
+                        const Token key = expect(Tok::Ident, "annotation argument name");
+                        expect(Tok::Assign, "'=' in annotation argument");
+                        const Token val = cur();
+                        if (val.kind != Tok::IntLit && val.kind != Tok::StrLit &&
+                            val.kind != Tok::Ident && val.kind != Tok::KwTrue &&
+                            val.kind != Tok::KwFalse)
+                            fail("expected a literal in annotation argument '" + key.text + "'");
+                        take();
+                        if (is_main && key.text != "priority")
+                            fail("unknown @main argument '" + key.text + "' (use priority = N)");
+                        if (is_main && val.kind != Tok::IntLit)
+                            fail("@main(priority = N) needs an integer");
+                        if (is_main) entry_priority_ = static_cast<int>(val.ival);
+                        ann_args_buf.emplace_back(ann.text, key.text + "=" + val.text);
+                        if (!eat(Tok::Comma)) break;
                     }
-                    take();
-                } while (depth > 0 && !at(Tok::End));
+                }
+                expect(Tok::RParen, "')' after annotation arguments");
                 if (is_main) pending_entry_ = true;
             }
             // `@root::change`: remember what followed the `::`.
@@ -1022,6 +1101,7 @@ private:
         const std::string ret_name = ret_is_param ? last_type_name_ : std::string();
         const Token& name = expect(Tok::Ident, "function name");
         JFunc f;
+        f.ann_args = std::move(ann_args_buf);
         f.ret = ret;
         if (ret == JType::Obj || ret == JType::Param)
             f.ret_type_name = last_type_name_;
@@ -1125,12 +1205,14 @@ private:
         const auto         consts_save = consts_;
         const bool         logic_save = logic_ns_;
         expect(Tok::LBrace, "'{'");
+        local_funcs_.emplace_back();          // block-local function scope
         std::vector<StmtPtr> body;
         while (!at(Tok::RBrace)) {
             if (at(Tok::End)) fail("unterminated block: missing '}'");
-            body.push_back(parse_stmt());
+            if (auto s = parse_stmt()) body.push_back(std::move(s));
         }
         take();  // '}'
+        local_funcs_.pop_back();
         current_ns_  = ns_save;
         ns_funcs_    = funcs_save;
         consts_      = consts_save;
@@ -1138,15 +1220,30 @@ private:
         return body;
     }
 
-    // A for-clause slot may be an assignment (i = i + 1) or a bare expression.
+    // `x = expr` / `x += expr` (and friends): compound assignment is sugar
+    // over `x = x <op> expr`, so it folds into the same IR at compile time.
+    StmtPtr finish_assign(const Token& name, const Token& op, DiagPos line) {
+        auto s = ms(StmtKind::Assign, line);
+        s->name = name.text;
+        if (op.kind == Tok::CompoundAssign) {
+            ExprPtr lhs = mk(ExprKind::Var, line);
+            lhs->name = name.text;
+            const std::string binop = op.text.substr(0, op.text.size() - 1);
+            s->expr = binary(binop.c_str(), std::move(lhs), parse_expr(), line);
+        } else {
+            s->expr = parse_expr();
+        }
+        return s;
+    }
+
+    // A for-clause slot may be an assignment (i = i + 1, i += 2) or a bare expression.
     StmtPtr parse_simple_stmt() {
         const DiagPos line = here();
-        if (at(Tok::Ident) && t_[p_ + 1].kind == Tok::Assign) {
-            auto s = ms(StmtKind::Assign, line);
-            s->name = take().text;
-            take();  // '='
-            s->expr = parse_expr();
-            return s;
+        if (at(Tok::Ident) && (t_[p_ + 1].kind == Tok::Assign ||
+                               t_[p_ + 1].kind == Tok::CompoundAssign)) {
+            const Token name = take();
+            const Token op = take();
+            return finish_assign(name, op, line);
         }
         auto s = ms(StmtKind::ExprStmt, line);
         s->expr = parse_expr();
@@ -1174,6 +1271,23 @@ private:
 
     StmtPtr parse_stmt() {
         DiagPos line = here();
+        // A function definition inside a block: emitted into the module with
+        // a mangled name, visible only within this block (and its nested
+        // blocks) under `current_ns_::name` or `name`.
+        if (func_ahead()) {
+            JFunc f = parse_func();
+            const std::string visible =
+                (!current_ns_.empty() &&
+                 f.name.rfind(current_ns_ + "::", 0) == 0)
+                    ? f.name
+                    : (current_ns_.empty() ? f.name : current_ns_ + "::" + f.name);
+            const std::string mangled = "__blk" +
+                std::to_string(++block_func_seq_) + "$" + visible;
+            f.name = mangled;
+            if (module_) module_->funcs.push_back(std::move(f));
+            local_funcs_.back()[visible] = mangled;
+            return nullptr;
+        }
         // `mpit` is NOT a keyword: it is the runtime kernel's name (JER's
         // memory manager). Using it where a TYPE belongs is the one mistake
         // worth a dedicated message, since a bare identifier there would
@@ -1565,11 +1679,11 @@ private:
             }
             p_ = save;
         }
-        if (at(Tok::Ident) && t_[p_ + 1].kind == Tok::Assign) {
-            const Token& n = take();
-            take();  // '='
-            auto s = ms(StmtKind::Assign, line);
-            s->name = n.text; s->expr = parse_expr();
+        if (at(Tok::Ident) && (t_[p_ + 1].kind == Tok::Assign ||
+                               t_[p_ + 1].kind == Tok::CompoundAssign)) {
+            const Token n = take();
+            const Token op = take();
+            auto s = finish_assign(n, op, line);
             expect(Tok::Semi, "';'");
             return s;
         }
@@ -1932,6 +2046,18 @@ private:
                 // back to an ordinary function if no binding matches.
                 implicit_logic = true;
                 name = "logic::" + name;
+            }
+            // Block-local function definitions shadow the outer/namespace ones.
+            if (at(Tok::LParen) || (at(Tok::LBracket) &&
+                                    p_ + 3 < t_.size() &&
+                                    t_[p_ + 1].kind == Tok::IntLit)) {
+                std::string loc = resolve_local_func(name);
+                if (loc.empty() && !current_ns_.empty())
+                    loc = resolve_local_func(current_ns_ + "::" + name);
+                if (!loc.empty()) {
+                    name = loc;
+                    implicit_logic = false;
+                }
             }
             // change 篇: `f[3](x)` calls the @change/@Lchange overload
             // registered under tag seq 3 (resolved to a dispatch slot).

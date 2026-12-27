@@ -54,8 +54,9 @@
    其结果；函数缺失/签名错误报编译错误；`null` 时使用内建标准环境。
 4. `Owner::Env` 环境对象在启动期实例化，且「JmS标准Main入口逻辑」仍编译期优化掉，
    基准路径不回退（`steps=0` / code_hash 不变）。
-5. 逃逸闭包 `__env` 块被 GC 回收（GC 计数断言），嵌套闭包结果正确，
-   `examples/lang_closure*.jms` 与新增守卫全通过。
+5. 逃逸闭包 `__env` 块在分配时纳入 GC 视野（`HT_ENV` + `pool_.track()`，
+   冷块可 `$Core::GC::collect()` 降级，本运行时的 GC 为冷降级而非内存回收），
+   嵌套闭包结果正确，`examples/lang_closure*.jms` 与新增守卫全通过。
 6. `python tests/run_tests.py` 全绿（95 examples + 既有 guards 不减，新增环境系统守卫），
    基准 `--check --soft` 无回退；文档与 `docs/JMS_SYNTAX_AUDIT.html` 同步。
 

@@ -49,7 +49,7 @@ enum class Tok : uint8_t {
     KwIf, KwElse, KwWhile, KwFor, KwBreak, KwContinue, KwReturn,
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Comma, Semi, Colon,
-    Assign, Plus, Minus, Star, Slash, Percent,
+    Assign, CompoundAssign, Plus, Minus, Star, Slash, Percent,
     Lt, Gt, Le, Ge, Eq, Ne, Spaceship, Shl, Shr,
     AndAnd, OrOr, Bang, PlusPlus,
     At, Dollar, TildeArrow, StrLit, StrInterp,   // v0.1.0 符号篇 / change 篇
@@ -284,6 +284,8 @@ struct JFunc {
     // image records the highest-priority one and the runner can pick another.
     bool        is_entry = false;
     int         priority = 0;
+    // Preserved annotation arguments, e.g. `("main", "priority=10")`.
+    std::vector<std::pair<std::string, std::string>> ann_args;
     // `@logic` + `~> ["<op>", {params}, <type>]`: this function implements an
     // operator for a type. The compiler resolves `a op b` to a direct call.
     bool        is_logic = false;
@@ -341,6 +343,8 @@ struct JClass {
     std::string              name;
     std::vector<JClassField> fields;
     std::vector<JFunc>       methods;
+    // Preserved annotation arguments, e.g. `("main", "priority=10")`.
+    std::vector<std::pair<std::string, std::string>> ann_args;
     // All classes are implicitly `@valt` (this = logical valt handle);
     // `@valt class` states this explicitly as a declaration container.
     bool                     valt_container = false;

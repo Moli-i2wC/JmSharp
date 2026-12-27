@@ -2280,7 +2280,11 @@ private:
                         // The sequence rewrites `d` several times, so it must
                         // not alias the dividend: `dest_of` would hand back the
                         // operand's own register and lose `x` on the first step.
-                        const int d = (forced >= 0) ? forced : temp(e.line);
+                        // `forced` may be the dividend's own slot (`x = x / 4`
+                        // from `x /= 4`), which would clobber `a.reg` on the
+                        // first step; pick a disjoint temp in that case.
+                        const int d = (forced >= 0 && forced != a.reg)
+                                          ? forced : temp(e.line);
                         auto s1 = make_inst(IR_SHR, R(d), R(a.reg), 0, 63);
                         s1.flags = 1;                  // shift amount is `imm`
                         emit(s1);
@@ -2332,12 +2336,32 @@ private:
                         next_temp_ = d + 1;
                         return {d, JType::Bool};
                     }
+                    // Built-in implicit @logic for str: `+` is content
+                    // concatenation, `< <= > >=` are content comparisons;
+                    // an explicit library @logic binding takes precedence.
                     auto lg = logic_.find(e.op);
-                    if (lg == logic_.end())
-                        err({e.line, e.col}, ec::kOper,
-                            "operator " + e.op + " is not defined for str "
-                            "(no @logic binding; $include a string library)");
-                    return emit_logic_call(lg->second, a, b, e.line);
+                    if (lg != logic_.end())
+                        return emit_logic_call(lg->second, a, b, e.line);
+                    if (e.op == "+") {
+                        const int d = forced >= 0 ? forced : temp(e.line);
+                        emit(make_inst(IR_STR_CONCAT, R(d), R(a.reg), R(b.reg), 0));
+                        next_temp_ = d + 1;
+                        return {d, JType::Str};
+                    }
+                    if (e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=") {
+                        const int d = forced >= 0 ? forced : temp(e.line);
+                        emit(make_inst(IR_STR_CMP, R(d), R(a.reg), R(b.reg), 0));
+                        const int z = temp(e.line);
+                        emit_mov_imm(z, 0, false);
+                        auto m = make_inst(IR_ICMP, R(d), R(d), R(z), 0);
+                        m.flags = cmp_flag(e.op);
+                        emit(m);
+                        next_temp_ = d + 1;
+                        return {d, JType::Bool};
+                    }
+                    err({e.line, e.col}, ec::kOper,
+                        "operator " + e.op + " is not defined for str "
+                        "(no @logic binding)");
                 }
 
                 // Two objects: the operator comes from a class `@logic`
@@ -3607,12 +3631,13 @@ private:
         // print(x) / println(x): one service instruction, whatever the kind.
         // The kinds match IR_STR_FMT so the text is identical to `${x}`.
         if (e.dispatch_seq < 0 && (e.name == "print" || e.name == "println")) {
-            if (e.args.size() != 1)
+            if (e.args.empty())
                 err({e.line, e.col}, ec::kArgs, "'" + e.name +
-                            "' expects 1 argument, got " +
-                            std::to_string(e.args.size()));
-            Val v = eval(*e.args[0], base);
-            emit_print(v, e.name == "println", e.line);
+                            "' expects at least 1 argument");
+            for (size_t i = 0; i < e.args.size(); ++i) {
+                Val v = eval(*e.args[i], base);
+                emit_print(v, e.name == "println" && i + 1 == e.args.size(), e.line);
+            }
             return {0, JType::Void};
         }
         if (e.dispatch_seq < 0 &&

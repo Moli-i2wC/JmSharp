@@ -3234,6 +3234,93 @@ int main() {
     return n
 
 
+def run_design16_17_guards():
+    """Guards for the remaining design 16/17 items in JMS_SYNTAX_AUDIT.html."""
+    d = BUILD / "design16_17"
+    d.mkdir(exist_ok=True)
+    n = 0
+
+    def ok(name, src, want, extra_check=None):
+        nonlocal n
+        s = d / (name + ".jms")
+        o = d / (name + ".msrt")
+        s.write_text(src.strip() + "\n", encoding="utf-8")
+        invoke(["build", str(s), str(o)])
+        out = invoke(["run", str(o)]).stdout
+        m = re.search(r"result\s*=\s*(-?\d+)", out)
+        if not m or int(m.group(1)) != want:
+            raise AssertionError("design16/17 %s: expected %d, got %s" %
+                                 (name, want, out.strip()))
+        if extra_check:
+            extra_check(out)
+        n += 1
+
+    def bad(name, src, diag):
+        nonlocal n
+        s = d / (name + ".jms")
+        o = d / (name + ".msrt")
+        s.write_text(src.strip() + "\n", encoding="utf-8")
+        r = invoke(["build", str(s), str(o)], expect_ok=False)
+        if r.returncode == 0 or diag not in (r.stdout + r.stderr):
+            raise AssertionError("design16/17 %s: expected %r, got %s" %
+                                 (name, diag, (r.stdout + r.stderr).strip()))
+        n += 1
+
+    ok("print_multi", """
+int main() { print("a=", 1, " b=", 2, "\\n"); println(3); return 0; }
+""", 0, lambda out: None if "a=1 b=2" in out else
+       (_ for _ in ()).throw(AssertionError("multi-arg print output missing")))
+    ok("str_builtin_logic", """
+int main() {
+    str s = "ab" + "cd";
+    if (s != "abcd") { return 1; }
+    if (!("ab" < "ac")) { return 2; }
+    return len(s);
+}
+""", 4)
+    ok("compound_assign", """
+int main() {
+    int x = 10;
+    x += 5; x -= 3; x *= 2; x /= 4; x %= 5; x <<= 2; x >>= 1;
+    return x;
+}
+""", 2)
+    ok("compound_assign_str", """
+int main() { str s = "a"; s += "b"; return s[1]; }
+""", 98)
+    ok("block_local_func", """
+int main() {
+    int total = 0;
+    {
+        int g(int a) { return a * 3; }
+        total = g(4);
+    }
+    {
+        $namespace game;
+        int f(int a) { return a + 1; }
+        total = total + f(5);
+    }
+    return total;
+}
+""", 18)
+    bad("block_local_scope", """
+int main() {
+    { int g(int a) { return a; } }
+    return g(1);
+}
+""", "unknown function 'g'")
+    ok("annotation_args", """
+@main(priority = 7)
+int main() { return 7; }
+""", 7)
+    bad("annotation_bad_arg", """
+@main(foo = 3)
+int main() { return 7; }
+""", "unknown @main argument 'foo'")
+    print("  design 16/17 guards       OK  (%d checks)" % n)
+    return n
+
+
 def main():
     global BIN
     ap = argparse.ArgumentParser(description="JMS end-to-end regression tests")
@@ -3380,7 +3467,8 @@ def main():
                + run_lsp_layer_check()
                + run_backend_plugin_abi_check()
                + run_syntax_fix_guards()
-               + run_env_system_guards())
+               + run_env_system_guards()
+               + run_design16_17_guards())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

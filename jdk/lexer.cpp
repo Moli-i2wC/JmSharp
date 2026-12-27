@@ -388,6 +388,14 @@ std::vector<Token> lex_jms(const std::string& src) {
             bump(n);
             return true;
         };
+        // Compound assignment (`+=`, `-=`, ..., `<<=`, `>>=`): longest first.
+        if (match("<<=", Tok::CompoundAssign, 3)) continue;
+        if (match(">>=", Tok::CompoundAssign, 3)) continue;
+        if (match("+=", Tok::CompoundAssign, 2))  continue;
+        if (match("-=", Tok::CompoundAssign, 2))  continue;
+        if (match("*=", Tok::CompoundAssign, 2))  continue;
+        if (match("/=", Tok::CompoundAssign, 2))  continue;
+        if (match("%=", Tok::CompoundAssign, 2))  continue;
         if (match("++", Tok::PlusPlus, 2))   continue;
         if (match("~>", Tok::TildeArrow, 2))   continue;
         if (match("<=>", Tok::Spaceship, 3)) continue;
