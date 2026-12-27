@@ -3133,6 +3133,107 @@ int pair_eq(Pair x, Pair y) { if (x.a == y.a) { return 1; } return 0; } ~> ["=="
     return n
 
 
+def run_env_system_guards():
+    """Guards for plan_list/P1_env_system.md (entry env / startup env / closures)."""
+    d = BUILD / "env_system"
+    d.mkdir(exist_ok=True)
+    n = 0
+
+    def ok(name, src, want, extra_check=None):
+        nonlocal n
+        s = d / (name + ".jms")
+        o = d / (name + ".msrt")
+        s.write_text(src.strip() + "\n", encoding="utf-8")
+        build = invoke(["build", str(s), str(o)])
+        dumped = invoke(["dump", str(o)]).stdout
+        out = invoke(["run", str(o)]).stdout
+        m = re.search(r"result\s*=\s*(-?\d+)", out)
+        if not m or int(m.group(1)) != want:
+            raise AssertionError("env system %s: expected %d, got %s" %
+                                 (name, want, out.strip()))
+        if extra_check:
+            extra_check(build.stdout + build.stderr, dumped, out)
+        n += 1
+
+    def bad(name, src, diag):
+        nonlocal n
+        s = d / (name + ".jms")
+        o = d / (name + ".msrt")
+        s.write_text(src.strip() + "\n", encoding="utf-8")
+        r = invoke(["build", str(s), str(o)], expect_ok=False)
+        if r.returncode == 0 or diag not in (r.stdout + r.stderr):
+            raise AssertionError("env system %s: expected diagnostic %r, got %s" %
+                                 (name, diag, (r.stdout + r.stderr).strip()))
+        n += 1
+
+    # A: entry environment list -- UTF-8 flag, I/O gate, encoding validation
+    ok("utf8_flag", """
+@entry class E { @main int main() { return 1; } } ~> [true, "UTF-8", null];
+""", 1, lambda _b, dumped, _o: None if "flags=0x" in dumped and
+       (int(re.search(r"flags=0x([0-9a-fA-F]+)", dumped).group(1), 16) & 0x40000)
+       else (_ for _ in ()).throw(AssertionError("FLAG_ENV_UTF8 missing")))
+    bad("bad_encoding", """
+@entry class E { @main int main() { return 1; } } ~> [true, "GBK", null];
+""", "unsupported environment encoding 'GBK'")
+    bad("io_print", """
+@entry class E { @main int main() { print(1); return 1; } } ~> [false, "UTF-8", null];
+""", "IO is disabled by the entry environment")
+    bad("io_read", """
+@entry class E { @main int main() { int x << cin; return 1; } } ~> [false, "UTF-8", null];
+""", "IO is disabled by the entry environment")
+    ok("utf8_output", """
+@entry class E { @main int main() { cout << "你好JMS\\n"; return 1; } } ~> [true, "UTF-8", null];
+""", 1, lambda _b, _d, out: None if "你好JMS" in out else
+       (_ for _ in ()).throw(AssertionError("UTF-8 output missing")))
+
+    # B: converter creates the runtime environment + $Core::env::* builtins
+    ok("converter_env", """
+valt build_env() { valt e = alloc(32); return e; }
+@entry class E {
+    @main
+    int main() {
+        $Core::env::set("k", 40);
+        if (!$Core::env::has("k")) { return 1; }
+        if (!$Core::env::allow_io()) { return 2; }
+        if ($Core::env::encoding() != "UTF-8") { return 3; }
+        return $Core::env::get("k") + 2;
+    }
+} ~> [true, "UTF-8", build_env];
+""", 42)
+    bad("bad_converter", """
+@entry class E { @main int main() { return 1; } } ~> [true, "UTF-8", no_such_env];
+""", "is not a function in this module")
+    ok("env_builtins_default", """
+@entry class E {
+    @main
+    int main() {
+        if ($Core::env::has("absent")) { return 1; }
+        $Core::env::set("x", 7);
+        return $Core::env::get("x");
+    }
+}
+""", 7)
+
+    # C: closure environment object -- GC view + nested closure
+    ok("nested_closure", """
+int main() {
+    int k = 10;
+    valt inner = [k](int x) { return x + k; };
+    valt outer = [inner](int y) { return inner(y) + 1; };
+    return outer(5);
+}
+""", 16)
+    ok("env_gc_tracking", """
+int main() {
+    valt f = [](int x) { return x + 1; };
+    if ($Core::GC::track(f) == 0) { return 1; }
+    return f(9);
+}
+""", 10)
+    print("  env system guards          OK  (%d checks)" % n)
+    return n
+
+
 def main():
     global BIN
     ap = argparse.ArgumentParser(description="JMS end-to-end regression tests")
@@ -3278,7 +3379,8 @@ def main():
                + run_multiarch_holder_emu_check()
                + run_lsp_layer_check()
                + run_backend_plugin_abi_check()
-               + run_syntax_fix_guards())
+               + run_syntax_fix_guards()
+               + run_env_system_guards())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

@@ -44,6 +44,7 @@ constexpr uint32_t FLAG_CLASS_LAYOUT   = 0x10000; // 4-byte class layout fingerp
 // came from (`$Core::mpit::alloc`, `hello::main`), so a runtime fault reports
 // "IR + package name" instead of a bare offset into the image.
 constexpr uint32_t FLAG_ORIGIN_TABLE   = 0x20000;
+constexpr uint32_t FLAG_ENV_UTF8       = 0x40000; // entry requires UTF-8 runtime support
 constexpr uint8_t  HASH_FIELD_OFFSET = 0x20;
 constexpr uint8_t  HASH_FIELD_SIZE   = 0x08;
 
@@ -302,6 +303,16 @@ enum IROpcode : uint8_t {
     IR_ADDR_LOAD  = 0xC2,       // dst = 64-bit value at address src1; flags=expected HandleType
     IR_ADDR_STORE = 0xC3,       // dst = value, src1 = address; flags=expected HandleType
     IR_STORE_BYTE = 0xC4,       // dst = byte value, src1 = str handle, imm>=0 or src2 (imm=-1)
+    // IR_ENV: startup environment object and `$Core::env::*` builtins.
+    // imm selects the operation:
+    //   0 INIT      flags = allow_io | (utf8 << 1); allocate default env block
+    //   1 ALLOW_IO  dst = 0/1
+    //   2 ENCODING  dst = str handle ("UTF-8")
+    //   3 GET       src1 = str key, dst = int64 value (0 when absent)
+    //   4 SET       src1 = str key, src2 = int64 value
+    //   5 HAS       src1 = str key, dst = 0/1
+    //   6 ADOPT     src1 = valt handle returned by converter; becomes env_handle_
+    IR_ENV        = 0xC5,
 
     IR_STR_LIT = 0xB0,
 
@@ -804,6 +815,9 @@ struct Program {
     // by offset, never by absolute address, so the image stays relocatable.
     std::vector<uint8_t>          data;
     std::vector<ImportDecl>       imports;    // v5
+    // Entry declared UTF-8 runtime support (~> [..., "UTF-8", ...]);
+    // written as FLAG_ENV_UTF8 in the image header, never as a new table.
+    bool                          env_utf8 = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -1014,6 +1028,7 @@ inline const char* opcode_name(uint8_t op) {
         case IR_ADDR_LOAD: return "ADDR_LOAD";
         case IR_ADDR_STORE: return "ADDR_STORE";
         case IR_STORE_BYTE: return "STORE_BYTE";
+        case IR_ENV: return "ENV";
         case IR_FREE: return "FREE";
         case IR_TABLE_JUMP: return "TABLE_JUMP";
         case IR_TABLE_ADD: return "TABLE_ADD";

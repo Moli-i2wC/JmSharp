@@ -296,6 +296,8 @@ $load(Damage, "v2");  $unload(Damage, "v2");</pre>
 <tr><td><code>$Core::FS::*</code></td><td><code>kind write read exists remove</code></td></tr>
 <tr><td><code>$Core::GC::*</code></td><td><code>track untrack pin unpin demote collect ram_blocks flash_blocks demotions loads load flash_writes flash_reads flash_write_bytes flash_read_bytes</code></td></tr>
 <tr><td><code>run_change() error() str_error()</code></td><td>v2 本体调度与错误查询</td></tr>
+<tr><td><code>$Core::env::allow_io()</code> / <code>encoding()</code></td><td>启动期运行环境：I/O 门禁布尔值 / UTF-8 字符串</td></tr>
+<tr><td><code>$Core::env::get(str)</code> / <code>set(str, int)</code> / <code>has(str)</code></td><td>运行环境键值槽（键为 UTF-8 字符串，值为 int64）</td></tr>
 <tr><td><code>logic::op(x)</code></td><td>静态解析的一元函数运算符</td></tr>
 </table>
 </div>

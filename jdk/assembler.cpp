@@ -674,7 +674,8 @@ std::vector<uint8_t> build_image(const Program& p) {
                          // a fact worth stating, and it keeps dumps uniform.
                          | FLAG_FEATURE_TABLE
                          | (p.classes.empty() ? 0 : FLAG_CLASS_LAYOUT)
-                         | (p.origins.empty() ? 0 : FLAG_ORIGIN_TABLE);
+                         | (p.origins.empty() ? 0 : FLAG_ORIGIN_TABLE)
+                         | (p.env_utf8 ? FLAG_ENV_UTF8 : 0);
     h.content_hash       = 0;              // patched after the whole buffer is built
     put(&h, sizeof(h));
 

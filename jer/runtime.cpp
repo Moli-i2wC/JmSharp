@@ -363,7 +363,8 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
                     FLAG_HOOK_TABLE | FLAG_SIG_TABLE | FLAG_MODULE_TABLE |
                     FLAG_IMPORT_TABLE | FLAG_EXPORT_TABLE | FLAG_DATA_SECTION |
                     FLAG_CHANGE_SETS | FLAG_RUNTIME_SLOTS | FLAG_META_INIT |
-                    FLAG_FEATURE_TABLE | FLAG_CLASS_LAYOUT | FLAG_ORIGIN_TABLE))
+                    FLAG_FEATURE_TABLE | FLAG_CLASS_LAYOUT | FLAG_ORIGIN_TABLE |
+                    FLAG_ENV_UTF8))
         fk(EK_INTERNAL, "unknown header flags");
     if (h.func_count > 4096 || h.placeholder_count > 65536 || h.abi_count > 1024)
         fk(EK_INTERNAL, "implausible section count");
@@ -1915,6 +1916,131 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 std::memcpy(reinterpret_cast<void*>(addr), &v, sizeof(v));
                 break;
             }
+            case IR_ENV: {
+                // Startup environment object and `$Core::env::*` builtins.
+                // imm selects the operation (see common/jms_core.h).
+                auto key_text = [&](int64_t h) -> std::string {
+                    MemoryPool::Block* b = pool_.get(h);
+                    if (!b) fk(EK_HANDLE, "$Core::env: invalid string key handle");
+                    size_t n = 0;
+                    while (n < b->size && b->data[n] != 0) ++n;
+                    return std::string(reinterpret_cast<const char*>(b->data), n);
+                };
+                auto ensure_env = [&]() -> MemoryPool::Block* {
+                    if (!env_handle_ || !pool_.get(env_handle_)) {
+                        env_handle_ = pool_.alloc_typed(HT_ENV, 0, 256, true, 0);
+                        pool_.track(env_handle_);
+                    }
+                    MemoryPool::Block* b = pool_.get(env_handle_);
+                    if (!b || b->size < 16) fk(EK_HANDLE, "invalid environment object");
+                    return b;
+                };
+                auto find_pair = [&](MemoryPool::Block* b, const std::string& k,
+                                     int64_t* slot) -> bool {
+                    int64_t count = 0;
+                    std::memcpy(&count, b->data + 8, sizeof(count));
+                    if (count < 0 || 16 + count * 16 > static_cast<int64_t>(b->size))
+                        fk(EK_RANGE, "corrupt environment key table");
+                    for (int64_t i = 0; i < count; ++i) {
+                        const size_t off = 16 + static_cast<size_t>(i) * 16;
+                        int64_t kh = 0;
+                        std::memcpy(&kh, b->data + off, sizeof(kh));
+                        if (key_text(kh) == k) { *slot = static_cast<int64_t>(off); return true; }
+                    }
+                    *slot = 16 + count * 16;
+                    return false;
+                };
+                switch (in.imm) {
+                    case 0: {  // INIT
+                        env_allow_io_ = (in.flags & 0x01) != 0;
+                        env_utf8_     = (in.flags & 0x02) != 0;
+                        MemoryPool::Block* b = ensure_env();
+                        const int64_t flags = (env_allow_io_ ? 1 : 0) |
+                                              (env_utf8_ ? 2 : 0);
+                        std::memcpy(b->data, &flags, sizeof(flags));
+                        slot_ref(f, in.dst) = env_handle_;
+                        break;
+                    }
+                    case 6: {  // ADOPT
+                        const int64_t h = slot_val(f, in.src1);
+                        MemoryPool::Block* nb = pool_.get(h);
+                        if (!nb)
+                            fk(EK_TYPE, "environment converter must return a valt object");
+                        const int64_t old = env_handle_;
+                        env_handle_ = h;
+                        pool_.track(env_handle_);
+                        // Keys the converter wrote through `$Core::env::set`
+                        // live in the default block; carry them over.
+                        if (old && old != h) {
+                            MemoryPool::Block* ob = pool_.get(old);
+                            if (ob) {
+                                int64_t count = 0;
+                                std::memcpy(&count, ob->data + 8, sizeof(count));
+                                const size_t need = 16 +
+                                    (count > 0 ? static_cast<size_t>(count) * 16 : 0);
+                                if (need <= nb->size)
+                                    std::memcpy(nb->data, ob->data, need);
+                            }
+                        }
+                        break;
+                    }
+                    case 1:  // ALLOW_IO
+                        slot_ref(f, in.dst) = env_allow_io_ ? 1 : 0;
+                        break;
+                    case 2: {  // ENCODING
+                        const char* text = "UTF-8";
+                        const uint32_t n = 6;   // includes NUL
+                        const int64_t h = pool_.alloc_typed(HT_STR, 0, (n + 7u) & ~7u, true);
+                        MemoryPool::Block* b = pool_.get(h);
+                        if (!b) fk(EK_HANDLE, "cannot allocate encoding name");
+                        std::memcpy(b->data, text, n);
+                        slot_ref(f, in.dst) = h;
+                        break;
+                    }
+                    case 3: {  // GET
+                        MemoryPool::Block* b = ensure_env();
+                        int64_t off = 0;
+                        int64_t v = 0;
+                        if (find_pair(b, key_text(slot_val(f, in.src1)), &off))
+                            std::memcpy(&v, b->data + off + 8, sizeof(v));
+                        slot_ref(f, in.dst) = v;
+                        break;
+                    }
+                    case 4: {  // SET
+                        MemoryPool::Block* b = ensure_env();
+                        const std::string k = key_text(slot_val(f, in.src1));
+                        int64_t off = 0;
+                        const bool found = find_pair(b, k, &off);
+                        if (!found) {
+                            int64_t count = 0;
+                            std::memcpy(&count, b->data + 8, sizeof(count));
+                            if (off + 16 > static_cast<int64_t>(b->size))
+                                fk(EK_RANGE, "environment key capacity exceeded");
+                            const int64_t kh = pool_.alloc_typed(
+                                HT_STR, 0, static_cast<uint32_t>((k.size() + 9u) & ~7u), true);
+                            MemoryPool::Block* kb = pool_.get(kh);
+                            if (!kb) fk(EK_HANDLE, "cannot allocate environment key");
+                            std::memcpy(kb->data, k.data(), k.size());
+                            kb->data[k.size()] = 0;
+                            std::memcpy(b->data + off, &kh, sizeof(kh));
+                            ++count;
+                            std::memcpy(b->data + 8, &count, sizeof(count));
+                        }
+                        const int64_t v = slot_val(f, in.src2);
+                        std::memcpy(b->data + off + 8, &v, sizeof(v));
+                        break;
+                    }
+                    case 5: {  // HAS
+                        MemoryPool::Block* b = ensure_env();
+                        int64_t off = 0;
+                        slot_ref(f, in.dst) =
+                            find_pair(b, key_text(slot_val(f, in.src1)), &off) ? 1 : 0;
+                        break;
+                    }
+                    default: fk(EK_INTERNAL, "unknown ENV operation");
+                }
+                break;
+            }
             case IR_STORE_BYTE: {
                 int64_t why = EK_NONE;
                 MemoryPool::Block* b =
@@ -2309,11 +2435,15 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 if (bytes <= 0 || bytes > (1 << 24))
                     fk(EK_POOL, "pool allocation size out of range: " +
                                    std::to_string(bytes));
-                slot_ref(f, in.dst) = pool_.alloc_typed(
+                const int64_t h = pool_.alloc_typed(
                     htype ? static_cast<uint8_t>(htype)
                           : static_cast<uint8_t>(HT_RAW),
                     0, static_cast<uint32_t>(bytes),
                     form != 0, static_cast<uint32_t>(frames_size()));
+                // Closure / runtime environment blocks join the GC view at
+                // birth so cold ones can be demoted instead of pinning RAM.
+                if (htype == HT_ENV) pool_.track(h);
+                slot_ref(f, in.dst) = h;
                 break;
             }
             case IR_POOL_FREE:
@@ -3380,6 +3510,16 @@ void seed_host_env(std::map<std::string, int64_t>& env) {
 RunResult JER::execute(RunOptions opt) {
     if (!msrt_ || !ffi_ || !comps_) fk(EK_FFI, "JER not initialized");
     verify_image_immutable();
+    // Entry declared UTF-8 support (`~> [..., "UTF-8", ...]`): configure the
+    // host console so all entry output is emitted as UTF-8 bytes. On POSIX the
+    // byte stream is already UTF-8; on Windows the console code page must be
+    // switched explicitly (redirected stdout is unaffected).
+    if (msrt_->header.flags & FLAG_ENV_UTF8) {
+#ifdef _WIN32
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCP(CP_UTF8);
+#endif
+    }
     ffi_->set_jms_invoker([this](uint32_t fn, const int64_t* a, uint32_t n) {
         return invoke_function(fn, a, n);
     });

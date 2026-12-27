@@ -20,6 +20,7 @@
 | [P1_bench_harness_suites.md](P1_bench_harness_suites.md) | 测评器启动参数分维度 | P1 | done（core/ffi/ io/platform/abi 五套 + --suite=all） |
 | [P1_blackbox_ffi_bench.md](P1_blackbox_ffi_bench.md) | 黑盒动态库 FFI 基准（冷/热双测） | P1 | done（冷/热/amortized + C 直调 + noop 基线） |
 | [P2_platform_abi_matrix.md](P2_platform_abi_matrix.md) | 多平台机器码/ABI 矩阵 | P2 | done（x64 win64/sysv + ARM64 + RISC-V 发射器、内联 CALL/LOAD/STORE/DISPATCH、holder 槽位语义与四平台 CI 全绿） |
+| [P1_env_system.md](P1_env_system.md) | 环境系统补全（入口环境列表 / 启动期环境对象 / 闭包环境对象） | P1 | done |
 
 ## 约定
 

@@ -350,12 +350,31 @@ public:
         eat(Tok::Semi);
         env = JEnv{};
         env.explicit_spec = true;
+        bool seen_io = false, seen_enc = false, seen_conv = false;
         for (const auto& it : list.items) {
             using K = JComplexItem::Kind;
             if (it.kind == K::Ident && it.text == "null") continue;
-            else if (it.kind == K::Bool) env.allow_io = it.bval;
-            else if (it.kind == K::Str) env.encoding = it.text;
-            else if (it.kind == K::Ident) env.converter = it.text;
+            else if (it.kind == K::Bool) {
+                if (seen_io)
+                    fail_at({it.line, it.col}, "duplicate allow_io in the entry environment list");
+                env.allow_io = it.bval; seen_io = true;
+            } else if (it.kind == K::Str) {
+                if (seen_enc)
+                    fail_at({it.line, it.col}, "duplicate encoding in the entry environment list");
+                if (it.text != "UTF-8")
+                    fail_at({it.line, it.col},
+                            "unsupported environment encoding '" + it.text +
+                            "' (only UTF-8 is supported; all entry output is UTF-8)");
+                env.encoding = it.text; seen_enc = true;
+            } else if (it.kind == K::Ident) {
+                if (seen_conv)
+                    fail_at({it.line, it.col}, "duplicate converter in the entry environment list");
+                env.converter = it.text; seen_conv = true;
+            } else {
+                fail_at({it.line, it.col},
+                        "unexpected item in the entry environment list "
+                        "(expected [allow_io, encoding, converter])");
+            }
         }
         materialise_sp_logic(JSpLogic::Owner::Env, m.class_name, list);
     }

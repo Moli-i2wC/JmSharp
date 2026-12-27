@@ -274,6 +274,9 @@ struct JFunc {
     // Captures read out of the hidden `__env` parameter, in this order:
     // `__env[0]` holds the function index, captures start at [1].
     std::vector<std::string> caps_from_env;
+    // Declared/static type of each capture in the enclosing scope, so a
+    // captured closure handle keeps its `valt` type (and remains callable).
+    std::vector<JType>       caps_types;
     JChangeKind change = JChangeKind::None;
     JContract   contract;
     // `@entry` marks an entry method; `@main(priority = N)` orders several of

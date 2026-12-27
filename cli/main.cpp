@@ -398,6 +398,8 @@ int link_program(const std::vector<std::string>& inputs, Program* out_prog,
         if (g.index == merged.entry_index) g.flags |= SigDecl::kEntry;
     merged.module.name = "linked";
     merged.module.requires_jms = MSRT_VERSION;
+    for (const auto& m : mods)
+        if (m.header.flags & FLAG_ENV_UTF8) merged.env_utf8 = true;
 
     *out_prog = std::move(merged);
     return 0;

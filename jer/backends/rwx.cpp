@@ -37,7 +37,7 @@ bool service_opcode(uint8_t op) {
         case IR_LOAD: case IR_STORE: case IR_DIV: case IR_MOD: case IR_ALEN:
         case IR_STACK_LOAD: case IR_STACK_STORE: case IR_STACK_AREA:
         case IR_ADDR_OF: case IR_POOL_ADDR: case IR_ADDR_LOAD:
-        case IR_ADDR_STORE: case IR_STORE_BYTE:
+        case IR_ADDR_STORE: case IR_STORE_BYTE: case IR_ENV:
         case IR_TABLE_ADD:
         case IR_CALL: case IR_DISPATCH:
         case IR_POOL_ALLOC: case IR_POOL_FREE: case IR_POOL_EVAL:

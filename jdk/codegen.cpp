@@ -95,9 +95,51 @@ public:
     explicit Codegen(const JModule& m, bool wide = false)
         : m_(m), wide_(wide) {}
 
+    static bool expr_uses_env(const Expr& e) {
+        if (e.kind == ExprKind::Call && e.name.rfind("$Core::env::", 0) == 0)
+            return true;
+        if (e.a && expr_uses_env(*e.a)) return true;
+        if (e.b && expr_uses_env(*e.b)) return true;
+        for (const auto& a : e.args) if (a && expr_uses_env(*a)) return true;
+        return false;
+    }
+    static bool stmts_uses_env(const std::vector<StmtPtr>& ss) {
+        for (const auto& s : ss) {
+            if (!s) continue;
+            if (s->expr && expr_uses_env(*s->expr)) return true;
+            if (s->index && expr_uses_env(*s->index)) return true;
+            if (s->update && s->update->expr && expr_uses_env(*s->update->expr)) return true;
+            if (s->init && s->init->expr && expr_uses_env(*s->init->expr)) return true;
+            for (const auto& a : s->array_init) if (a && expr_uses_env(*a)) return true;
+            if (stmts_uses_env(s->body) || stmts_uses_env(s->else_body)) return true;
+        }
+        return false;
+    }
+
     Program run() {
         collect_functions();
         apply_decls();
+        // Validate the entry environment's converter (creates the runtime
+        // environment object) and decide whether startup needs ENV_INIT.
+        int converter_index = -1;
+        if (!m_.env.converter.empty()) {
+            auto it = sigs_.find(m_.env.converter);
+            if (it == sigs_.end())
+                err(1, ec::kUndecl,
+                    "entry environment converter '" + m_.env.converter +
+                    "' is not a function in this module");
+            if (!it->second.params.empty() || it->second.ret != JType::Valt)
+                err(1, ec::kType,
+                    "entry environment converter '" + m_.env.converter +
+                    "' must be 'valt name()'");
+            converter_index = static_cast<int>(it->second.index);
+            env_converter_index_ = converter_index;
+            need_env_init_ = true;
+        }
+        for (const auto& f : m_.funcs)
+            if (stmts_uses_env(f.body_ref ? *f.body_ref : f.body))
+                need_env_init_ = true;
+        out_.env_utf8 = m_.env.explicit_spec && m_.env.encoding == "UTF-8";
         // By index, with a copy per function: a template instantiation appends
         // to extra_ while this loop is running, and the copy keeps the
         // reference valid across a reallocation.
@@ -179,6 +221,8 @@ private:
     // the temporary window, which the body is free to overwrite.
     VarInfo       this_vi_;
     bool          has_this_ = false;
+    bool          need_env_init_ = false;
+    int           env_converter_index_ = -1;
 
     // Compile-time stack arrays (v2 super-binding). name -> {array_id, disp}.
     std::map<std::string, std::pair<int, int64_t>> stack_vars_;
@@ -2960,10 +3004,12 @@ private:
         // Captures travel through the environment block, not the parameter
         // list; the body reads them back by offset (see gen_func).
         for (const auto& c : lam.caps) {
-            if (vars_.find(c) == vars_.end())
+            auto vit = vars_.find(c);
+            if (vit == vars_.end())
                 err({lam.line, lam.col}, ec::kType,
                     "captured name '" + c + "' is not in scope");
             f->caps_from_env.push_back(c);
+            f->caps_types.push_back(vit->second.type);
         }
         // The environment is the hidden first parameter: r0 carries the
         // closure block, explicit arguments start at r1.
@@ -3193,6 +3239,48 @@ private:
             emit(make_inst(IR_FS, R(d), R(a1), R(a2), it->second));
             next_temp_ = d + 1;
             return {d, it->second == 2 ? JType::Str : JType::Int};
+        }
+        // `$Core::env::op(...)`: startup environment object and its key-value
+        // slots. One IR_ENV instruction, imm = sub-op.
+        if (e.name.rfind("$Core::env::", 0) == 0) {
+            const std::string op = e.name.substr(12);
+            static const std::map<std::string, std::pair<int64_t, size_t>> ops = {
+                {"allow_io", {1, 0}}, {"encoding", {2, 0}},
+                {"get",      {3, 1}}, {"set",      {4, 2}},
+                {"has",      {5, 1}},
+            };
+            auto it = ops.find(op);
+            if (it == ops.end())
+                err({e.line, e.col}, ec::kUndecl,
+                    "unknown $Core::env operation '" + op + "'");
+            const int64_t sub = it->second.first;
+            const size_t want = it->second.second;
+            if (e.args.size() != want)
+                err({e.line, e.col}, ec::kArgs,
+                    "$Core::env::" + op + " expects " + std::to_string(want) +
+                    " argument(s), got " + std::to_string(e.args.size()));
+            int kreg = 0, vreg = 0;
+            uint32_t ks = 0;
+            if (want >= 1) {
+                Val k = eval(*e.args[0], base);
+                require_type(k.type, JType::Str, {e.line, e.col},
+                             "$Core::env::" + op + " key");
+                kreg = k.reg;
+                if (want >= 2) ks = spill_value(k.reg);
+            }
+            if (want >= 2) {
+                Val v = eval(*e.args[1], base);
+                require_type(v.type, JType::Int, {e.line, e.col},
+                             "$Core::env::" + op + " value");
+                vreg = v.reg;
+                kreg = reload_value(ks, e.line);   // value eval may reuse r0
+            }
+            const int d = temp(e.line);
+            emit(make_inst(IR_ENV, R(d), R(kreg), R(vreg), sub));
+            next_temp_ = d + 1;
+            if (sub == 2) return {d, JType::Str};
+            if (sub == 4) return {0, JType::Void};
+            return {d, sub == 1 || sub == 5 ? JType::Bool : JType::Int};
         }
         // `$Core::GC::op(...)`: one service instruction, imm = sub-op.
         if (e.name.rfind("$Core::GC::", 0) == 0) {
@@ -4242,6 +4330,9 @@ private:
                 break;
             }
             case StmtKind::Read: {
+                if (!m_.env.allow_io)
+                    err({s.line, s.col}, ec::kBuiltin,
+                        "IO is disabled by the entry environment (~> [false, ...])");
                 // `cin >> x` / `T x << cin`: one IR_READ into the target slot.
                 uint8_t kind = 0;
                 VarInfo vi;
@@ -5114,8 +5205,10 @@ private:
                 const int tmp = temp(f.line);
                 emit(make_inst(IR_LOAD, R(tmp), R(env_reg), 0,
                                static_cast<int64_t>((ci + 1) * 8)));
-                VarInfo cv = alloc_var(JType::Int, f.line);
-                store_var(cv, {tmp, JType::Int}, f.line);
+                const JType ctype = ci < f.caps_types.size()
+                                        ? f.caps_types[ci] : JType::Int;
+                VarInfo cv = alloc_var(ctype, f.line);
+                store_var(cv, {tmp, ctype}, f.line);
                 vars_[f.caps_from_env[ci]] = cv;
                 next_temp_ = temp_base_;
             }
@@ -5125,6 +5218,24 @@ private:
         // contiguous RAM this function's lowered arrays need.
         if (stack_total_ > 0)
             emit(make_inst(IR_STACK_AREA, 0, 0, 0, stack_total_));
+        // Startup environment object: only emitted when the entry declared a
+        // converter or the program actually uses `$Core::env::*`; ordinary
+        // programs keep their exact code_hash and zero-step native path.
+        if (need_env_init_ && fn_name_ == entry_name_) {
+            const int d0 = temp(f.line);
+            auto init = make_inst(IR_ENV, R(d0), 0, 0, 0);
+            init.flags = static_cast<uint8_t>(
+                (m_.env.allow_io ? 0x01 : 0) | (m_.env.encoding == "UTF-8" ? 0x02 : 0));
+            emit(init);
+            next_temp_ = d0 + 1;
+            if (env_converter_index_ >= 0) {
+                const int d1 = temp(f.line);
+                emit(make_inst(IR_CALL, R(d1), 0, 0,
+                               static_cast<int64_t>(env_converter_index_)));
+                next_temp_ = d1 + 1;
+                emit(make_inst(IR_ENV, 0, R(d1), 0, 6));   // ADOPT
+            }
+        }
         if (f.body_ref) gen_stmts(*f.body_ref);
         else            gen_stmts(f.body);
 

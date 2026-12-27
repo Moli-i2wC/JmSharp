@@ -510,6 +510,11 @@ private:
     RunResult         result_;
     std::string       last_error_;  // service-stub error text (3.3)
     uint64_t          service_steps_total_ = 0;
+    // Startup environment object (created by IR_ENV INIT from the entry
+    // environment list and an optional converter function).
+    int64_t           env_handle_ = 0;
+    bool              env_allow_io_ = true;
+    bool              env_utf8_ = true;
 
     // Unwind to the nearest handler; false when the error escapes the program.
     bool handle_error(int64_t code, int64_t kind);
