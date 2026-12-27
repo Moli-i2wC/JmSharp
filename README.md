@@ -744,7 +744,7 @@ $ python tests/mutation_check.py
 **`@edit` / `@add` 钩子 + 映像 v3 这一轮**：
 
 - **`@edit`**：遮蔽平台对象的既有成员，要求**类型一致**（不是重载）；**`@add`**：向对象追加成员。两者都走 `~> [目标, 条件]`，与 `@change` 的契约同形但语义不同——钩子在**启动前**生效，不依赖分派表，这正是示例文件里问"为什么不直接用 @change"的原因。
-- **条件是运行期判定**：`#ifdef(___windows___)`、`#if(___windows___ >= 7)`，`&&` 连接。`#` 在这里表示 **JER 运行期**决策，不是编译期。
+- **条件是运行期判定**：`$ifdef(___windows___)`、`$if(___windows___ >= 7)`，`&&` 连接。`#` 在这里表示 **JER 运行期**决策，不是编译期。
 - 编译器持有平台对象成员表（目前 `$Core::SystemMainWindow::init_program`），`@edit` 指名不存在的成员直接报错，签名不符（非 `void name()`）也报错。
 - **映像 v3**：追加 hook 表（`FLAG_HOOK_TABLE = 0x40`），v2 映像仍可读；`jms run --hooks` 打印每个钩子的判定与理由，`--define=___windows___=6` 可模拟别的宿主。
 - 新增 `docs/JMS_ABI.md`：调用约定、符号命名、外部 ABI、映像版本、DLL/mdll 的前置条件与缺口，以及**单态化 vs Logic 字典**的取舍表。
@@ -752,7 +752,7 @@ $ python tests/mutation_check.py
 **`@edit` / `@add` 钩子 + 映像 v3 这一轮**：
 
 - **`@edit`**：遮蔽平台对象的既有成员，要求**类型一致**（不是重载）；**`@add`**：向对象追加成员。两者都走 `~> [目标, 条件]`，与 `@change` 的契约同形但语义不同——钩子在**启动前**生效，不依赖分派表，这正是示例文件里问"为什么不直接用 @change"的原因。
-- **条件是运行期判定**：`#ifdef(___windows___)`、`#if(___windows___ >= 7)`，`&&` 连接。`#` 在这里表示 **JER 运行期**决策，不是编译期。
+- **条件是运行期判定**：`$ifdef(___windows___)`、`$if(___windows___ >= 7)`，`&&` 连接。`#` 在这里表示 **JER 运行期**决策，不是编译期。
 - 编译器持有平台对象成员表（目前 `$Core::SystemMainWindow::init_program`），`@edit` 指名不存在的成员直接报错，签名不符（非 `void name()`）也报错。
 - **映像 v3**：追加 hook 表（`FLAG_HOOK_TABLE = 0x40`），v2 映像仍可读；`jms run --hooks` 打印每个钩子的判定与理由，`--define=___windows___=6` 可模拟别的宿主。
 - 新增 `docs/JMS_ABI.md`：调用约定、符号命名、外部 ABI、映像版本、DLL/mdll 的前置条件与缺口，以及**单态化 vs Logic 字典**的取舍表。

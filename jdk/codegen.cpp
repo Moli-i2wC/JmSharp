@@ -1746,9 +1746,13 @@ private:
                 // One pool block of 8 bytes per field; the allocator hands out
                 // zeroed bytes, so an unset field reads as 0. src1 is the
                 // allocation FORM: 4 = frag (default), 0 = `~> [nofrag]`.
+                // Even a field-less @valt container needs a real handle to act
+                // as its `this` valt body, so allocate at least one 8-byte slot.
                 emit(make_inst(IR_POOL_ALLOC, R(d),
                                alloc_src1(e.new_frag ? 4 : 0, HT_OBJ), 0,
-                               static_cast<int64_t>(c->fields.size()) * 8));
+                               static_cast<int64_t>(c->fields.size() > 0
+                                                        ? c->fields.size() * 8
+                                                        : 8)));
                 next_temp_ = d + 1;
                 for (size_t i = 0; i < parked.size(); ++i) {
                     const int vr = reload_value(parked[i], e.line);
@@ -2816,21 +2820,22 @@ private:
 
     Val call_with_this(const std::string& fn, int this_reg,
                        const std::vector<ExprPtr>& args, size_t line,
-                       int base) {
+                       int base, size_t skip = 0) {
         auto it = sigs_.find(fn);
         if (it == sigs_.end()) return {0, JType::Error};
         const FuncSig& sig = it->second;
-        if (sig.params.size() != args.size() + 1)
+        const size_t nargs = args.size() - skip;
+        if (sig.params.size() != nargs + 1)
             err({line, 1}, ec::kArgs,
                 "method expects " + std::to_string(sig.params.size() - 1) +
-                " arguments, got " + std::to_string(args.size()));
+                " arguments, got " + std::to_string(nargs));
         std::vector<uint32_t> parked;
         std::vector<JType> types;
         parked.push_back(spill_value(this_reg));
         types.push_back(JType::Valt);
         int win = 0;
-        for (const auto& a : args) {
-            Val v = eval(*a, temp_base_ + win);
+        for (size_t i = skip; i < args.size(); ++i) {
+            Val v = eval(*args[i], temp_base_ + win);
             parked.push_back(spill_value(v.reg));
             types.push_back(v.type);
             win = (win + (v.type == JType::Full ? 2 : 1)) % 5;
@@ -3057,6 +3062,29 @@ private:
 
     Val eval_call(const Expr& e, int base) {
         if (e.a && e.a->kind == ExprKind::Lambda) return eval_iife(e, base);
+        // Design 11: `C::m(body, args...)` on a @valt class requires an
+        // explicit valt body as the first argument; `body.m(args...)` supplies
+        // the same body implicitly. Both lower to the identical CALL.
+        const size_t sep = e.name.find("::");
+        if (sep != std::string::npos && e.dispatch_seq < 0) {
+            const std::string cls_name = e.name.substr(0, sep);
+            const std::string meth = e.name.substr(sep + 2);
+            const std::string fn = cls_name + "$" + meth;
+            if (classes_.count(cls_name) && sigs_.count(fn)) {
+                if (e.args.empty())
+                    err({e.line, e.col}, ec::kArgs,
+                        "'" + e.name + "' requires an explicit valt body as "
+                        "the first argument; write '" + cls_name + "::" + meth +
+                        "(body, ...)' or 'body." + meth + "(...)'");
+                Val body = eval(*e.args[0], base);
+                if (body.type != JType::Valt &&
+                    !(body.type == JType::Obj && body.cls == cls_name))
+                    err({e.line, e.col}, ec::kType,
+                        "'" + e.name + "' expects a valt body, got " +
+                        jtype_name(body.type));
+                return call_with_this(fn, body.reg, e.args, e.line, base, 1);
+            }
+        }
         // A bare call inside a method may name a SIBLING method of a template
         // record (`grow()`); route it through the same monomorphiser instead of
         // falling into the free-function template path, where `T` has no source.
@@ -4816,9 +4844,9 @@ private:
             if (i) s += " && ";
             const JCond& c = conds[i];
             if (c.kind == JCond::Kind::Defined)
-                s += "#ifdef(" + c.sym + ")";
+                s += "$ifdef(" + c.sym + ")";
             else
-                s += "#if(" + c.sym + c.op + std::to_string(c.value) + ")";
+                s += "$if(" + c.sym + c.op + std::to_string(c.value) + ")";
         }
         return s;
     }

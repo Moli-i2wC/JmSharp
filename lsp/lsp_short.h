@@ -7,7 +7,8 @@
 // compact binary "short file" (.jlsf). The editor proxy listens on
 // 127.0.0.1:26561 and answers standard LSP requests purely by querying that
 // short file: no compiler invocation on completion/hover, no giant JSON index
-// on disk.
+// on disk. Transport is a local cross-platform named pipe (Pipe Layer / JMP1),
+// never a TCP port; 127.0.0.1:26561 belongs to the user's Steam++ proxy.
 //
 // Layout (little-endian, frozen by magic + version + CRC32):
 //

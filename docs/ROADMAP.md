@@ -594,7 +594,7 @@ new Point(1, 2) ~> [nofrag]     // 显式非碎片
 
 ```jms
 @edit
-str new_default() { return `nofrag`; } ~> [$Core::new::default, #ifdef(___dbg___)];
+str new_default() { return `nofrag`; } ~> [$Core::new::default, $ifdef(___dbg___)];
 ```
 
 | 参数 | 含义 | 代价 |

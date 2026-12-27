@@ -91,7 +91,10 @@ public:
         while (at(Tok::At) || at(Tok::Dollar)) {
             if (eat(Tok::Dollar)) continue;
             take();                                     // '@'
-            const Token& ann = expect(Tok::Ident, "annotation name");
+            // `valt` is a keyword type name but also the `@valt` annotation.
+            if (!at(Tok::Ident) && !at(Tok::KwValt))
+                fail("expected annotation name");
+            const Token& ann = take();
             // `@root::change`: remember what followed the `::`.
             pending_qual_.clear();
             if (at(Tok::Colon) && p_ + 1 < t_.size() &&
@@ -108,6 +111,7 @@ public:
                         "unknown logic label '@" + ann.text +
                         "' (no built-in or $label-declared handler)");
             if (custom_labels_.count(ann.text)) pending_custom_ = ann.text;
+            if (ann.text == "entry") pending_entry_ = true;
             if (ann.text == "templete" || ann.text == "template") {
                 if (ann.text == "templete")
                     std::fprintf(stderr,
@@ -118,6 +122,7 @@ public:
             }
             if (ann.text == "edit") pending_edit_ = true;
             if (ann.text == "add")  pending_add_  = true;
+            if (ann.text == "valt") pending_valt_ = true;
             if (ann.text == "instantiate" && at(Tok::LParen)) {
                 // `@instantiate(int, str, ...)`: one binding per comma-separated
                 // list; types are the same names the language already uses.
@@ -164,7 +169,9 @@ public:
         }
         expect(Tok::LBrace, "'{' after the class name");
         const bool class_entry = pending_entry_;
+        const bool valt_container = pending_valt_;
         pending_entry_ = false;
+        pending_valt_ = false;
         if (pending_template_) {
             // `@templete class N { ... } ~> [typename T];`: the methods are
             // collected into a JTemplate; nothing is compiled until a call
@@ -206,10 +213,15 @@ public:
             m.templates.push_back(std::move(jt));
             return;
         }
-        // A class that declares fields is a RECORD: its methods take `this`
-        // implicitly and are called as `p.m(...)`. A class without fields is a
-        // declaration container (the `@entry class X { @main ... }` form), and
-        // its methods stay plain functions.
+        // Design 11: every ordinary `class` is implicitly `@valt` -- `this` is
+        // the logical form of a valt handle, so methods always take that handle
+        // as their implicit first argument regardless of field count. `@valt
+        // class` is the explicit declaration-container spelling; its methods
+        // can be called as `obj.m(args)` (valt body implicit) or `C::m(body,
+        // args)` (valt body explicit). An `@entry class` is conceptually a
+        // @valt container bound to the built-in "JmS标准Main入口逻辑"; that
+        // logic is optimised away at compile time, so its valt body is elided
+        // and its methods lower to plain entry functions.
         std::vector<JClassField> fields;
         std::vector<JFunc> methods;
         const bool is_root_change = (pending_qual_ == "change");
@@ -237,7 +249,7 @@ public:
             // `@entry` on the class makes its `main` the entry even without
             // an explicit `@main` on the method.
             if (class_entry && !f.is_entry && f.name == "main") f.is_entry = true;
-            if (fields.empty() && !is_root_change) m.funcs.push_back(std::move(f));
+            if (class_entry && !is_root_change) m.funcs.push_back(std::move(f));
             else methods.push_back(std::move(f));
         }
         expect(Tok::RBrace, "'}' after the class body");
@@ -289,12 +301,27 @@ public:
         if (!base.empty() && base != "$Core::SystemMainWindow")
             diag_throw(DiagPos{name.line, name.col}, ec::kDecl,
                        "unknown base class '" + base + "'");
-        if (!fields.empty()) {
+        bool pushed_class = false;
+        if (class_entry) {
+            // The built-in JmS标准Main入口逻辑 binds this container to the
+            // entry; because the logic folds away at compile time, no runtime
+            // valt body is emitted for the entry call.
+            JComplexList main_logic;
+            main_logic.line = name.line;
+            main_logic.col = name.col;
+            JComplexItem item;
+            item.kind = JComplexItem::Kind::Str;
+            item.text = "JmS标准Main入口逻辑";
+            main_logic.items.push_back(item);
+            materialise_sp_logic(JSpLogic::Owner::Env, name.text, main_logic);
+        } else {
             JClass jc;
             jc.name = name.text;
             jc.fields = std::move(fields);
             jc.methods = std::move(methods);
+            jc.valt_container = valt_container;
             m.classes.push_back(std::move(jc));
+            pushed_class = true;
         }
         eat(Tok::Semi);              // `};` is the usual spelling
         if (!pending_custom_.empty()) {
@@ -302,13 +329,13 @@ public:
             me.label = pending_custom_;
             me.class_name = name.text;
             me.line = name.line;
-            // `fields` was moved into the JClass above, so read it back from the
-            // class that was just registered.
-            const JClass& jc = m.classes.back();
-            for (size_t i = 0; i < jc.fields.size(); ++i) {
-                if (i) me.fields_desc += ",";
-                me.fields_desc += jc.fields[i].name + ":" +
-                                  jtype_name(jc.fields[i].type);
+            if (pushed_class) {
+                const JClass& jc = m.classes.back();
+                for (size_t i = 0; i < jc.fields.size(); ++i) {
+                    if (i) me.fields_desc += ",";
+                    me.fields_desc += jc.fields[i].name + ":" +
+                                      jtype_name(jc.fields[i].type);
+                }
             }
             m.meta_entries.push_back(std::move(me));
             pending_custom_.clear();
@@ -368,7 +395,8 @@ public:
                (t_[i].kind == Tok::At || t_[i].kind == Tok::Dollar)) {
             if (t_[i].kind == Tok::Dollar) { ++i; continue; }
             ++i;                                        // '@'
-            if (i < t_.size() && t_[i].kind == Tok::Ident) ++i;
+            if (i < t_.size() &&
+                (t_[i].kind == Tok::Ident || t_[i].kind == Tok::KwValt)) ++i;
             // `@root::change`: a qualified logic label, not a class.
             if (i + 1 < t_.size() && t_[i].kind == Tok::Colon &&
                 t_[i + 1].kind == Tok::Colon) {
@@ -447,7 +475,7 @@ private:
     static bool known_label(const std::string& n) {
         static const char* k[] = {"entry", "main", "templete", "template",
                                   "instantiate", "edit", "add", "logic",
-                                  "root", "change", "Lchange"};
+                                  "root", "change", "Lchange", "valt"};
         for (const char* s : k) if (n == s) return true;
         return false;
     }
@@ -466,6 +494,7 @@ private:
     std::string pending_qual_;       // "change" when written `@root::change`
     bool pending_edit_ = false;      // @edit: shadow an existing member
     bool pending_add_  = false;      // @add:  attach a new member
+    bool pending_valt_ = false;      // @valt: declaration container (valt body)
     std::vector<JHook> hooks_;
     std::vector<JSpLogic> sp_logics_;
     std::unordered_set<std::string> custom_labels_;
@@ -623,6 +652,13 @@ private:
             return it;
         }
         if (at(Tok::Hash)) {
+            // Design 09: `#` is compile-time only; runtime hook conditions in
+            // `~>` lists now use `$ifdef` / `$if`.
+            fail("'#' is reserved for compile-time directives; write "
+                 "'$ifdef(...)' / '$if(...)' for a runtime condition");
+        }
+        if (at(Tok::Dollar) && p_ + 1 < t_.size() &&
+            (t_[p_ + 1].text == "ifdef" || t_[p_ + 1].kind == Tok::KwIf)) {
             it.kind = JComplexItem::Kind::Cond;
             it.conds = parse_conds();
             return it;
@@ -798,7 +834,7 @@ private:
         return logic_from_complex(list, type_name);
     }
 
-    // `~> [$Core::SystemMainWindow::init_program, #ifdef(___windows___)]`
+    // `~> [$Core::SystemMainWindow::init_program, $ifdef(___windows___)]`
     struct HookParts {
         JHook hook;
         JComplexList list;
@@ -846,15 +882,15 @@ private:
         return hp;
     }
 
-    // `#ifdef(sym)` and `#if(sym >= n)`, joined by `&&`. `#` marks a RUNTIME
-    // (JER) decision here, matching the example file's note.
+    // `$ifdef(sym)` and `$if(sym >= n)`, joined by `&&`. `$` marks a RUNTIME
+    // (JER) decision inside a `~>` compound list; `#` stays compile-time.
     std::vector<JCond> parse_conds() {
         std::vector<JCond> out;
         do {
-            expect(Tok::Hash, "'#' before a condition");
+            expect(Tok::Dollar, "'$' before a runtime condition");
             // `if` lexes as a keyword, `ifdef` as an identifier.
             if (!at(Tok::Ident) && !at(Tok::KwIf))
-                fail("expected 'ifdef' or 'if' after '#'");
+                fail("expected 'ifdef' or 'if' after '$'");
             const Token kw = take();
             const bool is_if = (kw.kind == Tok::KwIf) || kw.text == "if";
             expect(Tok::LParen, "'(' after the condition");
@@ -885,10 +921,14 @@ private:
     JFunc parse_func() {
         DiagPos line = here();
         JChangeKind change = JChangeKind::None;
+        pending_valt_ = false;
         while (at(Tok::At) || at(Tok::Dollar)) {
             if (eat(Tok::Dollar)) continue;      // runtime marker: no IR effect
             take();                              // '@'
-            const Token& ann = expect(Tok::Ident, "annotation name");
+            // `valt` is a keyword type name but also the `@valt` annotation.
+            if (!at(Tok::Ident) && !at(Tok::KwValt))
+                fail("expected annotation name");
+            const Token& ann = take();
             if (ann.text == "root") change = JChangeKind::Root;
             else if (ann.text == "change") change = JChangeKind::Change;
             else if (ann.text == "Lchange") change = JChangeKind::LChange;
@@ -935,6 +975,7 @@ private:
             }
             if (ann.text == "edit") pending_edit_ = true;
             if (ann.text == "add")  pending_add_  = true;
+            if (ann.text == "valt") pending_valt_ = true;
             if (ann.text == "instantiate" && at(Tok::LParen)) {
                 // `@instantiate(int, str, ...)`: one binding per comma-separated
                 // list; types are the same names the language already uses.

@@ -229,7 +229,7 @@ int main() { int x = 1; int x = 2; return x; }
     ("edit of unknown member", """
 @edit
 void nope() { }
-~> [$Core::SystemMainWindow::not_a_member, #ifdef(___windows___)];
+~> [$Core::SystemMainWindow::not_a_member, $ifdef(___windows___)];
 int main() { return 0; }
 """.replace("}", "}", 2), "$Core::SystemMainWindow has no member"),
     ("window entry needs JDK", """
@@ -611,12 +611,12 @@ def run_libformat_check():
     # 3. A hook declared inside a library applies after linking.
     (d / "hk.jms").write_text(
         "@edit\nvoid init_program() { } ~> [$Core::SystemMainWindow::init_program,"
-        " #ifdef(___windows___)];\n", encoding="utf-8")
+        " $ifdef(___windows___)];\n", encoding="utf-8")
     invoke(["build", str(d / "hk.jms"), str(d / "hk.mdll"), "--lib"])
     (d / "usehk.jms").write_text(
         "$import <hk.mdll>\n"
         "@entry class H { @main int main() { return 5; } }\n", encoding="utf-8")
-    # The hook's #ifdef(___windows___) guard is a RUNTIME host decision: on
+    # The hook's $ifdef(___windows___) guard is a RUNTIME host decision: on
     # non-Windows hosts there is no implicit define, so pass it explicitly to
     # `run` (the same way run_hook_check does). build has no --define flag.
     invoke(["build", str(d / "usehk.jms"), str(d / "usehk.msrt")])
@@ -839,7 +839,7 @@ def run_hook_check():
     """@edit/@add conditions are a RUNTIME decision: the same image applies or
     skips a patch depending on the symbols the host defines."""
     msrt = BUILD / "lang_hooks.msrt"
-    # The sample's hooks are guarded by #ifdef(___windows___); define it with
+    # The sample's hooks are guarded by $ifdef(___windows___); define it with
     # a version that satisfies both @edit and @add (>=7) so the "applied"
     # branch is exercised on every host, not just Windows.
     out = invoke(["run", str(msrt), "--hooks",
@@ -3071,6 +3071,42 @@ int main() {
     return *p;
 }
 """, 7)
+    # Design 09: runtime conditions use $ifdef / $if, old #ifdef is rejected
+    ok("runtime_cond_dollar", """
+int main() { return 1; }
+@add
+int helper() { return 2; } ~> [$Core::SystemMainWindow, $ifdef(___windows___) && $if(___windows___ >= 7)];
+""", 1)
+    bad("runtime_cond_old_hash", """
+int main() { return 1; }
+@add
+int helper() { return 2; } ~> [$Core::SystemMainWindow, #ifdef(___windows___)];
+""", "'#' is reserved for compile-time directives")
+    # Design 11: @valt class -- '.' implies valt body, '::' requires it
+    ok("valt_class_calls", """
+@valt class Helper {
+    int x;
+    int add(int v) { return x + v; }
+}
+int main() {
+    Helper h = new Helper(10);
+    int a = h.add(5);
+    int b = Helper::add(h, 7);
+    return a + b;
+}
+""", 32)
+    bad("valt_class_missing_body", """
+@valt class Helper { int x; int add(int v) { return x + v; } }
+int main() { return Helper::add(5); }
+""", "expects a valt body")
+    bad("valt_class_no_args", """
+@valt class Helper { int x; int get() { return x; } }
+int main() { return Helper::get(); }
+""", "requires an explicit valt body")
+    ok("empty_class_record", """
+class Empty { int get() { return 9; } }
+int main() { Empty e = new Empty(); return e.get(); }
+""", 9)
     # sp_logic: unified ~> compound list + JCLS v2 export/parse round trip
     lib = d / "sp_logic_lib.jms"
     bd = d / "bundle"

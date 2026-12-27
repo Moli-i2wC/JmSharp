@@ -181,7 +181,7 @@ struct Stmt {
     size_t   col  = 1;                // 1-based, for diagnostics
 };
 
-// `~> [$Core::SystemMainWindow::init_program, #ifdef(___windows___)]`
+// `~> [$Core::SystemMainWindow::init_program, $ifdef(___windows___)]`
 // A hook is a *pre-start* patch: `@edit` shadows an existing member (same
 // type required), `@add` attaches a new one. Unlike @change there is no
 // dispatch table involved, so a hook is usable before the change system is up.
@@ -338,6 +338,9 @@ struct JClass {
     std::string              name;
     std::vector<JClassField> fields;
     std::vector<JFunc>       methods;
+    // All classes are implicitly `@valt` (this = logical valt handle);
+    // `@valt class` states this explicitly as a declaration container.
+    bool                     valt_container = false;
 };
 
 // Whitepaper 10.1 `#useFFI`: ABI identifier + OPTIONAL library path. These

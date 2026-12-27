@@ -1,7 +1,8 @@
 # Change 系统 v2：对象级 change（设计对照）
 
-> 状态：**语义已定，语言层已实现，执行层待接入**。本文把「v0.1.0 文档的函数级 change」与「新提出的对象级 change」对齐，
-> 标 ★ 的是我必须先问清楚才能写的点。
+> 状态：**语义已定、语言层与执行层均已实现并接入全量回归**（`examples/lang_change_v2.jms`、
+> `examples/lang_change_error.jms` 等通过）。本文把「v0.1.0 文档的函数级 change」与
+> 「对象级 change」对齐；分派统一走 `IR_DISPATCH` 与可写槽 / 附表链。
 
 ## 1. 两套模型
 
@@ -13,7 +14,7 @@
 | 变体 | `@change` / `@Lchange` 同名函数 | `@change` 函数 + `~> [本体, {参数: 槽位}, 标签]` |
 | 选择 | `f[seq](args)`，seq 是用户写的数字 | 按**参数类型**匹配；多个匹配时用 tag |
 | 开关 | 无（编译期全量） | `$load(本体, 标签)` / `$unload(本体, 标签)` |
-| 分派 | 主表 O(0) / 附表 O(1) | ★ 待定（见 §4） |
+| 分派 | 主表 O(0) / 附表 O(1) | `IR_DISPATCH` 读可写槽 + `@Lchange` 附表链（见 §4.1） |
 
 ## 2. 新模型的最小形态
 
@@ -163,14 +164,7 @@ slot 页（$load 显式覆盖）  →  附表（@Lchange，加载期注册）  �
    - [x] 两层类型校验的第二层：槽位类型必须等于子 change 形参类型，否则编译期报错
    - [x] `@Lchange`：**加载期自动生效**（槽的默认实现就是它），不需要 `$load`；
      `$unload` 回落的是这个默认，而不是空的 `$none`
-   - [] `error()` / `str_error()`（`__cerr` 字段已就位，读它即可）
-   - [x] 本体 `@root::change class` + `slot:` + `@main`（本体同时注册成一个类，`__cerr` 是最后一个字段）
-   - [x] 子 change `~> [本体, {参数: 槽位}, "tag"]` 的解析与归属（记为 `v2_impls_`）
-   - [x] `Root(args)` 构造：分配对象、按顺序填槽、调用 `Root$main(this)`（`Damage(10)` → 20）
-   - [x] `$load` / `$unload` 语句（`IR_CHANGE_SET` + `ChangeTable::set`）
-   - [x] `run_change()` → `IR_DISPATCH`（读可写槽），槽的默认实现是 `Root$none`
-   - [x] 子 change 的 thunk：`Root$impl$<tag>(this)`，按 `{参数: 槽位}` 从本体取参
-   - [] `error()` / `str_error()`（`__cerr` 字段已就位，读它即可）
+   - [x] `error()` / `str_error()`（读 `__cerr` 字段；见 `examples/lang_change_error.jms`）
 2. **语义检查**：本体必须有 `@main`；子 change 的返回类型必须与 `@main` 一致；同参数类型只能有一个子 change（除非带不同标签）。
 3. **可执行**：`$load` 启用 → `Damage(10)` 走子 change；`$unload` 后回落 `@main` 自身。
-4. **迁移**：`examples/lang_change.jms` 改写成新形式；旧 `@root` 报"已废弃，请用 @root::change"。
+4. **迁移**：v0.1 的 `@root` 函数式 change 保留兼容（`examples/lang_change.jms`），新代码使用 `@root::change`。
