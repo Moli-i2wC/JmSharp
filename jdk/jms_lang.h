@@ -277,6 +277,9 @@ struct JFunc {
     // Declared/static type of each capture in the enclosing scope, so a
     // captured closure handle keeps its `valt` type (and remains callable).
     std::vector<JType>       caps_types;
+    // True when the corresponding capture in caps_from_env is by reference
+    // (`&x`): the env slot holds a stack pointer, not a value.
+    std::vector<uint8_t>     caps_is_ref;
     JChangeKind change = JChangeKind::None;
     JContract   contract;
     // `@entry` marks an entry method; `@main(priority = N)` orders several of

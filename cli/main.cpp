@@ -152,6 +152,7 @@ int cmd_build(int argc, char** argv) {
     // `--lib` makes this image a MDLL: a library that must export something and
     // has no runnable entry.
     bool as_lib = false;
+    std::string platform_name;
     uint32_t requires_jms = 0;
     std::string out;
     CompileOptions copts;
@@ -162,6 +163,14 @@ int cmd_build(int argc, char** argv) {
             continue;
         }
         if (a == "--lib") as_lib = true;
+        else if (a.rfind("--platform=", 0) == 0) {
+            platform_name = a.substr(11);
+            if (!platform_name_known(platform_name)) {
+                std::cerr << "unknown platform: " << platform_name
+                          << " (win64, sysv, arm64, riscv)\n";
+                return 1;
+            }
+        }
         else if (a.rfind("--requires-jms=", 0) == 0)
             requires_jms = static_cast<uint32_t>(std::stoul(a.substr(15)));
         else if (a.rfind("--features=", 0) == 0) {
@@ -197,7 +206,20 @@ int cmd_build(int argc, char** argv) {
     Program p = (ext == ".jms")
                     ? compile_jms(read_text(input), input, &env, &cls, as_lib, &copts)
                     : assemble(read_text(input));
+    {
+        std::string verr;
+        if (!validate_program(p, &verr)) {
+            std::cerr << "error: " << verr << "\n";
+            return 1;
+        }
+    }
     if (requires_jms) p.module.requires_jms = requires_jms;
+    if (!platform_name.empty()) {
+        const PlatformDesc pd = platform_by_name(platform_name);
+        p.has_platform_fp = true;
+        p.platform_fp = pd.platform_fp;
+        p.module.platform = pd.name;
+    }
     if (as_lib) {
         // The compiler already ran in library mode: no entry was required and
         // none was marked, so there is nothing to strip here.
@@ -400,6 +422,10 @@ int link_program(const std::vector<std::string>& inputs, Program* out_prog,
     merged.module.requires_jms = MSRT_VERSION;
     for (const auto& m : mods)
         if (m.header.flags & FLAG_ENV_UTF8) merged.env_utf8 = true;
+    if (!mods.empty() && mods[0].has_platform_fp) {
+        merged.has_platform_fp = true;
+        merged.platform_fp = mods[0].platform_fp;
+    }
 
     *out_prog = std::move(merged);
     return 0;

@@ -1463,9 +1463,11 @@ private:
             // now only statically known names are accepted.
             if (ty == JType::Type) {
                 use_feature(FEAT_CIT, "type descriptors", DiagPos{line.line, 1});
-                if (at(Tok::Ident)) {
+                if (at(Tok::Ident) && peek().kind == Tok::Semi) {
                     s->type_name = take().text;
-                } else {
+                } else if (at(Tok::KwInt) || at(Tok::KwBool) || at(Tok::KwF64) ||
+                           at(Tok::KwF32) || at(Tok::KwFull) || at(Tok::KwValt) ||
+                           at(Tok::KwStr)) {
                     const JType b = [&] {
                         if (eat(Tok::KwInt))   return JType::Int;
                         if (eat(Tok::KwBool))  return JType::Bool;
@@ -1476,10 +1478,10 @@ private:
                         if (eat(Tok::KwStr))   return JType::Str;
                         return JType::Error;
                     }();
-                    if (b == JType::Error)
-                        fail("'type' must be initialised with a class or a "
-                             "builtin type name");
                     s->type_name = jtype_name(b);
+                } else {
+                    // B1: `type t = list[0];` or `type t = other_type_var;`
+                    s->expr = parse_expr();
                 }
                 expect(Tok::Semi, "';' after a type declaration");
                 return s;
@@ -1989,7 +1991,9 @@ private:
             auto lam = mk(ExprKind::Lambda, ll);
             if (!at(Tok::RBracket)) {
                 for (;;) {
-                    lam->caps.push_back(expect(Tok::Ident, "captured name").text);
+                    const bool by_ref = eat(Tok::Amp);
+                    const std::string cname = expect(Tok::Ident, "captured name").text;
+                    lam->caps.push_back(by_ref ? ("&" + cname) : cname);
                     if (!eat(Tok::Comma)) break;
                 }
             }

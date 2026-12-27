@@ -108,6 +108,9 @@ struct NativeContext {
     // can address every slot as [r13 + kRegOff + i*8]. That frees r14 (which
     // used to hold a pointer to an external array); r14/r15 are now slots 8/9.
     int64_t  regs[SLOT_COUNT] = {};
+    // Second return register for 128-bit `full` returns (pair r0:r1), placed
+    // after the frozen header/regs offsets so existing ABI offsets stay intact.
+    int64_t  full_ret_lo = 0;
 };
 using JmsContext = NativeContext;
 

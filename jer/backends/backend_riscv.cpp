@@ -24,6 +24,8 @@ constexpr uint8_t RV_T3 = 28, RV_T4 = 29, RV_T5 = 30, RV_T6 = 31;
 
 constexpr int32_t kRegOff = static_cast<int32_t>(backend_support::kRegOff);
 constexpr int32_t kResultOff = static_cast<int32_t>(offsetof(NativeContext, result));
+constexpr int32_t kFullRetLoOff =
+    static_cast<int32_t>(offsetof(NativeContext, full_ret_lo));
 constexpr int32_t kErrorOff = static_cast<int32_t>(offsetof(NativeContext, error));
 constexpr int32_t kSelfOff = static_cast<int32_t>(offsetof(NativeContext, service_self));
 constexpr int32_t kStepOff = static_cast<int32_t>(offsetof(NativeContext, service_step));
@@ -775,6 +777,11 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
                 // (rv_epilogue restores s0/s1/ra/sp, never a0).
                 e.emit(rv64::sd(RV_A0, RV_S0,
                                 static_cast<int32_t>(slot_off(d))));
+                if (in.flags & 1) {
+                    e.emit(rv64::ld(RV_T0, RV_S0, kFullRetLoOff));
+                    e.emit(rv64::sd(RV_T0, RV_S0,
+                                    static_cast<int32_t>(slot_off(d + 1))));
+                }
                 break;
             }
             case IR_DISPATCH: {
@@ -791,6 +798,10 @@ std::unique_ptr<NativeFunction> rv_translate(const LoadedMsrt& m,
                 break;
             }
             case IR_RET:
+                if (in.flags & 1) {
+                    rv_load_slot(e, s2, RV_T0);
+                    e.emit(rv64::sd(RV_T0, RV_S0, kFullRetLoOff));
+                }
                 rv_load_slot(e, s1, RV_A0);
                 e.emit(rv64::sd(RV_A0, RV_S0, kResultOff));
                 rv_epilogue(e, holder_mask);

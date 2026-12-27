@@ -675,7 +675,8 @@ std::vector<uint8_t> build_image(const Program& p) {
                          | FLAG_FEATURE_TABLE
                          | (p.classes.empty() ? 0 : FLAG_CLASS_LAYOUT)
                          | (p.origins.empty() ? 0 : FLAG_ORIGIN_TABLE)
-                         | (p.env_utf8 ? FLAG_ENV_UTF8 : 0);
+                         | (p.env_utf8 ? FLAG_ENV_UTF8 : 0)
+                         | (p.has_platform_fp ? FLAG_PLATFORM_FP : 0);
     h.content_hash       = 0;              // patched after the whole buffer is built
     put(&h, sizeof(h));
 
@@ -720,7 +721,9 @@ std::vector<uint8_t> build_image(const Program& p) {
         put(a.lib_name.data(), a.lib_name.size());
     }
 
-    // FLAG_PLATFORM_FP / FLAG_DEBUG sections are not emitted by the minimal JDK.
+    // [4] optional build-time platform fingerprint (16 bytes).
+    if (p.has_platform_fp) put(p.platform_fp.data(), p.platform_fp.size());
+    // FLAG_DEBUG section is not emitted by the minimal JDK.
     // ChangeDeclTable is appended last so older readers can safely ignore it.
     if (!p.changes.empty()) {
         put_u32(static_cast<uint32_t>(p.changes.size()));
@@ -952,6 +955,35 @@ void write_msrt(const Program& p, const std::string& path) {
     out.write(reinterpret_cast<const char*>(buf.data()),
               static_cast<std::streamsize>(buf.size()));
     if (!out) throw JmsError("write failed: " + path);
+}
+
+// Shared invariant check for both frontends (.msa assemble and .jms compile).
+bool validate_program(const Program& p, std::string* err) {
+    auto bad = [&](const std::string& why) {
+        if (err) *err = why;
+        return false;
+    };
+    if (p.functions.empty() && p.placeholders.empty())
+        return bad("program has no functions");
+    if (p.entry_index >= p.functions.size() && !p.is_library)
+        return bad("entry index out of range");
+    for (size_t i = 0; i < p.functions.size(); ++i) {
+        const Function& f = p.functions[i];
+        for (size_t pc = 0; pc < f.insts.size(); ++pc) {
+            const IRInst& in = f.insts[pc];
+            if (in.opcode == IR_CALL || in.opcode == IR_DISPATCH) {
+                // Imported modules use virtual call indices resolved at link
+                // time, so only bound calls can be range-checked here.
+                if (in.imm < 0 ||
+                    (p.imports.empty() &&
+                     static_cast<size_t>(in.imm) >=
+                         p.functions.size() + p.placeholders.size()))
+                    return bad("function " + std::to_string(i) + " inst " +
+                               std::to_string(pc) + ": call target out of range");
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace jms

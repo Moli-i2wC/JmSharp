@@ -42,11 +42,14 @@ type      := 'int' | 'bool' | 'void'
 | 求值顺序 | 二元表达式：左操作数先求值，其结果在右操作数求值前**显式 spill 到帧槽**（2.7），浮点路径同样如此（否则右操作数中的 `CALL` 会把自己的实参装入 r0.. 覆盖左值，`full` 更是整对）。调用参数从左到右求值后依次入帧槽，再按宽度装入 r0.. |
 | 赋值/作用域 | 与 C 一致：`{}`、`if`/`else if`/`else` 分支、`while` 体、`for` 体（含 init/update）各是一个作用域；内层可遮蔽外层，退出即恢复。名字解析全在编译期完成，运行时零开销；局部变量与参数一律显式 `SPILL`/`RELOAD` |
 | 调用约定（前端） | 参数按宽度装进 `r0..`：普通类型 1 个寄存器，`full` 占一对 `(r, r+1)`；callee 序言成对 SPILL |
-| `full` 返回值 | 没有 128 位返回约定，所以**装箱返回**：callee 把寄存器对写进 16 字节池块（`POOL_ALLOC` + 两次 `STORE`），`RET` 返回句柄；调用方 `RELOAD` 句柄 → 两次 `LOAD` 取出 `(d, d+1)` → `POOL_FREE`。所有权在调用返回瞬间转移给调用方，因此热循环不会泄漏池块。代价是每次调用一次分配 + 两次读取，换来 `CALL`/`RET` 语义完全不变 |
+| `full` 返回值 | **128 位寄存器对返回**：`IR_RET flags=1, src1=hi, src2=lo`；`IR_CALL flags=1` 的调用方从 `NativeContext::full_ret_lo` 取低半，`x64/ARM64/RISC-V` 三后端与解释器一致。消除旧版每次调用的 16 字节池装箱、两次 LOAD 与 POOL_FREE |
 | 控制流 | `if/else if/else`、`while`、`for`、`switch`（支持 `break` 跳出）、`try/catch`；非 `void` 函数必须有必然返回的路径，落空报 `E0101`；无 `break` 的 `while(true)` / `for(;;)` 视为必然返回 |
 | 复合赋值 | `+= -= *= /= %= <<= >>=`，词法为单一记号，解析期解糖为 `x = x <op> expr` 后折叠为既有 IR（包括 `x /= 2^k` 的有符号偏置快路径） |
 | 块内函数 | 块内可定义函数，发射时以 `__blk<N>$<ns::name>` 改名，仅在当前块及其嵌套块可见；注解参数按 `key = value` 解析并保留，`@main` 仅接受 `priority = N` |
 | 字符串内建逻辑 | `str + str` 走 `IR_STR_CONCAT`，`str < <= > >=` 走 `IR_STR_CMP`；显式库 `@logic` 绑定优先。`print/println` 支持多参；裸名 `alloc/free/alen` 与 `$Core::mpit::*` 为同一内建别名 |
+| 多参数ABI（E4） | 超过 8 参数的函数自动把第 7 字之后的参数打包进一个 `valt` 池块，句柄经第 8 个参数槽传入；上限 64 参数，后端 ABI 不变 |
+| 引用捕获 | `[&x](...)` 在 `__env` 保存栈指针，通过 `IR_ADDR_LOAD`/`IR_ADDR_STORE` 读写共享变量；按值捕获仍走直接寄存器路径 |
+| 平台绑定（E6） | `build --platform=NAME` 将 16 字节平台指纹写入 `FLAG_PLATFORM_FP`，运行期拒绝错平台（可 `--platform=` 显式覆盖） |
 | FFI 值 | 整数按 IEEE-754 位模式承载 `f64/f32`（VM 内部只有整数）；指针与句柄是整数 ID |
 | 异常 | JmsError 从解释器/服务桩冒泡到 CLI；FfiRuntime 把宿主错误转成 JmsError；**C++ 异常绝不跨过机器码服务调用边界** |
 | 并发 | 单一执行线程；5.7 的安全点临界区用互斥模拟短 STW，尚**没有**并发 mutator、读屏障或内存模型 |

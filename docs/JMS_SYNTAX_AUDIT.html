@@ -408,7 +408,7 @@ if (a == b) { return 1; }   <span class="ok">→ 1（Q64.64 本应能区分 1e-1
 <div class="card">
 <ol>
 <li><b class="ok">已修复（21 条 + 更正 1 条）</b>：严重 01–06、设计 07–17、文档 18–20、环境 21；含 <code>~&gt;</code> 统一 sp_logic 解析与 <code>@valt</code> 容器、JCLS v2 <code>.cls</code> 导出、<code>$ifdef/$if</code> 运行期条件、精确 Q64.64 字面量、复合赋值与 <code>str +</code> 内建逻辑、块内函数定义、环境系统（<code>$Core::env::*</code> / 闭包 GC）。<code>full</code> 返回值装箱按决策保留并已说明取舍。</li>
-<li><b class="ok">回归基线</b>：<code>python tests/run_tests.py</code> → <code>95 examples + 170 guards passed</code>；<code>build/_syntax_audit_probe.py</code> 保留 36 个最小复现用例。</li>
+<li><b class="ok">回归基线</b>：<code>python tests/run_tests.py</code> → <code>95 examples + 178 guards passed</code>；<code>build/_syntax_audit_probe.py</code> 保留 36 个最小复现用例。</li>
 </ol>
 </div>
 </div>

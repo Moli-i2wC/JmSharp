@@ -18,6 +18,8 @@ using backend_support::SLOT_BYTES;
 namespace {
 
 constexpr int32_t a64ResultOff = static_cast<int32_t>(offsetof(NativeContext, result));
+constexpr int32_t a64FullRetLoOff =
+    static_cast<int32_t>(offsetof(NativeContext, full_ret_lo));
 constexpr int32_t a64ErrorOff  = static_cast<int32_t>(offsetof(NativeContext, error));
 constexpr int32_t a64SelfOff   = static_cast<int32_t>(offsetof(NativeContext, service_self));
 constexpr int32_t a64StepOff   = static_cast<int32_t>(offsetof(NativeContext, service_step));
@@ -619,7 +621,11 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                 a64_store_slot(e, d);
                 break;
             case IR_RET:
-                a64_load_slot(e, s1);                       // x0 = result
+                if (in.flags & 1) {
+                    a64_load_slot(e, static_cast<uint8_t>(reg_index(in.src2)), 1); // x1 = lo
+                    e.emit(a64::str_u(1, A64_CTX, a64FullRetLoOff));
+                }
+                a64_load_slot(e, s1);                       // x0 = result (hi)
                 e.emit(a64::str_u(0, A64_CTX, a64ResultOff)); // ctx->result
                 a64_epilogue(e, is_entry, holder_mask);
                 break;
@@ -636,6 +642,10 @@ std::unique_ptr<NativeFunction> a64_translate(const LoadedMsrt& m,
                 // x0 still holds the callee's return value across the
                 // epilogue (ldp restores x19/x20/x29/x30, never x0).
                 a64_store_slot(e, d);
+                if (in.flags & 1) {
+                    e.emit(a64::ldr_u(1, A64_CTX, a64FullRetLoOff));
+                    e.emit(a64::str_u(1, A64_CTX, kRegOff + (d + 1) * 8));
+                }
                 break;
             }
             case IR_DISPATCH: {

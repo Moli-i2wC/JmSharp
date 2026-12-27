@@ -52,6 +52,8 @@ struct Emitter {
 };
 
 int32_t slot_disp(int32_t index) { return index * SLOT_BYTES; }
+constexpr int32_t kFullRetLoOff =
+    static_cast<int32_t>(offsetof(NativeContext, full_ret_lo));
 
 // The register file is inline in NativeContext, so every slot is addressed as
 // [r13 + kRegOff + i*8] -- one base register (the context) for everything.
@@ -1203,9 +1205,17 @@ static std::unique_ptr<NativeFunction> x64_translate_frame(const LoadedMsrt& m,
                                  error_fixups, call_patches);
                 e.seq({0x49, 0x8B, 0x45, 0x08});   // mov rax,[r13+8]
                 emit_store_slot(e, d, 0);
+                if (in.flags & 1) {
+                    e.seq({0x4D, 0x8B, 0x95}); e.i32(kFullRetLoOff);
+                    emit_store_slot(e, d + 1, 10);
+                }
                 break;
             }
             case IR_RET:
+                if (in.flags & 1) {
+                    emit_load_slot(e, b, 2);     // rdx = lo
+                    e.seq({0x49, 0x89, 0x95}); e.i32(kFullRetLoOff);
+                }
                 emit_load_slot(e, a, 0);
                 emit_epilogue(e);
                 break;
@@ -2519,6 +2529,14 @@ static std::unique_ptr<NativeFunction> x64_translate_gpr(const LoadedMsrt& m,
                     gpr_mov(e, dst, GPR_TMP1);
                     gpr_store(e, pd(), in.dst, dst);
                 }
+                if (in.flags & 1) {
+                    // 128-bit `full` pair: rax still holds hi (slot 0 may BE
+                    // rax), so load lo through r10 and never touch rax.
+                    e.seq({0x4D, 0x8B, 0x95}); e.i32(kFullRetLoOff);
+                                                            // mov r10,[r13+off]
+                    const uint8_t d1 = static_cast<uint8_t>(in.dst + 1);
+                    gpr_store(e, pd(), d1, GPR_TMP1);
+                }
                 break;
             }
             case IR_DISPATCH: {
@@ -2533,7 +2551,15 @@ static std::unique_ptr<NativeFunction> x64_translate_gpr(const LoadedMsrt& m,
             }
             case IR_RET: {
                 uint8_t s = gpr_operand(e, pd(), in.src1, GPR_TMP1);
-                gpr_mov(e, 0, s);              // rax = result
+                gpr_mov(e, 0, s);              // rax = result (hi)
+                if (in.flags & 1) {
+                    // Load lo AFTER rax is settled: rdx may itself be the
+                    // physical GPR backing src1.
+                    uint8_t lo = gpr_operand(e, pd(), in.src2, GPR_TMP1);
+                    if (lo != 2) gpr_mov(e, 2, lo);          // rdx = lo
+                    e.seq({0x49, 0x89, 0x95}); e.i32(kFullRetLoOff);
+                                                            // [r13+off], rdx
+                }
                 emit_gpr_epilogue(e, pd(), is_entry, nv_mask);
                 break;
             }

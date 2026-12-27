@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <array>
 #include <string>
 #include <vector>
 #include <utility>
@@ -161,6 +162,8 @@ enum IROpcode : uint8_t {
     IR_CMP = 0x30, IR_TEST = 0x31,
 
     IR_JUMP         = 0x40, IR_BRANCH_TRUE = 0x41, IR_BRANCH_FALSE = 0x42,
+    // flags=1 on IR_CALL/IR_CALL_INDIRECT/IR_DISPATCH: caller expects a 128-bit
+    // `full` pair in (dst, dst+1); flags=1 on IR_RET: src1=hi, src2=lo.
     IR_CALL         = 0x43, IR_DISPATCH    = 0x44,
     IR_CALL_INDIRECT = 0x47,        // src1: pool handle holding a function index
     IR_GC           = 0x48,         // src1: handle (or 0), imm: sub-op
@@ -705,6 +708,8 @@ struct ClassDesc {
     // library's consumer can compile against them. Empty => written as v1,
     // which older loaders read unchanged.
     std::vector<std::pair<std::string, std::string>> sp_logics;
+    // JCLS v3: method signatures (name -> "ret(param,...)") for external tools.
+    std::vector<std::pair<std::string, std::string>> methods;
 };
 
 // A symbol this module calls but does not define. `virtual_index` is the
@@ -818,6 +823,9 @@ struct Program {
     // Entry declared UTF-8 runtime support (~> [..., "UTF-8", ...]);
     // written as FLAG_ENV_UTF8 in the image header, never as a new table.
     bool                          env_utf8 = false;
+    // Build-time platform binding (E6): 16-byte PlatformDesc fingerprint.
+    std::array<uint8_t, 16>       platform_fp{};
+    bool                          has_platform_fp = false;
 };
 
 // ---------------------------------------------------------------------------

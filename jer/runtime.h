@@ -78,6 +78,9 @@ struct LoadedMsrt {
     uint32_t                       meta_init = 0xFFFFFFFF;  // v6 label hook
     std::vector<uint8_t>           data;       // v6 read-only data section
     std::vector<ImportDecl>        imports;    // v5
+    // Build-time platform fingerprint (FLAG_PLATFORM_FP), empty if none.
+    std::array<uint8_t, 16>        platform_fp{};
+    bool                           has_platform_fp = false;
     // 3.2 / INV-2: the file is mapped read-only by the OS. `image_bytes` is
     // a view into that mapping; no writable copy of the image exists.
     std::shared_ptr<ReadOnlyImage> image;
@@ -223,7 +226,7 @@ public:
         v.off_size = static_cast<uint32_t>(offsetof(Block, size));
         return v;
     }
-    void    rollback_to(size_t wm);   // `again`: free everything after wm
+    void    rollback_to(size_t wm, const std::vector<int64_t>& keep = {});
     // `again`: free every block allocated at frame depth >= `depth`. This is
     // the ownership-correct rollback (docs/SUSPECTS C6): a block allocated in
     // a callee still belongs to the try frame chain, but one allocated BEFORE
@@ -439,8 +442,11 @@ private:
         uint32_t retries = 0;
         // Write-undo log: every STORE inside a wundo-enabled try records its
         // previous value here, so `again(wundo)` can restore it.
-        bool     wundo = false;
-        struct Undo { uint64_t index; size_t off; int64_t old; };
+    bool     wundo = false;
+    // C6: handles allocated inside the try that are still live in the frame
+    // when the try succeeds; `again` must not roll them back.
+    std::vector<int64_t> escaped;
+    struct Undo { uint64_t index; size_t off; int64_t old; };
         std::vector<Undo> undos;
     };
     struct Frame {
@@ -549,6 +555,7 @@ private:
     }
     void  push_frame(uint32_t target, const Frame& caller, uint8_t ret_dst);
     void  finish_frame(int64_t value);
+    void  finish_frame_pair(int64_t hi, int64_t lo);
     void  trace(const Frame& f, const IRInst& in);
 };
 
@@ -638,6 +645,7 @@ private:
     std::unique_ptr<UmpCache>      cache_;
     std::map<uint32_t, uint32_t>   code_bytes_;   // func -> emitted bytes
     PlatformDesc                   platform_ = current_platform();
+    bool                           platform_overridden_ = false;
     // Runtime symbols a hook condition may test. The defaults describe the
     // host this process runs on; `set_env` overrides them (tests, CI).
     std::map<std::string, int64_t> env_;

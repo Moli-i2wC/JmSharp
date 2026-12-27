@@ -37,9 +37,9 @@ $ jms -run main.irp            # 从压缩包直接运行（不落地）
 
 `-build a.jms x.msrt` 仍然只写一个文件——多文件是**默认**，不是唯一。
 
-## 3. `.cls` 格式（JCLS v1）
+## 3. `.cls` 格式（JCLS v1 / v2 / v3）
 
-小端，字段如下：
+小端，字段如下（v1 为基线；有 `sp_logic` 属性时升 v2，有方法表时升 v3，均向后兼容）：
 
 | 偏移 | 大小 | 内容 |
 |---|---|---|
@@ -54,6 +54,8 @@ $ jms -run main.irp            # 从压缩包直接运行（不落地）
 | 32 | … | 类名（UTF-8，补齐到 4） |
 | … | 12+ | 每字段：offset / size / **pad_before** / type_code / 保留 3 字节 / 名字长度 / 名字 / 类型名长度 / 类型名 |
 | … | 4 | **tail_pad** |
+| v2/v3 | 4 + n | `sp_logic` 段：条目数，每条 `(owner_len, owner, args_len, args)` |
+| v3 | 4 + n | 方法表：方法数，每条 `(name_len, name, sig_len, sig)`，sig 形如 `int(int,str)` |
 | 末尾 | 4 | CRC32（覆盖前面全部字节） |
 
 ### 3.1 「可变填充字节」

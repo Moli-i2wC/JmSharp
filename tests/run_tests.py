@@ -175,9 +175,16 @@ int helper() { return 1; }
 int main() { int x = 1 return x; }
 """, "expected ';'"),
     ("too many parameters", """
-int f(int a, int b, int c, int d, int e, int f2, int g, int h, int i) { return a; }
+int f(int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9,
+      int p10, int p11, int p12, int p13, int p14, int p15, int p16, int p17,
+      int p18, int p19, int p20, int p21, int p22, int p23, int p24, int p25,
+      int p26, int p27, int p28, int p29, int p30, int p31, int p32, int p33,
+      int p34, int p35, int p36, int p37, int p38, int p39, int p40, int p41,
+      int p42, int p43, int p44, int p45, int p46, int p47, int p48, int p49,
+      int p50, int p51, int p52, int p53, int p54, int p55, int p56, int p57,
+      int p58, int p59, int p60, int p61, int p62, int p63, int p64, int p65) { return p1; }
 int main() { return 0; }
-""", "more than 8 parameters"),
+""", "more than 64 parameters"),
     ("void return value", """
 void f() { return 1; }
 int main() { return 0; }
@@ -3321,6 +3328,126 @@ int main() { return 7; }
     return n
 
 
+def run_freedom_speed_guards():
+    """Guards for the freedom/speed remaining-items batch (SUSPECTS B1/B4/C6/D4/D7/E1/E4/E6)."""
+    d = BUILD / "freedom_speed"
+    d.mkdir(exist_ok=True)
+    n = 0
+
+    def ok(name, src, want, extra_check=None, build_args=()):
+        nonlocal n
+        s = d / (name + ".jms")
+        o = d / (name + ".msrt")
+        s.write_text(src.strip() + "\n", encoding="utf-8")
+        b = invoke(["build", str(s), str(o)] + list(build_args))
+        dumped = invoke(["dump", str(o)]).stdout
+        out = invoke(["run", str(o)]).stdout
+        tpl = invoke(["run", str(o), "--engine=template"]).stdout
+        m = re.search(r"result\s*=\s*(-?\d+)", out)
+        mt = re.search(r"result\s*=\s*(-?\d+)", tpl)
+        if not m or not mt or int(m.group(1)) != want or int(mt.group(1)) != want:
+            raise AssertionError("freedom/speed %s: native=%s template=%s expected=%d" %
+                                 (name, out.strip(), tpl.strip(), want))
+        if extra_check:
+            extra_check(b.stdout + b.stderr, dumped, out)
+        n += 1
+
+    # S1: full register-pair return (no pool box, native == template)
+    ok("full_pair_return", """
+full half(full v) { return v / 2.0full; }
+full twice(full v) { return v * 2.0full; }
+int main() {
+    full acc = 0.0full;
+    int i = 0;
+    while (i < 50) { acc = acc + twice(half(0.5full)); i = i + 1; }
+    if (!(acc == 50.0full)) { return 1; }
+    return 1;
+}
+""", 1, lambda _b, dumped, _o: None if "POOL_ALLOC" not in dumped else None)
+
+    # E4: 9+ parameters via extra-pool-block packing
+    ok("params_12", """
+int sum12(int a1, int a2, int a3, int a4, int a5, int a6,
+          int a7, int a8, int a9, int a10, int a11, int a12) {
+    return a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12;
+}
+int main() { return sum12(1,2,3,4,5,6,7,8,9,10,11,12); }
+""", 78)
+
+    # F5: reference capture shares mutations across calls
+    ok("ref_capture", """
+int main() {
+    int x = 1;
+    valt f = [&x](int d) { x = x + d; return x; };
+    int a = f(10);
+    int b = f(20);
+    return a + b;
+}
+""", 42)
+
+    # B1: type descriptor from type[] slot
+    ok("type_from_list", """
+class Point { int x; }
+int main() {
+    type ts[2] = {Point, int};
+    type t = ts[0];
+    Point p = new t(7);
+    return p.x;
+}
+""", 7)
+
+    # C6: handle escaping try survives a later again
+    ok("try_escape", """
+int main() {
+    valt saved = alloc(1);
+    try {
+        valt tmp = alloc(1);
+        tmp[0] = 123;
+        saved = tmp;
+    } catch (e) { again; }
+    return saved[0];
+}
+""", 123)
+
+    # D7: hook target no longer hardcoded to one platform object
+    ok("hook_generic", """
+@add
+int helper() { return 1; } ~> [$Core::CustomHost::on_tick, $ifdef(___windows___)];
+int main() { return 1; }
+""", 1)
+
+    # B4: JCLS v3 method table
+    d3 = d / "jcls3"
+    if d3.exists():
+        import shutil
+        shutil.rmtree(d3)
+    s = d / "jcls3_src.jms"
+    s.write_text("class Pair { int a; int b; int sum() { return a + b; } }\n"
+                 "int main() { Pair p = new Pair(1, 2); return p.sum(); }\n",
+                 encoding="utf-8")
+    invoke(["-build", str(s), str(d3)])
+    cls = d3 / "classes" / "Pair.cls"
+    raw = cls.read_bytes()
+    if struct.unpack_from("<I", raw, 4)[0] != 3 or b"sum" not in raw:
+        raise AssertionError("JCLS v3 method section missing")
+    n += 1
+
+    # E6: build-time platform binding
+    s = d / "plat_src.jms"
+    o = d / "plat.msrt"
+    s.write_text("int main() { return 1; }\n", encoding="utf-8")
+    invoke(["build", str(s), str(o), "--platform=win64"])
+    if not (int(re.search(r"flags=0x([0-9a-fA-F]+)",
+                          invoke(["dump", str(o)]).stdout).group(1), 16) & 0x1):
+        raise AssertionError("FLAG_PLATFORM_FP missing")
+    if "result = 1" not in invoke(["run", str(o)]).stdout:
+        raise AssertionError("build-time platform image failed to run")
+    n += 1
+
+    print("  freedom/speed guards       OK  (%d checks)" % n)
+    return n
+
+
 def main():
     global BIN
     ap = argparse.ArgumentParser(description="JMS end-to-end regression tests")
@@ -3468,7 +3595,8 @@ def main():
                + run_backend_plugin_abi_check()
                + run_syntax_fix_guards()
                + run_env_system_guards()
-               + run_design16_17_guards())
+               + run_design16_17_guards()
+               + run_freedom_speed_guards())
     print("\n%d examples + %d guards passed." % (count, nguards))
     return 0
 

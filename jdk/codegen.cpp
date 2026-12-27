@@ -72,6 +72,8 @@ struct VarInfo {
     bool     is_const_ref = false;   // `const T&`: read-only alias in this body
     bool     addressed = false;      // `&x` taken: lives in the stack area
     int64_t  addr_disp = 0;          // byte displacement in stack_area_
+    bool     ref_captured = false;   // `&x` lambda capture: read/write via pointer
+    uint32_t ref_slot = 0;           // frame slot holding the stack pointer
     std::vector<std::string> tlist;
 };
 struct FuncSig {
@@ -82,6 +84,9 @@ struct FuncSig {
     // site specialises the callee and the runtime signature drops them.
     std::vector<uint8_t> tlist_params;
     bool is_extern = false;        // #extern: lowers to IR_FFI_CALL (10.1)
+    // E4: parameter list exceeds the 7-word direct window; extra words are
+    // passed in a pool block whose handle arrives in r7.
+    bool packed_params = false;
     bool is_import = false;        // $import: defined in another module
     uint32_t ffi_sym_index = 0;
 };
@@ -89,6 +94,15 @@ struct Label { int target = -1; };
 struct Fixup { uint32_t inst_index = 0; size_t label = 0; };
 
 uint8_t R(int i) { return reg_code(REG_ARITH, static_cast<uint8_t>(i)); }
+// E5: single convention for IR_STORE's two operand layouts -- static offset
+// keeps the value in src2, dynamic offset (imm=-1) moves it to dst. Always
+// build STORE through these helpers so the two encodings cannot be confused.
+IRInst store_imm(int handle, int value, int64_t off) {
+    return make_inst(IR_STORE, 0, R(handle), R(value), off);
+}
+IRInst store_dyn(int handle, int value, int offreg) {
+    return make_inst(IR_STORE, R(value), R(handle), R(offreg), -1);
+}
 
 class Codegen {
 public:
@@ -576,6 +590,9 @@ private:
         if (e.kind == ExprKind::Unary && e.op == "&" && e.a &&
             e.a->kind == ExprKind::Var)
             out.insert(e.a->name);
+        if (e.kind == ExprKind::Lambda)
+            for (const auto& c : e.caps)
+                if (!c.empty() && c[0] == '&') out.insert(c.substr(1));
         if (e.a) scan_addr_expr(*e.a, out);
         if (e.b) scan_addr_expr(*e.b, out);
         for (const auto& x : e.args) if (x) scan_addr_expr(*x, out);
@@ -826,11 +843,11 @@ private:
             }
             if (sigs_.count(f.name))
                 err({f.line, 1}, ec::kDecl, "duplicate function '" + f.name + "'");
-            if (f.params.size() > MAX_PARAMS)
-                err({f.line, 1}, ec::kDecl, "function '" + f.name + "' has more than " +
-                            std::to_string(MAX_PARAMS) + " parameters");
+            if (f.params.size() > 64)
+                err({f.line, 1}, ec::kDecl, "function '" + f.name + "' has more than 64 parameters");
             FuncSig s;
             s.index = i; s.ret = f.ret;
+            s.packed_params = (f.params.size() > 8 && !s.is_extern);
             for (size_t pi = 0; pi < f.params.size(); ++pi) {
                 s.params.push_back(f.params[pi].type);
                 if (f.params[pi].is_typelist)
@@ -849,9 +866,20 @@ private:
         // member table: a hook may only name a member that exists, and @edit
         // must match its signature (it shadows, it does not overload).
         for (const auto& hk : m_.hooks) {
-            if (hk.object != "$Core::SystemMainWindow")
+            // D7: hooks are no longer tied to one hardcoded platform object.
+            // Any `$Core::<Object>` or declared class may be patched; the host
+            // decides which members exist. Only the known built-in platform
+            // object still gets its member table checked here.
+            const bool known_obj = (hk.object == "$Core::SystemMainWindow");
+            const bool declared = [&] {
+                for (const auto& c : m_.classes) if (c.name == hk.object) return true;
+                return false;
+            }();
+            if (!known_obj && hk.object.rfind("$Core::", 0) != 0 &&
+                !declared)
                 err({hk.line, 1}, ec::kDecl,
-                    "unknown platform object '" + hk.object + "'");
+                    "unknown hook object '" + hk.object +
+                    "' (use $Core::<Object> or a declared class)");
             if (hk.is_edit && hk.member.empty())
                 err({hk.line, 1}, ec::kDecl,
                     "@edit must name the member it shadows "
@@ -868,7 +896,7 @@ private:
                         "@edit of '" + hk.member +
                         "' must be 'void name()' to match the platform member");
             }
-            if (hk.is_edit && hk.member != "init_program")
+            if (known_obj && hk.is_edit && hk.member != "init_program")
                 err({hk.line, 1}, ec::kDecl,
                     "$Core::SystemMainWindow has no member '" + hk.member +
                     "' (known: init_program)");
@@ -1518,6 +1546,13 @@ private:
                 "assignment to read-only const reference '" + name + "'");
     }
     void store_var(const VarInfo& vi, Val v, size_t line) {
+        if (vi.ref_captured) {
+            const int ptr = temp(line);
+            emit(make_inst(IR_RELOAD, R(ptr), 0, 0, vi.ref_slot));
+            emit(make_inst(IR_ADDR_STORE, R(v.reg), R(ptr), 0, 0));
+            next_temp_ = ptr + 1;
+            return;
+        }
         if (vi.addressed) {
             auto st = make_inst(IR_STACK_STORE, R(v.reg), 0, 0, vi.addr_disp);
             st.flags = 1;                 // static byte displacement
@@ -1945,6 +1980,15 @@ private:
                 auto it = vars_.find(e.name);
                 if (it == vars_.end())
                     err({e.line, e.col}, ec::kUndecl, "undeclared variable '" + e.name + "'");
+                if (it->second.ref_captured) {
+                    const int ptr = temp(e.line);
+                    emit(make_inst(IR_RELOAD, R(ptr), 0, 0,
+                                   it->second.ref_slot));
+                    const int d = temp(e.line);
+                    emit(make_inst(IR_ADDR_LOAD, R(d), R(ptr), 0, 0));
+                    next_temp_ = d + 1;
+                    return {d, it->second.type};
+                }
                 if (it->second.addressed) {
                     int d = temp(e.line);
                     auto ld = make_inst(IR_STACK_LOAD, R(d), 0, 0,
@@ -2139,13 +2183,23 @@ private:
                 emit_mov_imm(idx, sigs_.at(fn).index, false);
                 emit(make_inst(IR_STORE, 0, R(d), R(idx), 0));
                 for (size_t ci = 0; ci < ncap; ++ci) {
-                    auto cv = vars_.find(e.caps[ci]);
+                    const bool by_ref = !e.caps[ci].empty() && e.caps[ci][0] == '&';
+                    const std::string bare = by_ref ? e.caps[ci].substr(1) : e.caps[ci];
+                    auto cv = vars_.find(bare);
                     if (cv == vars_.end())
                         err({e.line, e.col}, ec::kType,
-                            "captured name '" + e.caps[ci] + "' is not in scope");
-                    int vr = cv->second.frame
+                            "captured name '" + bare + "' is not in scope");
+                    int vr = 0;
+                    if (by_ref) {
+                        vr = temp(e.line);
+                        emit(make_inst(IR_ADDR_OF, R(vr), 0, 0,
+                                       cv->second.addr_disp));
+                        next_temp_ = vr + 1;
+                    } else {
+                        vr = cv->second.frame
                                  ? reload_value(cv->second.slot, e.line)
                                  : static_cast<int>(cv->second.slot);
+                    }
                     emit(make_inst(IR_STORE, 0, R(d), R(vr),
                                    static_cast<int64_t>((ci + 1) * 8)));
                 }
@@ -3028,12 +3082,19 @@ private:
         // Captures travel through the environment block, not the parameter
         // list; the body reads them back by offset (see gen_func).
         for (const auto& c : lam.caps) {
-            auto vit = vars_.find(c);
+            const bool by_ref = !c.empty() && c[0] == '&';
+            const std::string bare = by_ref ? c.substr(1) : c;
+            auto vit = vars_.find(bare);
             if (vit == vars_.end())
                 err({lam.line, lam.col}, ec::kType,
-                    "captured name '" + c + "' is not in scope");
-            f->caps_from_env.push_back(c);
+                    "captured name '" + bare + "' is not in scope");
+            if (by_ref && (!vit->second.addressed || vit->second.type == JType::Full))
+                err({lam.line, lam.col}, ec::kType,
+                    "reference capture '&" + bare +
+                    "' needs a stack-addressed scalar variable");
+            f->caps_from_env.push_back(bare);
             f->caps_types.push_back(vit->second.type);
+            f->caps_is_ref.push_back(by_ref ? 1 : 0);
         }
         // The environment is the hidden first parameter: r0 carries the
         // closure block, explicit arguments start at r1.
@@ -3067,11 +3128,13 @@ private:
         auto saved = vars_;
         Val out{0, JType::Int};
         for (size_t i = 0; i < lam.caps.size(); ++i) {
-            auto it = saved.find(lam.caps[i]);
+            const bool by_ref = !lam.caps[i].empty() && lam.caps[i][0] == '&';
+            const std::string bare = by_ref ? lam.caps[i].substr(1) : lam.caps[i];
+            auto it = saved.find(bare);
             if (it == saved.end())
                 err({lam.line, lam.col}, ec::kType,
-                    "captured name '" + lam.caps[i] + "' is not in scope");
-            vars_[lam.caps[i]] = it->second;          // same slot: by-value copy
+                    "captured name '" + bare + "' is not in scope");
+            vars_[bare] = it->second;          // same slot: by-value copy
         }
         if (lam.lparams.size() != call.args.size())
             err({call.line, call.col}, ec::kArgs,
@@ -3102,12 +3165,19 @@ private:
             emit_mov_imm(ix, sigs_.at(name).index, false);
             emit(make_inst(IR_STORE, 0, R(eh), R(ix), 0));
             for (size_t ci = 0; ci < ncap; ++ci) {
-                auto it = saved.find(lam.caps[ci]);
+                const bool by_ref = !lam.caps[ci].empty() && lam.caps[ci][0] == '&';
+                const std::string bare = by_ref ? lam.caps[ci].substr(1) : lam.caps[ci];
+                auto it = saved.find(bare);
                 if (it == saved.end())
                     err({lam.line, lam.col}, ec::kType,
-                        "captured name '" + lam.caps[ci] + "' is not in scope");
+                        "captured name '" + bare + "' is not in scope");
                 int vr;
-                if (it->second.frame)
+                if (by_ref) {
+                    vr = temp(lam.line);
+                    emit(make_inst(IR_ADDR_OF, R(vr), 0, 0,
+                                   it->second.addr_disp));
+                    next_temp_ = vr + 1;
+                } else if (it->second.frame)
                     vr = reload_value(it->second.slot, lam.line);
                 else
                     vr = static_cast<int>(it->second.slot);
@@ -3761,7 +3831,7 @@ private:
         // a register PAIR, so both widths and register numbers advance by 2.
         uint32_t arg_regs = 0;
         for (JType t : sig.params) arg_regs += (t == JType::Full ? 2u : 1u);
-        if (arg_regs > static_cast<uint32_t>(REG_BUDGET))
+        if (!sig.packed_params && arg_regs > static_cast<uint32_t>(REG_BUDGET))
             err({e.line, e.col}, ec::kBudget, "call to '" + e.name + "' needs " +
                         std::to_string(arg_regs) + " argument registers, budget C=" +
                         std::to_string(REG_BUDGET));
@@ -3799,15 +3869,36 @@ private:
                                static_cast<int64_t>(parked + off + 1)));
             off += (sig.params[k] == JType::Full ? 2u : 1u);
         }
+        if (sig.packed_params) {
+            // Pack parameter words 7.. into one pool block FIRST (r0 is scratch
+            // here); direct argument registers r0..r6 are reloaded afterwards.
+            constexpr int h = 7;
+            emit(make_inst(IR_POOL_ALLOC, R(h), alloc_src1(4, HT_INT), 0,
+                           static_cast<int64_t>((arg_regs - 7) * 8)));
+            for (uint32_t w = 7; w < arg_regs; ++w) {
+                next_temp_ = temp_base_;
+                const int v = temp(e.line);
+                emit(make_inst(IR_RELOAD, R(v), 0, 0,
+                               static_cast<int64_t>(parked + w)));
+                emit(make_inst(IR_STORE, 0, R(h), R(v),
+                               static_cast<int64_t>((w - 7) * 8)));
+                next_temp_ = v + 1;
+            }
+        }
         off = 0;
         for (size_t k = 0; k < argv.size(); ++k) {
-            if (park_skipped && k == 0) { off = 1; continue; }
+            const uint32_t w = (sig.params[k] == JType::Full) ? 2u : 1u;
+            if (sig.packed_params && off + w > 7) {
+                off += w;
+                continue;                    // packed into the extra block above
+            }
+            if (park_skipped && k == 0) { off = w; continue; }
             emit(make_inst(IR_RELOAD, R(static_cast<int>(off)), 0, 0,
                            static_cast<int64_t>(parked + off)));
             if (sig.params[k] == JType::Full)
                 emit(make_inst(IR_RELOAD, R(static_cast<int>(off + 1)), 0, 0,
                                static_cast<int64_t>(parked + off + 1)));
-            off += (sig.params[k] == JType::Full ? 2u : 1u);
+            off += w;
         }
         int d = base;
         if (e.dispatch_seq >= 0) {
@@ -3844,28 +3935,19 @@ private:
                            static_cast<uint8_t>(e.args.size()), 0,
                            static_cast<int64_t>(sig.ffi_sym_index)));
         } else {
-            emit(make_inst(IR_CALL, R(d), 0, 0,
-                           static_cast<int64_t>(sig.index)));
+            auto call = make_inst(IR_CALL, R(d), 0, 0,
+                                  static_cast<int64_t>(sig.index));
+            if (sig.ret == JType::Full) call.flags = 1;
+            emit(call);
         }
-        next_temp_ = d + 1;
         if (sig.ret == JType::Full) {
-            // No 128-bit return convention exists, so a `full` callee returns a
-            // handle to a 16-byte pool box (see the Return statement). Unpack
-            // the pair into (d, d+1) and free the box: ownership passes to the
-            // caller, so the box never outlives one call.
-            if (d + 2 >= REG_BUDGET)
-                err({e.line, e.col}, ec::kBudget, "no room to unpack the full result of '" + e.name +
-                            "': needs an adjacent register pair plus one "
-                            "scratch register (C=" +
-                            std::to_string(REG_BUDGET) + ")");
-            const uint32_t box = spill_value(d);
+            if (d + 1 >= REG_BUDGET)
+                err({e.line, e.col}, ec::kBudget,
+                    "no adjacent register pair for the full result of '" +
+                    e.name + "' (C=" + std::to_string(REG_BUDGET) + ")");
             next_temp_ = d + 2;
-            const int t = temp(e.line);
-            emit(make_inst(IR_RELOAD, R(t), 0, 0, static_cast<int64_t>(box)));
-            emit(make_inst(IR_LOAD, R(d), R(t), 0, 0));
-            emit(make_inst(IR_LOAD, R(d + 1), R(t), 0, 8));
-            emit(make_inst(IR_POOL_FREE, 0, R(t), 0, 0));
-            next_temp_ = d + 2;
+        } else {
+            next_temp_ = d + 1;
         }
         return {d, sig.ret};
     }
@@ -3996,13 +4078,47 @@ private:
                     break;
                 }
                 if (decl == JType::Type) {
-                    // A cit descriptor: compile-time name, no storage. It is
-                    // only usable in `new t(...)` and $Core::Cit::* queries.
+                    // A cit descriptor: compile-time name, no storage. B1: the
+                    // name may come from a `type[]` slot or another `type` var.
                     VarInfo tv;
                     tv.type = JType::Type;
-                    tv.cls  = s.type_name;
                     tv.frame = false;
                     tv.slot = 0;
+                    if (s.expr) {
+                        const Expr& ex = *s.expr;
+                        if (ex.kind == ExprKind::Var) {
+                            auto vit = vars_.find(ex.name);
+                            if (vit != vars_.end() && vit->second.type == JType::Type)
+                                tv.cls = vit->second.cls;
+                            else if (class_of(ex.name) ||
+                                     ex.name == "int" || ex.name == "bool" ||
+                                     ex.name == "f64" || ex.name == "f32" ||
+                                     ex.name == "full" || ex.name == "valt" ||
+                                     ex.name == "str")
+                                tv.cls = ex.name;
+                            else
+                                err({s.line, s.col}, ec::kType,
+                                    "'type' initialiser '" + ex.name +
+                                    "' is not a type descriptor");
+                        } else if (ex.kind == ExprKind::Index &&
+                                   ex.a && ex.a->kind == ExprKind::Var &&
+                                   ex.b && ex.b->kind == ExprKind::IntLit) {
+                            auto vit = vars_.find(ex.a->name);
+                            if (vit == vars_.end() || !vit->second.is_typelist)
+                                err({s.line, s.col}, ec::kType,
+                                    "'" + ex.a->name + "' is not a type[] list");
+                            if (ex.b->ival < 0 ||
+                                static_cast<size_t>(ex.b->ival) >= vit->second.tlist.size())
+                                err({s.line, s.col}, ec::kArgs,
+                                    "type list index out of range");
+                            tv.cls = vit->second.tlist[static_cast<size_t>(ex.b->ival)];
+                        } else {
+                            err({s.line, s.col}, ec::kType,
+                                "'type' needs a type name, type variable, or constant type[] index");
+                        }
+                    } else {
+                        tv.cls = s.type_name;
+                    }
                     vars_[s.name] = tv;
                     break;
                 }
@@ -4437,15 +4553,12 @@ private:
                     Val v = eval_want(s.expr, ret_type_, temp_base_);
                     v = coerce(v, ret_type_, {s.line, s.col}, "return");
                     if (ret_type_ == JType::Full) {
-                        // Box the pair in a 16-byte pool block and return the
-                        // handle: the IR has a 64-bit result register, and
-                        // inventing a 128-bit return convention would change
-                        // CALL for every backend. The caller frees the box.
-                        const int h = temp(s.line);
-                        emit(make_inst(IR_POOL_ALLOC, R(h), alloc_src1(4, HT_BOX), 0, 16));
-                        emit(make_inst(IR_STORE, 0, R(h), R(v.reg), 0));
-                        emit(make_inst(IR_STORE, 0, R(h), R(v.reg + 1), 8));
-                        emit(make_inst(IR_RET, 0, R(h), 0, 0));
+                        // 128-bit register-pair return: hi in src1, lo in src2,
+                        // flags=1. No pool box, no allocation on return.
+                        auto ret = make_inst(IR_RET, 0, R(v.reg),
+                                             R(v.reg + 1), 0);
+                        ret.flags = 1;
+                        emit(ret);
                     } else {
                         emit(make_inst(IR_RET, 0, R(v.reg), 0, 0));
                     }
@@ -4490,6 +4603,13 @@ private:
                     if (arr->second.type != JType::Obj) return false;
                     auto t = templates_.find(arr->second.cls);
                     if (t == templates_.end()) return false;
+                    // D4: the unified iterator protocol (@logic begin/end)
+                    // always takes precedence over indexed size()/get().
+                    auto cl_it = class_logic_.find(arr->second.cls);
+                    if (cl_it != class_logic_.end() &&
+                        cl_it->second.count("begin") &&
+                        cl_it->second.count("end"))
+                        return false;
                     bool has_size = false, has_get = false;
                     for (const auto& m : t->second->funcs) {
                         if (m.name == "size") has_size = true;
@@ -5082,6 +5202,16 @@ private:
                 if (sp_logic_for_class(sl, c->name))
                     d.sp_logics.emplace_back(sl.owner_name, complex_text(sl.args));
             }
+            // JCLS v3: method table for external rebuild / introspection.
+            for (const auto& meth : c->methods) {
+                std::string sig = std::string(jtype_name(meth.ret)) + "(";
+                for (size_t i = 0; i < meth.params.size(); ++i) {
+                    if (i) sig += ",";
+                    sig += jtype_name(meth.params[i].type);
+                }
+                sig += ")";
+                d.methods.emplace_back(meth.name, std::move(sig));
+            }
             out_.classes.push_back(std::move(d));
         }
     }
@@ -5178,6 +5308,11 @@ private:
             has_this_ = true;
             arg_reg = 1;
         }
+        const bool packed = sigs_.count(fn_name_) &&
+                            sigs_.at(fn_name_).packed_params;
+        uint32_t extra_slot = 0;
+        if (packed) extra_slot = spill_value(7);   // park extra-args block handle
+        uint32_t word_off = has_this_ ? 1u : 0u;   // r0 holds implicit `this`
         for (size_t i = 0; i < f.params.size(); ++i) {
             // A `type[]` parameter is a descriptor list: it has no runtime
             // value and takes no argument register. The specialisation name
@@ -5196,7 +5331,8 @@ private:
                                               f.params[i].type_name,
                                               fn_name_, f.line);
             const bool pair = (ptype == JType::Full);
-            if (arg_reg + (pair ? 2 : 1) > REG_BUDGET)
+            const uint32_t w = pair ? 2u : 1u;
+            if (!packed && word_off + w > REG_BUDGET)
                 err({f.line, 1}, ec::kBudget, "parameters of '" + f.name +
                             "' need more than C=" +
                             std::to_string(REG_BUDGET) + " argument registers");
@@ -5216,8 +5352,26 @@ private:
                 vi.addr_disp = ad->second;
             }
             vars_[f.params[i].name] = vi;
-            store_var(vi, {arg_reg, ptype}, f.line);
-            arg_reg += pair ? 2 : 1;
+            if (packed && word_off + w > 7) {
+                next_temp_ = temp_base_;
+                const int eh = reload_value(extra_slot, f.line);
+                const int t0 = temp(f.line);
+                emit(make_inst(IR_LOAD, R(t0), R(eh), 0,
+                               static_cast<int64_t>((word_off - 7) * 8)));
+                if (pair) {
+                    const int t1 = temp(f.line);
+                    emit(make_inst(IR_LOAD, R(t1), R(eh), 0,
+                                   static_cast<int64_t>((word_off - 6) * 8)));
+                    // Pair must be adjacent; allocate t1 = t0+1.
+                    next_temp_ = t0 + 1;
+                    emit(make_inst(IR_MOV_REG, R(t0 + 1), R(t1), 0, 0));
+                }
+                next_temp_ = t0 + (pair ? 2 : 1);
+                store_var(vi, {t0, ptype}, f.line);
+            } else {
+                store_var(vi, {static_cast<int>(word_off), ptype}, f.line);
+            }
+            word_off += w;
         }
         temp_base_ = TEMP_BASE;
         next_temp_ = TEMP_BASE;
@@ -5232,9 +5386,22 @@ private:
                                static_cast<int64_t>((ci + 1) * 8)));
                 const JType ctype = ci < f.caps_types.size()
                                         ? f.caps_types[ci] : JType::Int;
-                VarInfo cv = alloc_var(ctype, f.line);
-                store_var(cv, {tmp, ctype}, f.line);
-                vars_[f.caps_from_env[ci]] = cv;
+                const bool by_ref = ci < f.caps_is_ref.size() &&
+                                    f.caps_is_ref[ci] != 0;
+                if (by_ref) {
+                    // tmp holds the stack pointer; keep it in a frame slot.
+                    VarInfo cv;
+                    cv.type = ctype;
+                    cv.frame = true;
+                    cv.ref_captured = true;
+                    cv.ref_slot = slots(1);
+                    emit(make_inst(IR_SPILL, 0, R(tmp), 0, cv.ref_slot));
+                    vars_[f.caps_from_env[ci]] = cv;
+                } else {
+                    VarInfo cv = alloc_var(ctype, f.line);
+                    store_var(cv, {tmp, ctype}, f.line);
+                    vars_[f.caps_from_env[ci]] = cv;
+                }
                 next_temp_ = temp_base_;
             }
         }

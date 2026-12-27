@@ -452,9 +452,11 @@ static LoadedMsrt load_msrt_impl(std::shared_ptr<ReadOnlyImage> image,
         m.abis.push_back(std::move(a));
     }
 
-    // [4] optional platform fingerprint
+    // [4] optional build-time platform fingerprint (E6)
     if (h.flags & FLAG_PLATFORM_FP) {
         need(16, "platform fingerprint");
+        std::memcpy(m.platform_fp.data(), base + cursor, 16);
+        m.has_platform_fp = true;
         cursor += 16;
     }
     // [5] debug symbols: not supported by the minimal runtime
@@ -1352,10 +1354,16 @@ bool MemoryPool::exposes_raw_ptr(int64_t handle) const {
     const Block* b = get_const(handle);
     return b && b->state == RAM;   // demoted payload lives in flash only
 }
-void MemoryPool::rollback_to(size_t wm) {
+void MemoryPool::rollback_to(size_t wm, const std::vector<int64_t>& keep) {
     // Allocation-only rollback (writing is NOT undone; that needs try(wundo)).
+    // C6: handles that escaped the try and are still live are preserved.
+    auto preserved = [&](size_t idx) {
+        for (int64_t h : keep)
+            if (handle_index(static_cast<uint64_t>(h)) == idx) return true;
+        return false;
+    };
     for (size_t i = wm; i < blocks_.size(); ++i)
-        if (blocks_[i].alive)
+        if (blocks_[i].alive && !preserved(i + 1))
             free(make_handle(blocks_[i].htype, blocks_[i].hclass, i + 1));
 }
 
@@ -1675,6 +1683,22 @@ void Interpreter::finish_frame(int64_t value) {
     Frame& caller = frames_back();
     if (has_ret) slot_ref(caller, ret_dst) = value;
     ++caller.pc;   // step over the CALL / DISPATCH instruction
+}
+
+void Interpreter::finish_frame_pair(int64_t hi, int64_t lo) {
+    bool    has_ret = frames_back().has_ret;
+    uint8_t ret_dst = frames_back().ret_dst;
+    frames_pop();
+    if (frames_empty()) {
+        result_.value = hi;
+        return;
+    }
+    Frame& caller = frames_back();
+    if (has_ret) {
+        slot_ref(caller, ret_dst) = hi;
+        slot_ref(caller, static_cast<uint8_t>(ret_dst + 1)) = lo;
+    }
+    ++caller.pc;
 }
 
 // "name:line" for the instruction at (func, pc), or "" when the image carries
@@ -2249,11 +2273,26 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 f.handlers.push_back(h);
                 break;
             }
-            case IR_TRY_END:
+            case IR_TRY_END: {
                 if (f.handlers.empty())
                     fk(EK_INTERNAL, "TRY_END without a matching TRY_BEGIN");
+                Handler& h = f.handlers.back();
+                // C6 escape protection: any handle allocated inside the try
+                // that is still live in this frame when the try succeeds must
+                // survive a later `again` rollback.
+                auto scan = [&](int64_t v) {
+                    const uint8_t ht = handle_type(static_cast<uint64_t>(v));
+                    if (ht == HT_NONE || ht == HT_RAW) return;
+                    if (handle_index(static_cast<uint64_t>(v)) < h.watermark) return;
+                    if (!pool_.get(v)) return;
+                    if (std::find(h.escaped.begin(), h.escaped.end(), v) == h.escaped.end())
+                        h.escaped.push_back(v);
+                };
+                for (uint8_t i = 0; i < SLOT_COUNT; ++i) scan(f.regs[i]);
+                for (uint32_t i = 0; i < spill_size(f); ++i) scan(spill_ref(f, i));
                 f.handlers.pop_back();
                 break;
+            }
             case IR_RAISE: {
                 // `fail(code)`; a runtime fault uses code 1 by default.
                 const int64_t code =
@@ -2284,10 +2323,8 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 // the code above it share one frame (freed a `new` placed just
                 // above the try when this used depth).
                 //
-                // KNOWN LIMIT (docs/FIXPLAN.md P4): a handle allocated inside
-                // the body and RETURNED out of it is still freed; closing that
-                // needs compile-time escape analysis (auto-pin), not done yet.
-                pool_.rollback_to(h.watermark);
+                // C6: live handles that escaped the try at TRY_END are kept.
+                pool_.rollback_to(h.watermark, h.escaped);
                 // `again(wundo)` also restores every write logged during the
                 // body. Blocks freed just above have no live bytes to restore,
                 // so only survivors are touched -- which is exactly right.
@@ -2401,8 +2438,10 @@ Interpreter::StepOutcome Interpreter::step_once() {
                 break;
             }
             case IR_RET: {
-                int64_t v = slot_val(f, in.src1);
-                finish_frame(v);
+                if (in.flags & 1)
+                    finish_frame_pair(slot_val(f, in.src1), slot_val(f, in.src2));
+                else
+                    finish_frame(slot_val(f, in.src1));
                 advance = false;
                 break;
             }
@@ -3309,6 +3348,7 @@ bool eval_hook_cond(const std::string& spec,
 
 void JER::set_platform(const PlatformDesc& p) {
     platform_ = p;
+    platform_overridden_ = true;
     if (cache_) {
         const std::string root = ump_root();
         cache_ = root.empty() ? nullptr
@@ -3510,6 +3550,18 @@ void seed_host_env(std::map<std::string, int64_t>& env) {
 RunResult JER::execute(RunOptions opt) {
     if (!msrt_ || !ffi_ || !comps_) fk(EK_FFI, "JER not initialized");
     verify_image_immutable();
+    // E6: an image built with `--platform=` is bound to that platform; running
+    // it on a different host platform is refused unless explicitly overridden.
+    if (msrt_->has_platform_fp && !platform_overridden_ &&
+        msrt_->platform_fp != platform_.platform_fp) {
+        std::ostringstream fpstr;
+        fpstr << std::hex;
+        for (uint8_t b : msrt_->platform_fp) fpstr << static_cast<int>(b);
+        fk(EK_INTERNAL,
+           "image was built for platform fp 0x" + fpstr.str() +
+           ", current host is " + std::string(platform_.name) +
+           " (rebuild or pass --platform= to override)");
+    }
     // Entry declared UTF-8 support (`~> [..., "UTF-8", ...]`): configure the
     // host console so all entry output is emitted as UTF-8 bytes. On POSIX the
     // byte stream is already UTF-8; on Windows the console code page must be
